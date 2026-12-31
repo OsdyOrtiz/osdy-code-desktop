@@ -375,7 +375,14 @@ fn read(top: &Path, agent: &str, id: &str, query: Query) -> Reply {
 }
 
 fn status(top: &Path, agent: &str, id: &str, page: &Page) -> Reply {
-    let tree = tree(top)?;
+    let mut tree = tree(top)?;
+    // Git lists nothing through a link: the names are enough.
+    let own: Vec<_> = super::folders::own_dirs().collect();
+    let root = top.canonicalize().unwrap_or_else(|_| top.to_path_buf());
+    tree.entries.retain(|row| {
+        let path = root.join(&row.path);
+        !own.iter().any(|dir| path.starts_with(dir))
+    });
     let branch = &tree.branch;
     let total = tree.entries.len();
     let paging = Paging::new(page, json!(["status", agent, top]), total)?;
@@ -793,6 +800,9 @@ fn index_has_path(top: &Path, path: &str) -> bool {
 
 fn diff(top: &Path, path: &str, mode: DiffMode, selected: Option<&str>) -> Reply {
     let unknown = || missing("No such file in the selected Git view");
+    if super::folders::is_own(&top.join(path)) {
+        return Err(unknown());
+    }
     let patch = if mode == DiffMode::Commit {
         let hash = resolve_commit(top, selected)?;
         let parents = parents(top, &hash)?;
@@ -1326,4 +1336,62 @@ fn validate_remote(top: &Path, name: &str, url: &str) -> Result<(), Failure> {
         return Err(invalid());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::features::remote::FixtureFolder;
+
+    #[test]
+    fn the_apps_own_folder_is_in_no_status_or_patch() {
+        let root = FixtureFolder::new("git-own");
+        let git = |args: &[&str]| {
+            let ran = std::process::Command::new("git")
+                .current_dir(&*root)
+                .args(["-c", "user.name=a", "-c", "user.email=a@example.invalid"])
+                .args(["-c", "commit.gpgsign=false"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(ran.status.success(), "{args:?}");
+        };
+        std::fs::create_dir_all(root.join("app")).unwrap();
+        let write = |name: &str, text: &str| std::fs::write(root.join(name), text).unwrap();
+        git(&["init", "-q"]);
+        write("app/kept.txt", "PRIVATE one\n");
+        write("plain.txt", "one\n");
+        git(&["add", "."]);
+        git(&["commit", "-qm", "all"]);
+        write("app/kept.txt", "PRIVATE two\n");
+        write("app/new.txt", "PRIVATE new\n");
+        write("plain.txt", "two\n");
+        let modes = [
+            DiffMode::Head,
+            DiffMode::Staged,
+            DiffMode::Unstaged,
+            DiffMode::Commit,
+        ];
+        let patch = |path: &str, mode| match diff(&root, path, mode, None) {
+            Ok(told) => told.to_string(),
+            Err(_) => String::new(),
+        };
+        assert!(patch("app/kept.txt", DiffMode::Head).contains("PRIVATE two"));
+        assert!(patch("app/new.txt", DiffMode::Head).contains("PRIVATE new"));
+
+        super::super::folders::own(&root.join("app"));
+        for mode in modes {
+            for path in ["app/kept.txt", "app/new.txt"] {
+                assert_eq!(patch(path, mode), "", "{path}");
+            }
+        }
+        assert!(patch("plain.txt", DiffMode::Head).contains("two"));
+        let page = Page {
+            cursor: None,
+            limit: None,
+        };
+        let status = status(&root, "a", "r", &page).ok().unwrap().to_string();
+        assert!(!status.contains("app/"), "{status}");
+        assert!(status.contains("plain.txt"));
+    }
 }

@@ -66,6 +66,8 @@ pub(super) struct Query {
     pub(super) script: Script,
     pub(super) results: Results,
     pub(super) run: Option<Run>,
+    /// How many of its runs ended: tells the last one from those before.
+    pub(super) ended: usize,
     pub(super) link: Option<QueryLink>,
     /// The one it is on or, without a connection, the one it will open in.
     /// `None`: the login's.
@@ -91,6 +93,7 @@ impl Query {
             script: Script::new(id, String::new(), None, Encoding::default(), window, cx),
             results: Results::new(),
             run: None,
+            ended: 0,
             link: None,
             database,
             open_transaction: false,
@@ -454,6 +457,7 @@ impl DatabaseView {
                     let outcome = library::outcome(&finished, &results.messages, rows);
                     let elapsed = finished.elapsed;
                     query.results.finish(finished);
+                    query.ended += 1;
                     if let Some(sent) = run.and_then(|run| run.sent) {
                         if guard::defines(&sent.sql) {
                             self.refresh_names(cx);

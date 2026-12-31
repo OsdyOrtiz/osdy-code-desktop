@@ -19,8 +19,17 @@ use super::SessionView;
 use crate::shared::i18n::{language, t};
 use crate::shared::ui;
 
-/// What its extension writes in the mailbox once it runs: its tools' names.
+/// What its extension writes in the mailbox once it runs.
 pub const READY: &str = "ready.json";
+
+#[derive(serde::Deserialize)]
+struct Ready {
+    /// The names of the ones it has.
+    tools: Vec<String>,
+    /// The files its tools and commands come from.
+    sources: Vec<String>,
+}
+
 /// How long it may take: a cold start is a few seconds.
 const READY_WAIT: Duration = Duration::from_secs(45);
 const READY_POLL: Duration = Duration::from_millis(50);
@@ -71,8 +80,9 @@ impl Isolated {
         Ok(spec)
     }
 
-    /// Wait for its extension, and refuse a session with any other tool or
-    /// without one of its own. What it says meanwhile isn't kept.
+    /// Wait for its extension, and refuse a session with any other tool,
+    /// without one of its own, or with something of another extension. What it
+    /// says meanwhile isn't kept.
     pub(super) async fn confirm(
         &self,
         incoming: &Receiver<Incoming>,
@@ -101,7 +111,7 @@ impl Isolated {
     }
 
     fn check(&self, ready: &str) -> Result<()> {
-        let mut tools: Vec<String> = serde_json::from_str(ready)?;
+        let Ready { mut tools, sources } = serde_json::from_str(ready)?;
         tools.sort();
         let mut own = self.tools.to_vec();
         own.sort_unstable();
@@ -113,15 +123,30 @@ impl Isolated {
                 &[("tools", &tools.join(", "))],
             ));
         }
+        let own = std::fs::canonicalize(&self.extension)?;
+        let others = sources
+            .iter()
+            .filter(|source| std::fs::canonicalize(source).map_or(true, |source| source != own));
+        let others: Vec<_> = others.map(String::as_str).collect();
+        if !others.is_empty() {
+            bail!(fill(
+                t(
+                    "The assistant didn't start: something else is loaded in its session ({sources})."
+                ),
+                &[("sources", &others.join(", "))],
+            ));
+        }
         Ok(())
     }
 }
 
-/// Whether Gentle Shell would take `text` for a command: `/name`, not a SQL
-/// comment.
+/// Whether Pi would take `text` for a command or a template: `/` and a name,
+/// which is anything up to a space. Not a SQL comment, `/*`: that name isn't
+/// looked for in a session without extensions or templates.
 fn is_command(text: &str) -> bool {
     let name = text.trim_start().strip_prefix('/');
-    name.is_some_and(|name| name.starts_with(char::is_alphanumeric))
+    let first = name.and_then(|name| name.chars().next());
+    first.is_some_and(|first| first != '*' && !first.is_whitespace())
 }
 
 impl SessionView {

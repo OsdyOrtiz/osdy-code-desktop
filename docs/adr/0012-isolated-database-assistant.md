@@ -21,7 +21,7 @@ An ordinary agent doesn't fit. It has a shell and file tools, so it could reach 
 | `db_schema` | Reads the structure of that query's database, from what the app already read for completion |
 | `db_write` | Writes in the editor: a new query, an insertion, or a replacement the person can undo |
 
-There is no request for running anything. A replacement is refused if the script changed since the assistant read it, or if it holds a password.
+There is no request for running anything. A new query goes to the database the assistant was last told. What it writes in the shown query is refused while that query runs, if its script changed since the assistant read it, and, for a replacement, if it holds a password. Text with characters that aren't seen, or that change the order the rest is seen in, is always refused.
 
 ### Structure and script always; rows and messages only when shared
 
@@ -33,21 +33,25 @@ What a tool returns goes to the model's provider.
 | The shown query's name, script and selection, and the other open queries' names | Always |
 | Tables, views, procedures and functions, with their columns, types, keys and foreign keys | Always |
 | How the last run ended: time, error number, count of messages, and each result's row count and column names | Always |
-| Rows of the shown result: a sample of at most 50 | After **Share** |
+| Rows of the result shown: a sample of at most 50 | After **Share** |
 | The server's messages, which can quote values | After **Share** |
 
-A share is for that result, or that run's messages, and ends with another run or **Stop sharing**. What the assistant already read stays in its conversation, on disk too.
+A share is for one result, or one run's messages. It ends when another result shows (the rows'), with another run, when the query closes or with **Stop sharing**. The card and what is sent are answered from the same place. What the assistant already read stays in its conversation, on disk too.
 
 "Script" means everything in the editor. A value written in a `WHERE`, or a script with data sent to the editor, is read without Share; the form that generates it says so. Passwords go as asterisks where the script announces them. One that nothing announces can't be told from any other text.
 
 ### Isolated by what starts, not by instructions
 
-1. **Launch:** `--no-extensions --no-mcp --no-skills`, `--tools` with the three names and `--extension` with the app's own file, `gentle-database.ts`. The app's other extensions and instructions are left out. `GENTLE_SHELL_ARGS` with anything but the launcher's home options stops it.
-2. **Handshake:** the extension writes which tools are active, and the app sends nothing until they are exactly the three.
+1. **Launch:** Pi's own command, on the Node and from the Pi of the same install, not `gentle-shell`. The launcher adds extensions by itself (`-e`: its own package and, when it takes over another one, the person's), and Pi loads those even with `--no-extensions`. `PI_CODING_AGENT_DIR` is the folder the launcher would give it, so models and sign-ins are the same ones; starting it reads or copies no credential. The options are `--no-extensions --no-mcp --no-skills --no-prompt-templates --no-context-files`, empty `--system-prompt` and `--append-system-prompt` (otherwise Pi reads `SYSTEM.md` and `APPEND_SYSTEM.md`), `--tools` with the three names and `--extension` with the app's own file, `gentle-database.ts`. A Pi that doesn't know one of them ends with an error.
+2. **Handshake:** the extension writes which tools are active and which files the tools and commands come from. The app sends nothing until they are exactly the three, all from its own file; otherwise it stops the process. Pi doesn't tell an extension which others are loaded: one that registers neither a tool nor a command isn't seen here, and only the launch keeps it out.
 3. **Every call:** the extension blocks any other tool, answers `user_bash` with a refusal, and replaces the system prompt.
-4. **The app's side:** the composer refuses `!`, `/` commands, files and images, and no automatic title is asked for, since an ordinary session would write it.
+4. **The app's side:** the composer refuses `!`, anything that starts with `/` and a name (a SQL comment, `/*`, passes), files and images, and no automatic title is asked for, since an ordinary session would write it.
 
-If a step fails, the chat doesn't start. It never falls back to an ordinary session.
+It doesn't start when the install's Pi can't be found (a `gentle-shell` of the person's own that isn't a known shim), when the agent folder isn't there yet, or when `GENTLE_SHELL_ARGS` has anything but `--link`, `--isolated` or `--home <dir>`. If a step fails, the chat doesn't start. It never falls back to an ordinary session.
+
+### Its files are this user's
+
+The folder, the mailbox and the conversations are 0700 and 0600 on Unix, whatever the umask; those of an earlier version are changed when it starts. It only goes on with a conversation that, without links, is a regular file in its folder. The phone's file, image and Git patch requests give nothing of the app's data folder.
 
 ### Only on this computer
 
@@ -57,13 +61,16 @@ With agents on WSL or behind a command it doesn't start: that launch gives every
 
 - **Good:** nothing the model says or reads, a hidden instruction in a comment included, can run SQL. The worst is misleading text, in the chat or in the editor, where the person reads it and the guards ask before what they can recognize as dangerous.
 - **Good:** connection passwords still never leave the system's credential store for a file or a model.
-- **Bad:** it isn't an operating system sandbox. The process runs as the user, and the isolation rests on Gentle Shell honoring those options and hooks.
-- **Bad:** a model that comes from an extension isn't available there: the person chooses another.
+- **Bad:** it isn't an operating system sandbox. The process runs as the user, and the isolation rests on Pi honoring those options and hooks.
+- **Bad:** it depends on how Gentle Shell is installed: where its Node and Pi are, and which agent folder it uses. If that changes, the assistant stops starting until the app follows.
+- **Bad:** a model that comes from an extension, Gentle Shell's own included, isn't available there: the person chooses another.
+- **Bad:** what runs as the user can read the conversations: an ordinary agent, or a terminal opened from a paired phone.
 - **Bad:** structure and scripts leave the computer without asking each time, once the person writes to it.
 
 ## Rejected
 
 - **An ordinary agent with the database tools added**, as the canvas has: it keeps its shell and files.
+- **Starting it through `gentle-shell`:** no option keeps the launcher from adding extensions.
 - **Leaving the other tools out of the prompt only:** they would still answer a call.
 - **Rows always, or never:** the person chooses, result by result.
 - **Falling back to an ordinary session** when the extension doesn't load.

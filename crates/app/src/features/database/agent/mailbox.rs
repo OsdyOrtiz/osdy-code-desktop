@@ -2,7 +2,7 @@
 //! and reads their answers (`<id>.res.json`). One per session, for this user
 //! only, and gone with it: an answer may hold what the person shared.
 
-use std::io;
+use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -44,6 +44,18 @@ fn all(home: &Path) -> PathBuf {
     home.join("mail")
 }
 
+/// Make `dir` for this user only, one that was there already too.
+pub(super) fn private_dir(dir: &Path) -> io::Result<()> {
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder.create(dir)?;
+    #[cfg(unix)]
+    std::fs::set_permissions(dir, std::os::unix::fs::PermissionsExt::from_mode(0o700))?;
+    Ok(())
+}
+
 impl Mailbox {
     /// Remove the ones an app that didn't end well left: while it runs no other
     /// one uses the folder.
@@ -52,13 +64,10 @@ impl Mailbox {
     }
 
     pub(super) fn create(home: &Path) -> io::Result<Self> {
-        std::fs::create_dir_all(all(home))?;
+        private_dir(&all(home))?;
         let name = format!("{:016x}", getrandom::u64().map_err(io::Error::other)?);
         let dir = all(home).join(name);
-        let mut builder = std::fs::DirBuilder::new();
-        #[cfg(unix)]
-        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-        builder.create(&dir)?;
+        private_dir(&dir)?;
         Ok(Self(dir))
     }
 
@@ -124,8 +133,14 @@ pub(super) fn answer(dir: &Path, call: &str, answer: Result<String, String>) {
     let ok = answer.is_ok();
     let text = answer.unwrap_or_else(|error| error);
     let tmp = dir.join(format!("{call}.res.tmp"));
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let answer = json!({ "ok": ok, "text": text }).to_string();
+    let written = (options.open(&tmp)).and_then(|mut file| file.write_all(answer.as_bytes()));
     // Renamed into place: the extension never reads half of it.
-    if std::fs::write(&tmp, json!({ "ok": ok, "text": text }).to_string()).is_ok() {
+    if written.is_ok() {
         let _ = std::fs::rename(&tmp, dir.join(format!("{call}.res.json")));
     }
 }

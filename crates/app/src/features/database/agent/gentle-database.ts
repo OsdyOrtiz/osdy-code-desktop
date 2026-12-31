@@ -23,6 +23,8 @@ type Json = Record<string, unknown>;
 export default function gentleDatabase(pi: ExtensionAPI) {
 	if (!DIR || !existsSync(DIR)) return;
 	const inbox = DIR;
+	// Pi writes the conversation's file, with what was read: for this user only.
+	process.umask(0o077);
 
 	/** Renamed into place: the app never reads half a file. */
 	async function put(name: string, value: unknown): Promise<string> {
@@ -33,9 +35,13 @@ export default function gentleDatabase(pi: ExtensionAPI) {
 		return file;
 	}
 
-	// The app sends nothing before it reads which tools this session has.
+	// The app sends nothing before it reads which tools this session has, and
+	// which files they and the commands come from: only this one's. An extension
+	// that registers neither can't be told from here.
 	pi.on("session_start", async () => {
-		await put("ready.json", pi.getActiveTools());
+		const loaded = [...pi.getAllTools(), ...pi.getCommands()];
+		const sources = new Set(loaded.map(({ name, sourceInfo }) => sourceInfo?.path ?? name));
+		await put("ready.json", { tools: pi.getActiveTools(), sources: [...sources] });
 	});
 
 	pi.on("tool_call", (event) => {
@@ -119,8 +125,8 @@ export default function gentleDatabase(pi: ExtensionAPI) {
 		name: "db_write",
 		label: "Write in the editor",
 		description:
-			"Write SQL text in the editor for the person to read and run. It never runs it. Modes: new_query opens another query with it; insert puts it on lines of its own after the cursor's; replace_selection and replace_all change what is there, as one step the person can undo. " +
-			"insert and the replacing modes write in the query you last read with db_screen, and fail if the person moved to another one or, to replace, changed it since.",
+			"Write SQL text in the editor for the person to read and run. It never runs it. Call db_screen first. Modes: new_query opens another query with it, on the database db_screen last told; insert puts it on lines of its own after the cursor's; replace_selection and replace_all change what is there, as one step the person can undo. " +
+			"insert and the replacing modes write in the query you last read with db_screen, and fail if it is running or if the person changed it or moved to another one since.",
 		parameters: Type.Object(
 			{
 				mode: StringEnum(["new_query", "insert", "replace_selection", "replace_all"] as const),

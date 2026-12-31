@@ -20,6 +20,9 @@ use crate::shared::ui;
 /// The query the assistant last read, as it was: what it writes is for that.
 pub(super) struct Seen {
     query: Place,
+    /// The saved connection's id, and the database it was told.
+    connection: Option<String>,
+    database: Option<String>,
     script: String,
     selection: Range<usize>,
 }
@@ -29,6 +32,26 @@ const UNREAD: &str =
     "Call db_screen first: you haven't read the query that is shown. Nothing was written.";
 const MOVED: &str = "The person moved to another query since you read the screen. Nothing was written. Call db_screen again.";
 const EDITED: &str = "The person changed the script or its selection since you read it. Nothing was written. Call db_screen again.";
+const RUNNING: &str = "The script is running. Nothing was written. Wait until db_screen says it ended, or use mode new_query.";
+const ELSEWHERE: &str = "The server or its current database isn't the one you read. Nothing was written. Call db_screen again.";
+
+impl Seen {
+    fn new(place: Place, view: &DatabaseView, cx: &App) -> Self {
+        let query = view.query();
+        let editor = query.script.editor.read(cx);
+        Self {
+            query: place,
+            connection: connection_id(view),
+            database: query.database.clone(),
+            script: editor.text().to_string(),
+            selection: editor.selected_range(),
+        }
+    }
+}
+
+fn connection_id(view: &DatabaseView) -> Option<String> {
+    Some(view.connection.as_ref()?.id.clone())
+}
 
 /// The shown query, unless the connections cover it.
 pub(super) fn shown(view: &Entity<DatabaseView>, cx: &App) -> Option<Place> {
@@ -49,18 +72,19 @@ fn last_run(place: Place, query: &Query, shares: &Shares) -> Option<Run> {
         (None, Some(finished)) => (Some(outcome(finished)), finished.elapsed),
         (None, None) => return None,
     };
-    let answered = results.sets.iter().map(|set| Answered {
+    let [mut rows, messages] = shares.read(place, query);
+    let answered = results.sets.iter().enumerate().map(|(at, set)| Answered {
         columns: set.columns.clone(),
         total: set.total,
         kept: set.rows.len(),
-        shared: shares.rows(place, set),
+        shared: rows.take_if(|_| at == results.shown),
     });
     Some(Run {
         outcome,
         elapsed,
         results: answered.collect(),
         messages: results.messages.len(),
-        shared_messages: shares.messages(place, results),
+        shared_messages: messages,
     })
 }
 
@@ -93,7 +117,7 @@ pub(super) fn answer(
                 return Err(NO_QUERY.into());
             };
             match write.mode {
-                Mode::NewQuery => Ok(open(view, &write, seen, window, cx)),
+                Mode::NewQuery => open(view, &write, seen, window, cx),
                 _ => change(view, place, &write, seen, window, cx),
             }
         }
@@ -122,12 +146,7 @@ fn read(view: &Entity<DatabaseView>, shares: &Shares, seen: &mut Option<Seen>, c
         return screen;
     };
     let query = view.query();
-    let editor = query.script.editor.read(cx);
-    let now = Seen {
-        query: place,
-        script: editor.text().to_string(),
-        selection: editor.selected_range(),
-    };
+    let now = Seen::new(place, view, cx);
     screen.database = query.database.clone();
     screen.run = last_run(place, query, shares);
     screen.others = (view.queries.iter())
@@ -143,18 +162,31 @@ fn read(view: &Entity<DatabaseView>, shares: &Shares, seen: &mut Option<Seen>, c
     screen
 }
 
-/// Another query on the shown one's database, as the person's own New query.
+/// Another query, on the database the assistant was told.
 fn open(
     view: &Entity<DatabaseView>,
     write: &Write,
     seen: &mut Option<Seen>,
     window: &mut Window,
     cx: &mut App,
-) -> String {
+) -> Result<String, String> {
+    let read = seen.as_ref().ok_or(UNREAD)?;
+    let of = view.read(cx);
+    let database = read.database.clone();
+    let there = |query: &Query| query.id == read.query.1 && query.database == database;
+    if read.query.0 != view.entity_id()
+        || read.connection != connection_id(of)
+        || !of.queries.iter().any(there)
+    {
+        return Err(ELSEWHERE.into());
+    }
     let sql = write.text();
     // The person may be writing to the assistant.
     let focused = window.focused(cx);
-    view.update(cx, |view, cx| view.new_query(window, cx));
+    view.update(cx, |view, cx| {
+        view.push_query(database, window, cx);
+        view.show_query(view.active, window, cx);
+    });
     if let Some(focused) = focused {
         window.focus(&focused, cx);
     }
@@ -166,7 +198,9 @@ fn open(
     let place = (view.entity_id(), view.read(cx).query().id);
     put(view, place, edit, seen, window, cx);
     let name = view.read(cx).query().name();
-    format!("Written in a new query, “{name}”, now shown. It hasn't run: the person decides.")
+    Ok(format!(
+        "Written in a new query, “{name}”, now shown. It hasn't run: the person decides."
+    ))
 }
 
 fn change(
@@ -181,12 +215,15 @@ fn change(
     if read.query != place {
         return Err(MOVED.into());
     }
+    if view.read(cx).query().is_running() {
+        return Err(RUNNING.into());
+    }
     let editor = view.read(cx).query().script.editor.read(cx);
     let (script, selection) = (editor.text().to_string(), editor.selected_range());
-    // What is there is replaced only if it is what the assistant read.
-    let same = script == read.script
-        && (write.mode != Mode::ReplaceSelection || selection == read.selection);
-    if write.mode.replaces() && !same {
+    // Only over what the assistant read.
+    if script != read.script
+        || (write.mode == Mode::ReplaceSelection && selection != read.selection)
+    {
         return Err(EDITED.into());
     }
     let edit = write.edit(&script, selection)?;
@@ -225,10 +262,6 @@ fn put(
         editor.set_selected_range(edit.range, cx);
         editor.replace(edit.text, window, cx);
         editor.set_selected_range(edit.selection, cx);
-        *seen = Some(Seen {
-            query: place,
-            script: editor.text().to_string(),
-            selection: editor.selected_range(),
-        });
     });
+    *seen = Some(Seen::new(place, view.read(cx), cx));
 }

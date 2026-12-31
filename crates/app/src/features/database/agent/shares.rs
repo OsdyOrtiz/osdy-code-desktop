@@ -1,16 +1,15 @@
 //! What the person shared with the assistant: samples taken when they pressed
-//! Share, each only as long as the result, or the run whose messages they are,
-//! stays on the screen.
+//! Share, each only as long as its result is the one shown, or its run the last
+//! one. What the card says and what is sent both come from [`Shares::read`].
 
 use std::sync::{Arc, Weak};
-use std::time::Duration;
 
 use gentle_core::sql::agent::{share_messages, share_rows};
 use gentle_core::sql::results::ResultSet;
-use gpui_kit::{App, EntityId};
+use gpui_kit::{App, EntityId, Subscription};
 
 use crate::features::database::query::Query;
-use crate::features::database::results::{Entry, Results};
+use crate::features::database::results::Entry;
 
 /// A query: its server's view and its id there.
 pub(super) type Place = (EntityId, usize);
@@ -22,28 +21,36 @@ struct Share {
     query: Place,
     of: Of,
     text: Arc<str>,
+    /// Ends it when its view changes, so that it doesn't come back.
+    _watch: Subscription,
 }
 
 enum Of {
     /// Weak: it isn't kept for this, and no other result can pass for it.
     Rows(Weak<ResultSet>),
-    Messages(Said),
+    /// The run they are of, by [`Query::ended`], and how many they were.
+    Messages { run: usize, count: usize },
 }
 
-/// The messages of a run, which has no identity of its own.
-#[derive(PartialEq)]
-struct Said {
-    elapsed: Duration,
-    lines: Vec<String>,
-}
-
-impl Said {
-    /// `None` until the run ends, and when it said nothing.
-    fn of(results: &Results) -> Option<Self> {
-        let elapsed = results.finished.as_ref()?.elapsed;
-        let lines: Vec<_> = results.messages.iter().map(line).collect();
-        (!lines.is_empty()).then_some(Self { elapsed, lines })
+impl Of {
+    /// Whether it is what `query` shows.
+    fn is_shown(&self, query: &Query) -> bool {
+        let results = &query.results;
+        match self {
+            Self::Rows(set) => {
+                let shown = results.sets.get(results.shown);
+                shown.is_some_and(|shown| Arc::as_ptr(shown) == set.as_ptr())
+            }
+            Self::Messages { run, count } => {
+                has_messages(query) && query.ended == *run && results.messages.len() == *count
+            }
+        }
     }
+}
+
+/// Once a run ends, if it said something.
+pub(super) fn has_messages(query: &Query) -> bool {
+    query.results.finished.is_some() && !query.results.messages.is_empty()
 }
 
 fn line(entry: &Entry) -> String {
@@ -60,52 +67,54 @@ fn line(entry: &Entry) -> String {
 }
 
 impl Shares {
-    /// The result that `query` shows, as its filter leaves it. False when there
-    /// is none.
-    pub(super) fn share_result(&mut self, place: Place, query: &Query, cx: &App) -> bool {
+    #[cfg(test)]
+    pub(super) fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    /// The result that `query` shows, as its filter leaves it, if there is one.
+    pub(super) fn share_result(
+        &mut self,
+        place: Place,
+        query: &Query,
+        watch: Subscription,
+        cx: &App,
+    ) {
         let Some(part) = query.results.part(cx) else {
-            return false;
+            return;
         };
         let rows = part.rows.as_ref().map(|rows| rows.as_slice());
         let text = share_rows(&part.set, rows);
-        self.0.retain(|share| match &share.of {
-            Of::Rows(set) => set
-                .upgrade()
-                .is_some_and(|set| !Arc::ptr_eq(&set, &part.set)),
-            Of::Messages(_) => true,
-        });
+        self.stop_result(place);
         self.0.push(Share {
             query: place,
             of: Of::Rows(Arc::downgrade(&part.set)),
             text,
+            _watch: watch,
         });
-        true
     }
 
-    /// What the query's last run said. False when it said nothing.
-    pub(super) fn share_messages(&mut self, place: Place, query: &Query) -> bool {
-        let Some(said) = Said::of(&query.results) else {
-            return false;
-        };
-        self.0
-            .retain(|share| share.query != place || matches!(share.of, Of::Rows(_)));
+    /// What the query's last run said, if it said something.
+    pub(super) fn share_messages(&mut self, place: Place, query: &Query, watch: Subscription) {
+        if !has_messages(query) {
+            return;
+        }
+        let lines: Vec<_> = query.results.messages.iter().map(line).collect();
+        self.stop_messages(place);
         self.0.push(Share {
             query: place,
-            text: share_messages(&said.lines),
-            of: Of::Messages(said),
+            of: Of::Messages {
+                run: query.ended,
+                count: lines.len(),
+            },
+            text: share_messages(&lines),
+            _watch: watch,
         });
-        true
     }
 
-    /// Only the result that `query` shows.
-    pub(super) fn stop_result(&mut self, place: Place, query: &Query) {
-        let results = &query.results;
-        if let Some(set) = results.sets.get(results.shown) {
-            self.0.retain(|share| {
-                share.query != place
-                    || !matches!(&share.of, Of::Rows(of) if of.as_ptr() == Arc::as_ptr(set))
-            });
-        }
+    pub(super) fn stop_result(&mut self, place: Place) {
+        self.0
+            .retain(|share| share.query != place || matches!(share.of, Of::Messages { .. }));
     }
 
     pub(super) fn stop_messages(&mut self, place: Place) {
@@ -118,19 +127,29 @@ impl Shares {
         self.0.retain(|share| share.query != place);
     }
 
-    pub(super) fn rows(&self, place: Place, set: &Arc<ResultSet>) -> Option<Arc<str>> {
-        let share = self.0.iter().find(|share| {
-            share.query == place
-                && matches!(&share.of, Of::Rows(of) if of.as_ptr() == Arc::as_ptr(set))
+    /// End those of `view` whose result or run isn't what their query shows, or
+    /// whose query was closed; whether one did.
+    pub(super) fn settle(&mut self, view: EntityId, queries: &[Query]) -> bool {
+        let before = self.0.len();
+        self.0.retain(|share| {
+            let query = || queries.iter().find(|query| query.id == share.query.1);
+            share.query.0 != view || query().is_some_and(|query| share.of.is_shown(query))
         });
-        Some(share?.text.clone())
+        self.0.len() < before
     }
 
-    pub(super) fn messages(&self, place: Place, results: &Results) -> Option<Arc<str>> {
-        let now = Said::of(results)?;
-        let share = self.0.iter().find(|share| {
-            share.query == place && matches!(&share.of, Of::Messages(said) if *said == now)
-        });
-        Some(share?.text.clone())
+    /// What the assistant can read of `query`: the rows of the result it shows,
+    /// and its last run's messages.
+    pub(super) fn read(&self, place: Place, query: &Query) -> [Option<Arc<str>>; 2] {
+        let find = |rows| {
+            let mut shares = self.0.iter();
+            let share = shares.find(|share| {
+                share.query == place
+                    && matches!(share.of, Of::Rows(_)) == rows
+                    && share.of.is_shown(query)
+            });
+            Some(share?.text.clone())
+        };
+        [find(true), find(false)]
     }
 }

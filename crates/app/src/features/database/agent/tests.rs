@@ -12,7 +12,7 @@ use gpui_kit::component::WindowExt as _;
 use gpui_kit::{Entity, TestAppContext, VisualTestContext, px, size};
 use serde_json::{Value, json};
 
-use super::{DatabaseAgent, MAILBOX_ENV, POLL, extension, install, is_own, sessions};
+use super::{DatabaseAgent, MAILBOX_ENV, POLL, extension, install, own, sessions};
 use crate::features::database::driver::{Driver, Event};
 use crate::features::database::names::tests::tell_names;
 use crate::features::database::query::tests::{Dialed, ended};
@@ -206,6 +206,126 @@ fn rows_and_messages_leave_only_when_shared_and_until_another_run(cx: &mut TestA
     assert!(desk.screen(cx).contains("SENTINEL2"));
     click(cx, "database-new-query");
     assert!(!desk.screen(cx).contains("SENTINEL"));
+}
+
+/// What the card says of the shown result and messages is what is sent.
+#[gpui_kit::test]
+fn a_share_is_of_one_result_and_one_run(cx: &mut TestAppContext) {
+    let temp = Temp::new();
+    let (desk, cx) = Desk::open(cx, &temp);
+    write(&desk.view, cx, "SELECT 1");
+    let runs = |cx: &mut VisualTestContext| {
+        run(&desk.view, cx);
+        let events = [
+            Event::Result(set(&["FIRST"])),
+            Event::Result(set(&["SECOND"])),
+            Event::Message(error(0)),
+            ended("ventas", false),
+        ];
+        desk.server.answer(cx, events);
+    };
+    let show = |cx: &mut VisualTestContext, at: usize| {
+        desk.view.update_in(cx, |view, window, cx| {
+            let id = view.query().id;
+            view.show_result(id, at, window, cx);
+        });
+        cx.run_until_parked();
+    };
+    let said = |cx: &VisualTestContext| {
+        cx.read(|cx| {
+            let query = desk.view.read(cx).query();
+            let place = (desk.view.entity_id(), query.id);
+            desk.agent.read(cx).can_read(place, query)
+        })
+    };
+    let sent = |cx: &mut VisualTestContext| {
+        let told = desk.screen(cx);
+        ["FIRST", "SECOND", "Invalid object"].map(|value| told.contains(value))
+    };
+    runs(cx);
+    click(cx, "database-agent-share-result");
+    assert_eq!(said(cx), [Some(true), Some(false)]);
+    assert_eq!(sent(cx), [true, false, false]);
+
+    // The first reading after going to the other result.
+    show(cx, 1);
+    assert_eq!(sent(cx), [false; 3]);
+    assert_eq!(said(cx), [Some(false), Some(false)]);
+    show(cx, 0);
+    assert_eq!(said(cx), [Some(false), Some(false)], "it ended");
+    assert_eq!(sent(cx), [false; 3]);
+
+    // The messages are the run's, whatever result shows.
+    click(cx, "database-agent-share-messages");
+    show(cx, 1);
+    assert_eq!(said(cx), [Some(false), Some(true)]);
+    assert_eq!(sent(cx), [false, false, true]);
+    // Another run that says the same in the same time.
+    runs(cx);
+    assert_eq!(sent(cx), [false; 3]);
+    assert_eq!(said(cx), [Some(false), Some(false)]);
+
+    click(cx, "database-agent-share-result");
+    click(cx, "database-agent-share-messages");
+    desk.view.update_in(cx, |view, window, cx| {
+        // Closed without asking.
+        view.query_mut().script.unsaved = false;
+        view.close_query(view.query().id, window, cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(sent(cx), [false; 3]);
+    let left = desk.agent.read_with(cx, |agent, _| agent.shares.len());
+    assert_eq!(left, 0, "nothing is kept of a closed query");
+}
+
+#[gpui_kit::test]
+fn it_does_not_write_in_a_script_that_runs_or_changed(cx: &mut TestAppContext) {
+    let temp = Temp::new();
+    let (desk, cx) = Desk::open(cx, &temp);
+    write(&desk.view, cx, "SELECT 1");
+    desk.screen(cx);
+    run(&desk.view, cx);
+    for mode in ["insert", "replace_all"] {
+        let error = desk.write(cx, mode, "SELECT 2").unwrap_err();
+        assert!(error.contains("is running"), "{mode}: {error}");
+    }
+    desk.server.answer(cx, [ended("ventas", false)]);
+    write(&desk.view, cx, "SELECT 1, 2");
+    for mode in ["insert", "replace_all"] {
+        let error = desk.write(cx, mode, "SELECT 2").unwrap_err();
+        assert!(error.contains("changed the script"), "{mode}: {error}");
+    }
+    assert_eq!(text(&desk.view, cx), "SELECT 1, 2");
+}
+
+#[gpui_kit::test]
+fn a_new_query_goes_to_the_database_it_read(cx: &mut TestAppContext) {
+    let temp = Temp::new();
+    let (desk, cx) = Desk::open(cx, &temp);
+    let on = |cx: &mut VisualTestContext, database: &str| {
+        desk.view.update(cx, |view, _| {
+            view.query_mut().database = Some(database.into());
+        });
+    };
+    let error = desk.write(cx, "new_query", "SELECT 1").unwrap_err();
+    assert!(error.contains("haven't read"), "{error}");
+    on(cx, "ventas");
+    assert!(desk.screen(cx).contains("Current database: ventas"));
+    // A diagram of another one covers the query meanwhile.
+    desk.view.update_in(cx, |view, window, cx| {
+        view.open_diagram("otra".into(), None, window, cx);
+    });
+    desk.write(cx, "new_query", "SELECT 1").unwrap();
+    let shown = desk.view.read_with(cx, |view, _| {
+        (view.query().database.clone(), view.diagram().is_none())
+    });
+    assert_eq!(shown, (Some("ventas".into()), true));
+
+    desk.screen(cx);
+    on(cx, "otra");
+    let error = desk.write(cx, "new_query", "SELECT 2").unwrap_err();
+    assert!(error.contains("Call db_screen again"), "{error}");
+    assert_eq!(scripts(&desk, cx).len(), 2);
 }
 
 #[gpui_kit::test]
@@ -503,6 +623,125 @@ fn writing_shows_the_query_that_a_diagram_covers(cx: &mut TestAppContext) {
     assert!(text(&desk.view, cx).contains("SELECT 1"));
 }
 
+/// Whatever the umask was, and when an earlier version made them.
+#[cfg(unix)]
+#[test]
+fn its_files_are_for_this_user_only() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let temp = Temp::new();
+    let data = folder(&temp);
+    let home = data.join("database-agent");
+    let old = sessions(&home).join("old.jsonl");
+    std::fs::create_dir_all(sessions(&home)).unwrap();
+    std::fs::create_dir_all(home.join("mail")).unwrap();
+    std::fs::write(&old, "").unwrap();
+    let set = |path: &Path, mode| {
+        let mode = std::fs::Permissions::from_mode(mode);
+        std::fs::set_permissions(path, mode).unwrap();
+    };
+    set(&old, 0o644);
+    for dir in [&home, &sessions(&home), &home.join("mail")] {
+        set(dir, 0o755);
+    }
+    let (_, _, mailbox) = install(&data).unwrap();
+    super::mailbox::answer(mailbox.dir(), "1-00000000", Ok("rows".into()));
+    let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+    for dir in [&home, &sessions(&home), &home.join("mail")] {
+        assert_eq!(mode(dir), 0o700, "{}", dir.display());
+    }
+    assert_eq!(mode(&old), 0o600);
+    assert_eq!(mode(mailbox.dir()), 0o700);
+    assert_eq!(mode(&mailbox.dir().join("1-00000000.res.json")), 0o600);
+}
+
+/// The file the app installs, run by Node with a Pi that only writes down what
+/// it registers. Without a Node that reads TypeScript there is nothing to run.
+#[test]
+fn the_extension_refuses_the_shell_and_other_tools_and_sets_its_prompt() {
+    let node = |args: &[&std::ffi::OsStr]| {
+        pi_rpc::command("node")
+            .arg("--experimental-strip-types")
+            .args(args)
+            .output()
+    };
+    if !node(&["-e".as_ref(), "0".as_ref()]).is_ok_and(|ran| ran.status.success()) {
+        eprintln!("gentle-database.ts: no node that runs TypeScript on PATH; skipping");
+        return;
+    }
+    let temp = Temp::new();
+    let dir = folder(&temp);
+    let put = |name: &str, text: &str| {
+        let file = dir.join(name);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, text).unwrap();
+    };
+    put("gentle-database.ts", &extension());
+    for (package, exports) in [
+        (
+            "typebox",
+            "export const Type = new Proxy({}, { get: () => () => ({}) });",
+        ),
+        (
+            "@earendil-works/pi-ai",
+            "export const StringEnum = () => ({});",
+        ),
+    ] {
+        let folder = format!("node_modules/{package}");
+        put(
+            &format!("{folder}/package.json"),
+            r#"{"type":"module","main":"index.js"}"#,
+        );
+        put(&format!("{folder}/index.js"), exports);
+    }
+    put("mail/keep", "");
+    put(
+        "run.mjs",
+        r#"
+import { readFileSync } from "node:fs";
+process.env.GENTLE_DATABASE_DIR = "mail";
+const { default: load } = await import("./gentle-database.ts");
+const on = {}, tools = [];
+load({
+	on: (name, hook) => { on[name] = hook; },
+	registerTool: (tool) => tools.push(tool.name),
+	getActiveTools: () => tools,
+	getAllTools: () => tools.map((name) => ({ name, sourceInfo: { path: "/own.ts" } })),
+	getCommands: () => [{ name: "other", sourceInfo: { path: "/other.ts" } }],
+});
+await on.session_start?.({});
+console.log(JSON.stringify({
+	ready: JSON.parse(readFileSync("mail/ready.json", "utf8")),
+	shell: on.user_bash?.({ command: "id" }) ?? null,
+	other: on.tool_call?.({ toolName: "bash" }) ?? null,
+	own: tools.map((toolName) => on.tool_call?.({ toolName }) ?? null),
+	prompt: on.before_agent_start?.({ systemPrompt: "another" })?.systemPrompt ?? null,
+	umask: process.umask(),
+}));
+"#,
+    );
+    let ran = pi_rpc::command("node")
+        .args(["--experimental-strip-types", "run.mjs"])
+        .current_dir(&dir)
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&ran.stderr);
+    assert!(ran.status.success(), "{said}");
+    let told: Value = serde_json::from_slice(&ran.stdout).unwrap();
+    let own = ["db_screen", "db_schema", "db_write"];
+    assert_eq!(
+        told["ready"],
+        json!({"tools": own, "sources": ["/own.ts", "/other.ts"]})
+    );
+    let shell = &told["shell"]["result"];
+    assert_eq!(shell["exitCode"], 1, "the shell would run: {told}");
+    assert!(shell["output"].as_str().unwrap().contains("nothing ran"));
+    assert_eq!(told["other"]["block"], true, "{told}");
+    assert_eq!(told["own"], json!([null, null, null]));
+    assert_eq!(told["prompt"], PROMPT);
+    #[cfg(unix)]
+    assert_eq!(told["umask"], 0o077, "its transcripts would be readable");
+}
+
 #[test]
 fn its_files_are_its_own() {
     let temp = Temp::new();
@@ -528,9 +767,23 @@ fn its_files_are_its_own() {
     for file in [&ours, &other] {
         std::fs::write(file, "").unwrap();
     }
-    assert!(is_own(&ours, &home));
-    for not in [other.as_path(), Path::new("/no/such.jsonl"), &home] {
-        assert!(!is_own(not, &home), "{}", not.display());
+    assert_eq!(own(&ours, &home), dunce::canonicalize(&ours).ok());
+    #[cfg(unix)]
+    let link = {
+        let link = sessions(&home).join("link.jsonl");
+        std::os::unix::fs::symlink(&other, &link).unwrap();
+        link
+    };
+    #[cfg(windows)]
+    let link = PathBuf::from("Z:/no/such.jsonl");
+    for not in [
+        other.as_path(),
+        Path::new("/no/such.jsonl"),
+        &home,
+        &sessions(&home),
+        &link,
+    ] {
+        assert_eq!(own(not, &home), None, "{}", not.display());
     }
 
     let left = mailbox.dir().to_owned();

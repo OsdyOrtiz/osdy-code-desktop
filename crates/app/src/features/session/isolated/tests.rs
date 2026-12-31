@@ -94,10 +94,19 @@ fn drawn(cx: &mut VisualTestContext, selector: &'static str) -> bool {
 
 #[test]
 fn a_command_is_told_from_a_comment() {
-    for text in ["/reload", " /gentle:mode yolo", "/skill:x y"] {
+    for text in [
+        "/reload",
+        " /gentle:mode yolo",
+        "/skill:x y",
+        "/_example",
+        "/.hidden",
+        "/-x",
+        "/\u{1f600}",
+        "//",
+    ] {
         assert!(is_command(text), "{text}");
     }
-    for text in ["/* why? */ SELECT 1", "a /b", "//", ""] {
+    for text in ["/* why? */ SELECT 1", "a /b", "/", "/ a", ""] {
         assert!(!is_command(text), "{text}");
     }
 }
@@ -254,14 +263,102 @@ fn confirmed(cx: &mut TestAppContext, script: &str) -> Result<(), String> {
 
 #[gpui_kit::test]
 fn it_starts_with_its_own_tools_and_no_other(cx: &mut TestAppContext) {
-    let says = |tools: &str| {
-        format!("printf '%s' '{tools}' > \"$1/tmp\"; mv \"$1/tmp\" \"$1/{READY}\"; cat > /dev/null")
-    };
+    let says = |tools: &str| ready(tools, "");
     assert_eq!(confirmed(cx, &says(r#"["two","one"]"#)), Ok(()));
     for tools in [r#"["one","two","bash"]"#, r#"["one"]"#, "[]"] {
         let why = confirmed(cx, &says(tools)).unwrap_err();
         assert!(why.contains("exactly its own tools"), "{tools}: {why}");
     }
+}
+
+/// A script that says it has `tools`, all from its own extension, and `more`.
+fn ready(tools: &str, more: &str) -> String {
+    let own = r#""'"$1"'/only.ts""#;
+    format!(
+        "printf '%s' '{{\"tools\":{tools},\"sources\":[{own}{more}]}}' > \"$1/tmp\"; \
+         mv \"$1/tmp\" \"$1/{READY}\"; exec cat > /dev/null"
+    )
+}
+
+#[gpui_kit::test]
+fn anything_else_loaded_stops_it(cx: &mut TestAppContext) {
+    let own = r#"["one","two"]"#;
+    for other in ["/other/extension.ts", "builtin:mcp"] {
+        let why = confirmed(cx, &ready(own, &format!(",\"{other}\""))).unwrap_err();
+        assert!(
+            why.contains("something else is loaded") && why.contains(other),
+            "{why}"
+        );
+    }
+    // What it says of an earlier version of the file is no answer.
+    assert!(confirmed(cx, &ready("0", "")).is_err());
+
+    let temp = Temp::new();
+    let (process, incoming) = process(&temp, &ready(own, ",\"/other.ts\""));
+    let (isolated, executor) = (temp.isolated(), cx.executor());
+    let asking = cx.executor().spawn(async move {
+        // As its start does: the process goes with the failure.
+        let _process = process;
+        let answer = isolated.confirm(&incoming, &executor).await;
+        drop(_process);
+        (answer.is_err(), incoming)
+    });
+    while !asking.is_ready() {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(50));
+    }
+    let (refused, incoming) = cx.foreground_executor().block_test(asking);
+    assert!(refused);
+    let ended = std::iter::from_fn(|| incoming.recv_blocking().ok());
+    assert!(
+        ended
+            .into_iter()
+            .any(|said| matches!(said, Incoming::Exited(_)))
+    );
+}
+
+/// Gentle Shell's extension isn't there: nobody has to update anything.
+#[gpui_kit::test]
+fn it_does_not_miss_gentle_shells_own_extension(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let temp = Temp::new();
+    let (view, cx) = open(&temp, cx);
+    let answers = r#"while read -r line; do
+        id=$(printf '%s' "$line" | sed 's/.*"id":"\([^"]*\)".*/\1/')
+        printf '{"type":"response","id":"%s","success":true,"data":{"commands":[]}}\n' "$id"
+        done"#;
+    let warned = |view: &SessionView| {
+        let mut items = view.transcript.items.iter();
+        items.any(
+            |item| matches!(item, Item::Notice { text, .. } if text.contains("Gentle Desktop")),
+        )
+    };
+    let asked = |cx: &mut VisualTestContext, isolated: Option<Isolated>| {
+        let (process, _incoming) = process(&temp, answers);
+        view.update(cx, |view, cx| {
+            view.isolated = isolated;
+            view.desktop.reset();
+            view.transcript.items.clear();
+            view.skill_dirs = [("old".to_owned(), PathBuf::new())].into();
+            view.backend.status = BackendStatus::Ready(process.clone());
+            view.refresh_state(cx);
+        });
+        for _ in 0..500 {
+            cx.run_until_parked();
+            if view.read_with(cx, |view, _| view.skill_dirs.is_empty()) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        view.update(cx, |view, _| {
+            assert!(view.skill_dirs.is_empty(), "its commands were never read");
+            view.shutdown_backend();
+            warned(view)
+        })
+    };
+    assert!(asked(cx, None), "an ordinary tab says it");
+    assert!(!asked(cx, Some(temp.isolated())));
 }
 
 #[gpui_kit::test]

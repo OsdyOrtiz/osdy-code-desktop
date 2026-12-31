@@ -118,7 +118,17 @@ fn install(data: &Path) -> std::io::Result<(PathBuf, Isolated, Mailbox)> {
     if !cfg!(test) {
         LEFTOVERS.call_once(|| Mailbox::clear(&home));
     }
-    std::fs::create_dir_all(sessions(&home))?;
+    mailbox::private_dir(&home)?;
+    mailbox::private_dir(&sessions(&home))?;
+    // The new ones are too: its extension sets the umask they are made with.
+    #[cfg(unix)]
+    for file in std::fs::read_dir(sessions(&home))? {
+        use std::os::unix::fs::PermissionsExt as _;
+        let file = file?;
+        if file.file_type()?.is_file() {
+            std::fs::set_permissions(file.path(), std::fs::Permissions::from_mode(0o600))?;
+        }
+    }
     let file = data.join("extensions").join("gentle-database.ts");
     crate::features::genui::write_if_changed(&file, &extension())
         .ok_or_else(|| std::io::Error::other(file.display().to_string()))?;
@@ -136,11 +146,12 @@ fn install(data: &Path) -> std::io::Result<(PathBuf, Isolated, Mailbox)> {
     Ok((home, isolated, mailbox))
 }
 
-/// Whether `file` is one of its own conversations: another one, with other
-/// tools behind it, isn't opened here.
-fn is_own(file: &Path, home: &Path) -> bool {
-    let folder = file.parent().and_then(|dir| dunce::canonicalize(dir).ok());
-    file.is_file() && folder.is_some() && folder == dunce::canonicalize(sessions(home)).ok()
+/// `file` without links, if it is one of its own conversations: another one,
+/// with other tools behind it, isn't opened here.
+fn own(file: &Path, home: &Path) -> Option<PathBuf> {
+    let file = dunce::canonicalize(file).ok()?;
+    let folder = dunce::canonicalize(sessions(home)).ok()?;
+    (file.is_file() && file.parent() == Some(&folder)).then_some(file)
 }
 
 impl DatabaseAgent {
@@ -258,7 +269,7 @@ impl DatabaseAgent {
                 return warn(text.render(), window, cx);
             }
         };
-        let resume = self.resume.take().filter(|file| is_own(file, &home));
+        let resume = self.resume.take().and_then(|file| own(&file, &home));
         let session = cx.new(|cx| {
             let mut session = SessionView::new(home, None, window, cx, false);
             session.set_isolated(isolated);
@@ -433,11 +444,10 @@ impl DatabaseAgent {
     /// `None` when there is none.
     pub(super) fn can_read(&self, place: shares::Place, query: &Query) -> [Option<bool>; 2] {
         let results = &query.results;
-        let set = results.sets.get(results.shown);
-        let messages = results.finished.is_some() && !results.messages.is_empty();
+        let [rows, messages] = self.shares.read(place, query);
         [
-            set.map(|set| self.shares.rows(place, set).is_some()),
-            messages.then(|| self.shares.messages(place, results).is_some()),
+            (results.shown < results.sets.len()).then_some(rows.is_some()),
+            shares::has_messages(query).then_some(messages.is_some()),
         ]
     }
 
@@ -452,9 +462,7 @@ impl DatabaseAgent {
         };
         let [rows, said] = self.can_read(place, view.read(cx).query());
         match (what, rows, said) {
-            (Shared::Result, Some(true), _) => {
-                self.shares.stop_result(place, view.read(cx).query())
-            }
+            (Shared::Result, Some(true), _) => self.shares.stop_result(place),
             (Shared::Messages, _, Some(true)) => self.shares.stop_messages(place),
             (Shared::Result, ..) => self.share_result(cx),
             (Shared::Messages, ..) => self.share_messages(cx),
@@ -462,35 +470,41 @@ impl DatabaseAgent {
         cx.notify();
     }
 
-    /// Let it read the shown result, as its filter leaves it, until another run
-    /// replaces it.
+    /// Let it read the shown result, as its filter leaves it, until another one
+    /// shows.
     pub fn share_result(&mut self, cx: &mut Context<Self>) {
-        self.share(cx, |shares, place, view, cx| {
-            shares.share_result(place, view.query(), cx);
+        self.share(cx, |shares, place, query, watch, cx| {
+            shares.share_result(place, query, watch, cx);
         });
     }
 
     /// Let it read what the shown query's last run said.
     pub fn share_messages(&mut self, cx: &mut Context<Self>) {
-        self.share(cx, |shares, place, view, _| {
-            shares.share_messages(place, view.query());
+        self.share(cx, |shares, place, query, watch, _| {
+            shares.share_messages(place, query, watch);
         });
     }
 
     /// What it already read stays in the conversation.
     pub fn stop_sharing(&mut self, cx: &mut Context<Self>) {
-        self.share(cx, |shares, place, _, _| shares.stop(place));
+        self.share(cx, |shares, place, _, _, _| shares.stop(place));
     }
 
     fn share(
         &mut self,
         cx: &mut Context<Self>,
-        change: impl FnOnce(&mut Shares, shares::Place, &super::view::DatabaseView, &App),
+        change: impl FnOnce(&mut Shares, shares::Place, &Query, Subscription, &App),
     ) {
         if let Some(screen) = self.screen.upgrade() {
             let view = screen.read(cx).view();
             if let Some(place) = desk::shown(&view, cx) {
-                change(&mut self.shares, place, view.read(cx), cx);
+                let watch = cx.observe(&view, |this, view, cx| {
+                    let queries = &view.read(cx).queries;
+                    if this.shares.settle(view.entity_id(), queries) {
+                        cx.notify();
+                    }
+                });
+                change(&mut self.shares, place, view.read(cx).query(), watch, cx);
             }
         }
         cx.notify();

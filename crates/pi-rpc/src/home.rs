@@ -87,7 +87,7 @@ pub fn resolve_homes() -> Homes {
     {
         return homes;
     }
-    memo_by_stamp(&HOMES, &launcher_config_path(), resolve_homes_uncached)
+    memo_by_stamp(&HOMES, &launcher_config_path(), own_homes)
 }
 
 /// `slot`'s value while `path` keeps the stamp it had when `compute` last ran.
@@ -108,7 +108,8 @@ fn memo_by_stamp<T: Clone>(
     value
 }
 
-fn resolve_homes_uncached() -> Homes {
+/// This computer's, wherever agents run.
+pub(crate) fn own_homes() -> Homes {
     if let Some(managed) = crate::launch::chosen_managed_install() {
         return managed.homes();
     }
@@ -348,6 +349,19 @@ pub fn pi_package(spec: &LaunchSpec) -> anyhow::Result<PathBuf> {
          launcher {launcher}, gentle-pi at {}; looked in:{tried}",
         root.display()
     ))
+}
+
+/// Pi's own command, as its package names it: what the launcher starts with
+/// this install's Node.
+pub(crate) fn pi_cli(spec: &LaunchSpec) -> anyhow::Result<PathBuf> {
+    let package = pi_package(spec)?;
+    let cli = || {
+        let manifest = std::fs::read(package.join("package.json")).ok()?;
+        let manifest: serde_json::Value = serde_json::from_slice(&manifest).ok()?;
+        let cli = package.join(manifest["bin"]["pi"].as_str()?);
+        (manifest["name"] == "@earendil-works/pi-coding-agent" && cli.is_file()).then_some(cli)
+    };
+    cli().ok_or_else(|| anyhow::anyhow!("Pi's own command isn't in {}", package.display()))
 }
 
 #[cfg(test)]

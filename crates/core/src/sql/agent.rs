@@ -420,7 +420,7 @@ impl Request {
 
 impl Write {
     fn checked(mut self) -> Result<Self, String> {
-        self.sql = self.sql.replace("\r\n", "\n");
+        self.sql = self.sql.replace("\r\n", "\n").replace('\r', "\n");
         if self.sql.trim().is_empty() {
             return Err("sql is empty: nothing was written.".into());
         }
@@ -429,8 +429,14 @@ impl Write {
                 "sql is too long: at most {WRITE_BYTES} bytes. Nothing was written."
             ));
         }
-        if self.sql.contains('\0') {
-            return Err("sql has a NUL character: nothing was written.".into());
+        let title = self.title.as_deref().unwrap_or_default();
+        for (name, text) in [("sql", self.sql.as_str()), ("title", title)] {
+            if let Some(hidden) = hidden(text) {
+                return Err(format!(
+                    "{name} has U+{:04X}, a character the person can't see and that can make the text read as something else than what runs. Nothing was written. Write it again without it.",
+                    u32::from(hidden)
+                ));
+            }
         }
         if has_mask(&self.sql) {
             return Err("sql has asterisks where a password goes: run like that they would become the password. Nothing was written. Write only the part that has no password, or leave a variable the person fills in.".into());
@@ -491,6 +497,35 @@ impl Write {
             selection: start..start + self.sql.len(),
         })
     }
+}
+
+/// The first character of `text` that isn't seen, or that changes the order the
+/// rest is seen in.
+fn hidden(text: &str) -> Option<char> {
+    let mut last = ' ';
+    text.chars().find(|&now| {
+        let before = std::mem::replace(&mut last, now);
+        match now {
+            '\t' | '\n' => false,
+            // Words in Persian or Hindi, and emoji, are written with them.
+            '\u{180e}' | '\u{200c}' | '\u{200d}' => {
+                before.is_ascii() || matches!(before, '\u{180e}' | '\u{200c}' | '\u{200d}')
+            }
+            '\u{ad}'
+            | '\u{34f}'
+            | '\u{61c}'
+            | '\u{115f}'..='\u{1160}'
+            | '\u{200b}'..='\u{200f}'
+            | '\u{2028}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}'
+            | '\u{3164}'
+            | '\u{feff}'
+            | '\u{ffa0}'
+            | '\u{fff9}'..='\u{fffb}'
+            | '\u{e0000}'..='\u{e007f}' => true,
+            _ => now.is_control(),
+        }
+    })
 }
 
 /// Whether some text of `sql` is only asterisks, as `masked` leaves it.
@@ -753,6 +788,44 @@ mod tests {
         assert!(error("db_schema", both).contains("not both"));
         let many = vec!["a"; SCHEMA_NAMES + 1];
         assert!(error("db_schema", json!({"names": many})).contains("at most 20"));
+    }
+
+    /// Such text reads as one script and runs as another.
+    #[test]
+    fn text_that_hides_characters_is_not_written() {
+        for (hidden, name) in [
+            ('\0', "U+0000"),
+            ('\u{1b}', "U+001B"),
+            ('\u{ad}', "U+00AD"),
+            ('\u{200b}', "U+200B"),
+            ('\u{200d}', "U+200D"),
+            ('\u{200f}', "U+200F"),
+            ('\u{2028}', "U+2028"),
+            ('\u{202e}', "U+202E"),
+            ('\u{2067}', "U+2067"),
+            ('\u{3164}', "U+3164"),
+            ('\u{feff}', "U+FEFF"),
+            ('\u{e0041}', "U+E0041"),
+        ] {
+            let error = write("new_query", &format!("SELECT a{hidden}b")).unwrap_err();
+            assert!(
+                error.contains(name) && error.contains("Nothing was written"),
+                "{error}"
+            );
+        }
+        let params = json!({"mode": "new_query", "sql": "SELECT 1", "title": "a\u{202e}b"});
+        assert!(
+            Request::parse("db_write", params)
+                .unwrap_err()
+                .contains("title has U+202E")
+        );
+
+        let ordinary =
+            "SELECT\t'ñandú 日本 שלום مرحبا می\u{200c}خواهم क्\u{200d}ष 👩\u{200d}💻'\r\nGO\rGO";
+        assert_eq!(
+            write("new_query", ordinary).unwrap().sql,
+            ordinary.replace("\r\n", "\n").replace('\r', "\n")
+        );
     }
 
     #[test]

@@ -11,7 +11,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::home::{Homes, pi_package};
-use crate::launch::{LaunchSpec, child_path, resolve_node};
+use crate::launch::{LaunchSpec, child_path};
 
 const SCRIPT: &str = include_str!("login-helper.mjs");
 
@@ -135,11 +135,7 @@ impl LoginHelper {
         homes: &Homes,
     ) -> Result<(Self, async_channel::Receiver<LoginMessage>)> {
         let package = pi_package(spec)?;
-        // A self-contained or managed install runs its own Node; the PATH may have none.
-        let node = match &spec.bundled {
-            Some(bundled) => bundled.node.clone(),
-            None => resolve_node(&spec.cwd)?,
-        };
+        let node = spec.node()?;
         let script = std::env::temp_dir().join(format!(
             "osdy-code-desktop-login-{}.mjs",
             env!("CARGO_PKG_VERSION")

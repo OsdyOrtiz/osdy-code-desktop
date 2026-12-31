@@ -62,6 +62,9 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
         "The assistant didn't start: its session doesn't have exactly its own tools ({tools})." => {
             "El asistente no se inició: su sesión no tiene exactamente sus propias herramientas ({tools})."
         }
+        "The assistant didn't start: something else is loaded in its session ({sources})." => {
+            "El asistente no se inició: hay algo más cargado en su sesión ({sources})."
+        }
         "Ask the assistant" => "Preguntar al asistente",
         "The assistant is working" => "El asistente está trabajando",
         "Database assistant" => "Asistente de base de datos",
