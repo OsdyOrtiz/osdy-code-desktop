@@ -107,6 +107,7 @@ impl FloatingAgent {
         let button = |id: &'static str, icon: IconName, tip: &'static str| {
             div()
                 .id(id)
+                .debug_selector(move || id.into())
                 .size(px(24.))
                 .flex()
                 .items_center()
@@ -158,7 +159,6 @@ impl FloatingAgent {
                     )
                     .child(
                         button(pop_id, IconName::ExternalLink, t("Open in its own window"))
-                            .debug_selector(move || pop_id.into())
                             .on_click(pop),
                     )
                     .child(button(end_id, IconName::X, t("End this agent")).on_click(end)),

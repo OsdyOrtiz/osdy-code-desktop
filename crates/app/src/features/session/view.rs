@@ -962,6 +962,7 @@ impl SessionView {
     // ── Empty and error states ─────────────────────────────────────────────
 
     fn render_hero(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let isolated = self.isolated.as_ref();
         // The app's own version, not the Gentle Shell backend's.
         let version = env!("CARGO_PKG_VERSION");
         let needs_sign_in =
@@ -1006,14 +1007,18 @@ impl SessionView {
             .min_w_0()
             .items_center()
             .gap_1()
-            .child(banner)
-            .child(
-                div()
-                    .font_family(ui::mono())
-                    .text_size(ui::code_rems(12.))
-                    .text_color(ui::faint())
-                    .child(if version.is_empty() { String::new() } else { format!("v{version}") }),
-            )
+            .map(|this| match isolated {
+                Some(isolated) => {
+                    this.child(self.column().child(self.render_examples(isolated, cx)))
+                }
+                None => this.child(banner).child(
+                    div()
+                        .font_family(ui::mono())
+                        .text_size(ui::code_rems(12.))
+                        .text_color(ui::faint())
+                        .child(if version.is_empty() { String::new() } else { format!("v{version}") }),
+                ),
+            })
             .when(needs_sign_in, |this| {
                 this.child(self.column().items_center().child(ui::appear(
                     "hero-sign-in-card",
@@ -1206,17 +1211,20 @@ impl SessionView {
                             )
                     }))
                     .child(div().flex_1())
-                    .child(folder_missing_action(
-                        "folder-missing-workspace",
-                        |button| {
-                            button
-                                .primary()
-                                .label(t("New conversation in workspace"))
-                                .on_click(cx.listener(|_, _, _, cx| {
-                                    cx.emit(super::SessionEvent::NewInWorkspace)
-                                }))
-                        },
-                    )),
+                    // An isolated session has no workspace to go to.
+                    .when(self.isolated.is_none(), |row| {
+                        row.child(folder_missing_action(
+                            "folder-missing-workspace",
+                            |button| {
+                                button
+                                    .primary()
+                                    .label(t("New conversation in workspace"))
+                                    .on_click(cx.listener(|_, _, _, cx| {
+                                        cx.emit(super::SessionEvent::NewInWorkspace)
+                                    }))
+                            },
+                        ))
+                    }),
             )
             .into_any_element()
     }

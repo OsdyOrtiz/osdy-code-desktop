@@ -25,6 +25,7 @@ mod builtins;
 mod events;
 pub(super) mod floating_agent;
 pub mod input_style;
+pub mod isolated;
 mod known_models;
 mod lifecycle;
 mod reads;
@@ -171,6 +172,8 @@ pub struct SessionView {
     canvas: Option<PathBuf>,
     /// The browser page this agent was opened beside.
     browser_tab: Option<String>,
+    /// It has only these tools (see [`isolated`]).
+    isolated: Option<isolated::Isolated>,
     /// The loopback dev-server URLs this agent printed, for the phone's previews.
     previews: PreviewUrls,
     /// The Osdy Office id of the saved pane this agent was restored from, for
@@ -462,6 +465,7 @@ impl SessionView {
             genui_mode: crate::features::genui::mode::mode(cx),
             canvas: None,
             browser_tab: None,
+            isolated: None,
             previews: PreviewUrls::default(),
             office_id: None,
             manual_grant: Default::default(),
@@ -993,6 +997,9 @@ impl SessionView {
     /// (terminal-only ones marked), then Gentle Shell's, without the ones
     /// that do nothing here.
     pub fn commands(&self) -> Vec<gentle_core::commands::SlashCommand> {
+        if self.isolated.is_some() {
+            return Vec::new();
+        }
         let localized = builtins::BUILTINS
             .iter()
             .map(|&(name, description)| (name, t(description)))
@@ -1251,8 +1258,8 @@ impl SessionView {
     /// [`double_interrupt::WINDOW`] and a second within it asks the window to
     /// close the pane, as ⌘W does. Nothing reaches the agent. Off macOS
     /// Ctrl+C is also Copy, which wins while text is selected. Any other key
-    /// starts over, and a held key never counts. A canvas's agent has no pane
-    /// of its own: there Ctrl+C only stops.
+    /// starts over, and a held key never counts. A canvas's agent, or an
+    /// isolated one, has no pane of its own: there Ctrl+C only stops.
     fn interrupt_key(
         &mut self,
         keystroke: &Keystroke,
@@ -1288,7 +1295,7 @@ impl SessionView {
             self.stop(cx);
         }
         let now = std::time::Instant::now();
-        let idle = !busy && self.canvas.is_none();
+        let idle = !busy && self.canvas.is_none() && self.isolated.is_none();
         match self.live.double_interrupt.press(now, idle, held) {
             Outcome::Interrupt => {}
             Outcome::Hint => {

@@ -20,7 +20,9 @@ impl SessionView {
     /// which model it runs (a prompt given at launch), the request waits for
     /// `get_state` (see [`Self::name_chat_when_ready`]).
     pub(super) fn name_chat_from(&mut self, text: &str, cx: &mut Context<Self>) {
-        if !agent_chat::get(Preference::AutoChatTitle, cx) {
+        // The title is asked in an ordinary session, which an isolated one's
+        // text must not reach.
+        if self.isolated.is_some() || !agent_chat::get(Preference::AutoChatTitle, cx) {
             return;
         }
         let key = self.title_key();
