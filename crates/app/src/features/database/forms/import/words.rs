@@ -3,6 +3,7 @@
 use gentle_core::sql::import::{Blocker, Reason, Why};
 use gentle_core::sql::rows::Misfit;
 
+use crate::features::database::design::grouped;
 use crate::shared::i18n::t;
 
 /// Why a column gets its type.
@@ -31,7 +32,7 @@ pub(super) fn reason(reason: Reason) -> &'static str {
 pub(super) fn why(why: Why) -> String {
     match why {
         Why::Misfit(Misfit::TooLong(most)) => {
-            t("Longer than the {count} its column takes").replace("{count}", &most.to_string())
+            t("Longer than the {count} its column takes").replace("{count}", &grouped(most as u64))
         }
         why => t(match why {
             Why::Misfit(Misfit::Null) => "Empty, and its column can't be",

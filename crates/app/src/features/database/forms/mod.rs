@@ -72,13 +72,11 @@ pub(super) enum Form {
         principal: Option<String>,
     },
     /// Scripts of a database's objects and data, with these ones chosen.
-    #[allow(dead_code, reason = "the menus that open it come with the explorer's")]
     Dump {
         database: String,
         objects: Vec<Node>,
     },
     /// A file into a new table, or into this one.
-    #[allow(dead_code, reason = "the menus that open it come with the explorer's")]
     Import {
         database: String,
         table: Option<Node>,

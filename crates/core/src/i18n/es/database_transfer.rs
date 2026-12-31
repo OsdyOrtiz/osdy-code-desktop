@@ -9,6 +9,8 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
             "La lista del servidor es demasiado larga para leerla."
         }
         "line {line}" => "línea {line}",
+        "Generate scripts…" => "Generar scripts…",
+        "Import data…" => "Importar datos…",
         // Generating scripts: the objects.
         "Generate scripts of “{name}”" => "Generar scripts de “{name}”",
         "Search objects" => "Buscar objetos",
@@ -67,6 +69,29 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
         }
         "Rows written, all that the server sent: {rows}" => {
             "Filas escritas, todas las que envió el servidor: {rows}"
+        }
+        "These columns have a mask: unless this login has the UNMASK permission, the script has the mask and not the real value:" => {
+            "Estas columnas tienen máscara: si este inicio de sesión no tiene el permiso UNMASK, el script lleva la máscara y no el valor real:"
+        }
+        "{name}: only the data was asked for" => "{name}: solo se pidieron los datos",
+        "{name}: this kind of object isn't scripted" => {
+            "{name}: no se escribe el script de este tipo de objeto"
+        }
+        "{name}: encrypted, or this login may not see its definition" => {
+            "{name}: está cifrado, o este inicio de sesión no puede ver su definición"
+        }
+        "{name}, without {part}" => "{name}, sin {part}",
+        "The data of {name}: this login can't see one of its columns" => {
+            "Los datos de {name}: este inicio de sesión no puede ver una de sus columnas"
+        }
+        "The data of {name}: this login can't see it, or none of its columns takes a value" => {
+            "Los datos de {name}: este inicio de sesión no puede verla, o ninguna de sus columnas admite valores"
+        }
+        "The data of {name}: {column} is {type}, which can't be written whole" => {
+            "Los datos de {name}: {column} es {type}, que no se puede escribir completo"
+        }
+        "The data of {name}: {column} has a type of its own, which can't be written whole" => {
+            "Los datos de {name}: {column} es de un tipo propio, que no se puede escribir completo"
         }
         "Generate another" => "Generar otro",
         "Write it to a file" => "Escribirlo en un archivo",
@@ -201,6 +226,7 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
         "Digits, and how many are decimals" => "Dígitos, y cuántos son decimales",
         "Decimals of its seconds" => "Decimales de sus segundos",
         "In the primary key" => "En la clave primaria",
+        "Empty cells go in as an empty text" => "Lo vacío entra como texto vacío",
         "It can be empty (NULL)" => "Puede estar vacía (NULL)",
         "How its numbers are written" => "Cómo se escriben sus números",
         "What goes first in its dates" => "Qué va primero en sus fechas",

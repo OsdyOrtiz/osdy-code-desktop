@@ -2,7 +2,7 @@
 
 use std::ops::Range;
 
-use gentle_core::sql::import::{Delimiter, Encoding, LISTED, Table};
+use gentle_core::sql::import::{Blank, Delimiter, Encoding, LISTED, Table};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::ButtonVariants as _;
 use gpui_kit::component::checkbox::Checkbox;
@@ -14,13 +14,15 @@ use gpui_kit::component::{ActiveTheme as _, Disableable as _, Icon, Sizable as _
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use super::super::dump::parts::{button, check, choice, close_button, menu, room};
+use super::super::dump::parts::{CONTROL, button, check, choice, close_button, menu, room};
 use super::super::fields::{labelled, line};
 use super::reading::{Choices, odd};
 use super::sending::How;
 use super::target::{Primary, TYPES, Which, place_of, size_of};
 use super::{Checked, Importer, Run, Step, said, words};
+use crate::features::database::design::grouped;
 use crate::features::database::results::{heading, preview};
+use crate::features::database::tabs::level_gutter;
 use crate::shared::i18n::t;
 use crate::shared::ui;
 
@@ -46,6 +48,8 @@ const SHOWN_ROWS: usize = 8;
 const SHOWN_COLUMNS: usize = 30;
 /// The height of a row, in px at 100 %.
 const ROW: f32 = 28.;
+/// What `nvarchar(4000) NOT NULL` takes.
+const KIND: Rems = rems(184. / 16.);
 /// Of the destination's columns and their settings.
 const PAGE: Rems = rems(330. / 16.);
 
@@ -176,8 +180,8 @@ impl Importer {
             return page;
         };
         let count = t("{rows} rows and {columns} columns")
-            .replace("{rows}", &read.table.rows.len().to_string())
-            .replace("{columns}", &read.table.headers.len().to_string());
+            .replace("{rows}", &grouped(read.table.rows.len() as u64))
+            .replace("{columns}", &grouped(read.table.headers.len() as u64));
         let warnings = read.table.warnings.iter();
         page.child(self.render_choices(cx))
             .child(
@@ -285,7 +289,7 @@ impl Importer {
                 },
             )
             .self_end()
-            .pb_1(),
+            .h(CONTROL),
         )
     }
 
@@ -330,7 +334,7 @@ impl Importer {
                     .children(rows),
             )
             .when(more > 0, |list| {
-                let text = t("…and {count} more columns").replace("{count}", &more.to_string());
+                let text = t("…and {count} more columns").replace("{count}", &grouped(more as u64));
                 list.child(line(text, ui::muted()))
             })
     }
@@ -358,7 +362,11 @@ impl Importer {
             let chosen = self.target.table.as_ref().map(|node| {
                 labelled(
                     t("Table"),
-                    div().text_sm().text_color(ui::fg()).child(node.label()),
+                    h_flex()
+                        .h(CONTROL)
+                        .text_sm()
+                        .text_color(ui::fg())
+                        .child(node.label()),
                 )
             });
             page()
@@ -452,7 +460,7 @@ impl Importer {
                             },
                         )
                         .self_end()
-                        .pb_1(),
+                        .h(CONTROL),
                     )
                     .when(target.id, |row| {
                         row.child(
@@ -555,11 +563,10 @@ impl Importer {
             }
             _ => {
                 let draft = &target.drafts[at];
-                let key = target.primary == Primary::Columns && draft.in_key;
                 (
                     draft.name.clone(),
                     draft.kind.to_string(),
-                    draft.nullable && !key,
+                    target.takes_null(draft),
                 )
             }
         };
@@ -602,7 +609,8 @@ impl Importer {
             )
             .child(
                 cut(format!("{kind}{}", if null { "" } else { " NOT NULL" }))
-                    .flex_1()
+                    .flex_none()
+                    .w(KIND)
                     .font_family(ui::mono())
                     .text_color(ui::muted()),
             )
@@ -634,7 +642,8 @@ impl Importer {
         let draft = target
             .source(at)
             .and_then(|column| target.drafts.get(column));
-        box_.children(self.render_question(at, cx))
+        box_.children(self.render_blank(at, cx))
+            .children(self.render_question(at, cx))
             .children(draft.map(|draft| {
                 let values = draft.proposal.examples.iter();
                 v_flex()
@@ -762,6 +771,22 @@ impl Importer {
             })
     }
 
+    /// What an empty cell is where `NULL` can't go.
+    fn render_blank(&self, at: usize, cx: &mut Context<Self>) -> Option<Div> {
+        let blank = self.target.blank(at)?;
+        Some(check(
+            "database-import-blank",
+            t("Empty cells go in as an empty text"),
+            blank == Blank::Text,
+            cx,
+            move |this: &mut Self, on, _, _| {
+                let blank = if on { Blank::Text } else { Blank::Null };
+                this.target.set_blank(at, blank);
+                this.changed();
+            },
+        ))
+    }
+
     /// How a column's numbers or dates read.
     fn render_question(&self, at: usize, cx: &mut Context<Self>) -> Option<Div> {
         let question = self.target.question(at)?;
@@ -803,7 +828,7 @@ impl Importer {
         let more = if left.len() > NAMED { "…" } else { "" };
         let names = left[..left.len().min(NAMED)].join(", ");
         let text = t("Columns of the file that don't go in ({count}): {names}")
-            .replace("{count}", &left.len().to_string())
+            .replace("{count}", &grouped(left.len() as u64))
             .replace("{names}", &format!("{names}{more}"));
         Some(line(text, ui::warning()).debug_selector(|| "database-import-left-out".into()))
     }
@@ -815,7 +840,7 @@ impl Importer {
         let check = &checked.check;
         if checked.script.is_some() {
             let text = t("All of it fits: {count} rows.")
-                .replace("{count}", &checked.table.rows.len().to_string());
+                .replace("{count}", &grouped(checked.table.rows.len() as u64));
             return page()
                 .child(
                     h_flex()
@@ -866,7 +891,7 @@ impl Importer {
                     div()
                         .flex_none()
                         .text_color(ui::danger())
-                        .child(count.to_string()),
+                        .child(grouped(*count as u64)),
                 )
                 .child(words::why(*why))
         });
@@ -917,7 +942,7 @@ impl Importer {
                         .gap_1()
                         .when(all > check.issues.len(), |list| {
                             let text =
-                                t("The first {count}:").replace("{count}", &LISTED.to_string());
+                                t("The first {count}:").replace("{count}", &grouped(LISTED as u64));
                             list.child(line(text, ui::muted()))
                         })
                         .child(
@@ -939,7 +964,7 @@ impl Importer {
             .replace("{server}", &origin.server)
             .replace("{database}", &self.link.database);
         let rows = t("{rows} rows go to {table}. All of it is written, or nothing.")
-            .replace("{rows}", &checked.table.rows.len().to_string())
+            .replace("{rows}", &grouped(checked.table.rows.len() as u64))
             .replace("{table}", &self.target.title(cx));
         page()
             .child(
@@ -954,14 +979,22 @@ impl Importer {
                     .gap_1()
                     .child(line(t("What will run, with its first rows"), ui::muted()))
                     .child(
-                        ui::well_box().h(rems(300. / 16.)).child(
-                            Editor::new(&self.preview)
-                                .readonly(true)
-                                .appearance(false)
-                                .font_family(ui::mono())
-                                .text_size(ui::code_rems(12.))
-                                .size_full(),
-                        ),
+                        ui::well_box()
+                            .relative()
+                            .h(rems(300. / 16.))
+                            .overflow_hidden()
+                            .child(
+                                Editor::new(&self.preview)
+                                    .readonly(true)
+                                    .appearance(false)
+                                    .font_family(ui::mono())
+                                    .text_size(ui::code_rems(12.))
+                                    .size_full(),
+                            )
+                            .child(level_gutter(
+                                self.preview.clone(),
+                                ui::popover_bg().blend(ui::well()),
+                            )),
                     ),
             )
     }
@@ -973,8 +1006,8 @@ impl Importer {
             "Importing…"
         });
         let rows = t("{count} of {total} rows")
-            .replace("{count}", &run.rows.to_string())
-            .replace("{total}", &run.total.to_string());
+            .replace("{count}", &grouped(run.rows as u64))
+            .replace("{total}", &grouped(run.total as u64));
         let percent = run.rows as f32 / run.total.max(1) as f32 * 100.;
         v_flex()
             .debug_selector(|| "database-import-progress".into())

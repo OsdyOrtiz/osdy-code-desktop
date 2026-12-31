@@ -11,6 +11,7 @@ use gentle_core::sql::import::{
 };
 
 use super::super::dump::parts::size;
+use crate::features::database::design::grouped;
 use crate::shared::i18n::t;
 
 /// How to read it; what is `None` is found.
@@ -75,7 +76,7 @@ fn explain(refused: &Refused) -> String {
         ),
         Refused::TooLarge(Limit::Cells) => limit(
             "It has too many cells: at most {limit}.",
-            MAX_CELLS.to_string(),
+            grouped(MAX_CELLS as u64),
         ),
         Refused::TooLarge(Limit::Text) => limit(
             "Its text is too long: at most {limit}.",
@@ -111,7 +112,7 @@ pub(super) fn odd(warning: &Warning, table: &Table) -> String {
             "Characters that aren't valid in this encoding, shown as �: {count}. Try another encoding"
         }
     })
-    .replace("{count}", &warning.count.to_string());
+    .replace("{count}", &grouped(warning.count as u64));
     if warning.first.is_empty() {
         return text;
     }

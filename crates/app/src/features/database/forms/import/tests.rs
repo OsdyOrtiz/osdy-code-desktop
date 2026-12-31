@@ -4,7 +4,7 @@
 use std::path::PathBuf;
 
 use async_channel::Sender;
-use gentle_core::sql::import::{NumberFormat, Type, UNDO, batches};
+use gentle_core::sql::import::{Blank, NumberFormat, Type, UNDO, batches};
 use gentle_core::sql::results::ResultSet;
 use gentle_core::sql::rows::WRITTEN;
 use gpui_kit::component::WindowExt as _;
@@ -645,4 +645,108 @@ fn the_columns_of_a_table_chosen_before_are_not_taken_for_the_new_ones(cx: &mut 
     assert_eq!(step(&form, cx), Step::Destination);
     played.answer(cx, "N'Ventas'", Ok(one("b")));
     assert_eq!(to(cx).unwrap(), "b");
+}
+
+/// The insert of a review that goes well, from the destination.
+fn insert(form: &WeakEntity<Importer>, cx: &mut VisualTestContext) -> String {
+    click(cx, "database-import-next");
+    form.read_with(cx, |form, _| {
+        let checked = form.checked.as_ref().unwrap();
+        let mut batches = batches(&checked.table, &checked.import).expect("it doesn't fit");
+        batches.nth(1).unwrap().sql
+    })
+    .unwrap()
+}
+
+#[gpui_kit::test]
+fn an_empty_cell_can_go_as_an_empty_text_where_null_cannot(cx: &mut TestAppContext) {
+    let temp = Temp::new();
+    let (view, _open, opened, cx) = pane(cx, &temp, false);
+    let (form, mut played) = importing(&view, &opened, cx);
+    load(&form, cx, file(&temp, "a.csv", "n;t\n1;uno\n;\n3;\n"));
+    click(cx, "database-import-next");
+    let show = |cx: &mut VisualTestContext, at| {
+        form.update_in(cx, |form, window, cx| form.show_column(at, window, cx))
+            .unwrap();
+        drawn(cx, "database-import-blank")
+    };
+    // It takes NULL, as it was proposed.
+    assert!(!show(cx, 1));
+    click(cx, "database-import-null");
+    assert!(show(cx, 1));
+    // The line of the problem leads to the choice.
+    click(cx, "database-import-next");
+    click(cx, "database-import-issue-0");
+    click(cx, "database-import-blank");
+    let sql = insert(&form, cx);
+    assert!(sql.contains("(1, N'uno'),\n    (3, N'')"), "{sql}");
+    // Not for a number, and not once it takes NULL again.
+    click(cx, "database-import-back");
+    assert!(!show(cx, 0) && show(cx, 1));
+    click(cx, "database-import-null");
+    assert!(!drawn(cx, "database-import-blank"));
+    let sql = insert(&form, cx);
+    assert!(sql.contains("(3, NULL)"), "{sql}");
+
+    // A table that is there, whose column can't.
+    click(cx, "database-import-back");
+    form.update_in(cx, |form, window, cx| {
+        form.target.existing = true;
+        let table = form.tables.as_ref().unwrap()[0].clone();
+        form.pick_table(table, window, cx);
+    })
+    .unwrap();
+    let mut columns = ResultSet::default();
+    columns.push(column("t", "nvarchar", "100", ["0", "0", "0"]));
+    columns.push(column("u", "nvarchar", "100", ["1", "0", "0"]));
+    played.answer(cx, "has_default", Ok(columns));
+    assert!(!show(cx, 1) && show(cx, 0));
+    form.read_with(cx, |form, _| {
+        assert_eq!(form.target.blank(0), Some(Blank::Null))
+    })
+    .unwrap();
+    click(cx, "database-import-blank");
+    let sql = insert(&form, cx);
+    assert!(sql.contains("(N'uno'),\n    (N'')"), "{sql}");
+    // It is the column's, whatever fills it.
+    form.update(cx, |form, _| {
+        form.target.fill(0, Some(0));
+        assert_eq!(form.target.blank(0), Some(Blank::Text));
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn from_a_tables_menu_it_opens_on_that_table(cx: &mut TestAppContext) {
+    let temp = Temp::new();
+    let (view, _open, opened, cx) = pane(cx, &temp, false);
+    let table = gentle_core::sql::dump::parse_objects("Ventas", &set(&TABLES[1..])).remove(0);
+    view.update_in(cx, |view, window, cx| {
+        let table = Some(table);
+        let form = Form::Import {
+            database: "Ventas".into(),
+            table,
+        };
+        view.open_form(form, window, cx);
+    });
+    let mut played = opened.borrow_mut().pop().unwrap();
+    played.connect(cx, "Ventas");
+    played.answer(cx, "sys.procedures", Ok(set(TABLES)));
+    played.answer(cx, "sys.schemas", Ok(set(&[&["dbo"]])));
+    // Its columns, asked without choosing it again.
+    let mut columns = ResultSet::default();
+    columns.push(column("a", "int", "4", ["1", "0", "0"]));
+    played.answer(cx, "N'Ventas'", Ok(columns));
+    let position = cx.debug_bounds("database-import-drop").unwrap().center();
+    let paths = ExternalPaths(vec![file(&temp, "a.csv", "a\n1\n")].into());
+    cx.simulate_event(FileDropEvent::Entered { position, paths });
+    cx.simulate_event(FileDropEvent::Submit { position });
+    cx.run_until_parked();
+    click(cx, "database-import-next");
+    assert!(drawn(cx, "database-import-column-0") && !drawn(cx, "database-import-name"));
+    click(cx, "database-import-next");
+    assert!(drawn(cx, "database-import-fits"));
+    click(cx, "database-import-next");
+    click(cx, "database-import-run");
+    assert!(!batch(&mut played).contains("CREATE TABLE [Ventas]"));
 }

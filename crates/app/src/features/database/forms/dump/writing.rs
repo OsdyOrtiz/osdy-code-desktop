@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use async_channel::Sender;
-use gentle_core::sql::dump::{Dump, Origin, Plan, Step, TableData};
+use gentle_core::sql::dump::{Dump, LeftOut, Origin, Plan, Step, TableData};
 use gentle_core::sql::results::ResultSet;
 
 use crate::features::database::driver::{Driver, Message, StreamEnd, Streamed};
@@ -45,7 +45,7 @@ pub(super) struct Progress {
 pub(super) struct Whole {
     /// Each table with its rows, as many as the server sent.
     pub(super) tables: Vec<(String, u64)>,
-    pub(super) left_out: Vec<String>,
+    pub(super) left_out: Vec<LeftOut>,
     /// Unless it went to a file.
     pub(super) text: Option<String>,
 }

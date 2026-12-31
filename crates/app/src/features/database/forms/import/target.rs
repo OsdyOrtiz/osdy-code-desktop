@@ -81,6 +81,8 @@ pub(super) struct Draft {
     /// In the primary key, when it is by columns.
     pub(super) in_key: bool,
     pub(super) reading: Reading,
+    /// What an empty cell is in it, once it can't be `NULL`.
+    pub(super) blank: Blank,
 }
 
 impl Draft {
@@ -95,6 +97,7 @@ impl Draft {
             nullable: proposal.nullable,
             in_key: false,
             reading: proposal.reading,
+            blank: Blank::Null,
         }
     }
 
@@ -283,13 +286,43 @@ impl Target {
         }
     }
 
+    /// What an empty cell is in a filled column of text that can't be `NULL`;
+    /// `None` for any other, where it is `NULL`.
+    pub(super) fn blank(&self, at: usize) -> Option<Blank> {
+        if self.existing {
+            let column = &self.to.as_ref()?.columns.get(at)?.column;
+            let fill = self.fills.get(at).copied().flatten()?;
+            return (is_text(&column.kind) && !column.nullable).then_some(fill.blank);
+        }
+        let draft = self.drafts.get(at)?;
+        let text = matches!(draft.kind, Type::Text(_));
+        (draft.include && text && !self.takes_null(draft)).then_some(draft.blank)
+    }
+
+    pub(super) fn set_blank(&mut self, at: usize, blank: Blank) {
+        if self.existing {
+            if let Some(Some(fill)) = self.fills.get_mut(at) {
+                fill.blank = blank;
+            }
+        } else if let Some(draft) = self.drafts.get_mut(at) {
+            draft.blank = blank;
+        }
+    }
+
+    /// Whether a new table's column can be `NULL`: in its key, none can.
+    pub(super) fn takes_null(&self, draft: &Draft) -> bool {
+        draft.nullable && !(self.primary == Primary::Columns && draft.in_key)
+    }
+
     /// Fill a column of the table that is there with one of the file's.
     pub(super) fn fill(&mut self, at: usize, column: Option<usize>) {
+        // What an empty cell is goes with the table's column.
+        let blank = self.blank(at).unwrap_or_default();
         let fill = column.and_then(|column| {
             Some(Fill {
                 column,
                 reading: self.drafts.get(column)?.found.reading,
-                blank: Blank::Null,
+                blank,
             })
         });
         if let Some(place) = self.fills.get_mut(at) {
@@ -342,11 +375,10 @@ impl Target {
         let included: Vec<_> = (self.drafts.iter().enumerate())
             .filter(|(_, draft)| draft.include)
             .collect();
-        let by_columns = self.primary == Primary::Columns;
         let columns = included.iter().map(|(_, draft)| NewColumn {
             name: draft.name.trim().to_owned(),
             kind: draft.kind,
-            nullable: draft.nullable && !(by_columns && draft.in_key),
+            nullable: self.takes_null(draft),
         });
         let chosen = included.iter().enumerate();
         let chosen = chosen.filter(|(_, (_, draft))| draft.in_key);
@@ -368,7 +400,7 @@ impl Target {
                     Some(Fill {
                         column: *column,
                         reading: draft.reading,
-                        blank: Blank::Null,
+                        blank: self.blank(*column).unwrap_or_default(),
                     })
                 })
                 .collect(),

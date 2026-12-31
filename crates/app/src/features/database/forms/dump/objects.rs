@@ -16,6 +16,7 @@ use gpui_kit::*;
 use super::super::fields::line;
 use super::Dumper;
 use super::parts::{button, size};
+use crate::features::database::design::grouped;
 use crate::shared::i18n::t;
 use crate::shared::ui;
 
@@ -161,7 +162,7 @@ pub(super) fn rows_of(rows: u64) -> String {
     } else {
         "{count} rows"
     })
-    .replace("{count}", &rows.to_string())
+    .replace("{count}", &grouped(rows))
 }
 
 impl Dumper {
@@ -174,8 +175,8 @@ impl Dumper {
     pub(super) fn render_objects(&self, cx: &mut Context<Self>) -> Div {
         let objects = &self.objects;
         let count = t("{chosen} of {count} chosen")
-            .replace("{chosen}", &objects.chosen.len().to_string())
-            .replace("{count}", &objects.all.len().to_string());
+            .replace("{chosen}", &grouped(objects.chosen.len() as u64))
+            .replace("{count}", &grouped(objects.all.len() as u64));
         let head = h_flex()
             .gap_1()
             .child(line(count, ui::muted()).flex_1().min_w_0())
@@ -237,7 +238,11 @@ impl Dumper {
             Row::Kind(folder, range, listed) => {
                 let places = listed[range.clone()].to_vec();
                 let chosen = places.iter().filter(|at| objects.chosen.contains(at));
-                let count = format!("{}/{}", chosen.count(), places.len());
+                let count = format!(
+                    "{}/{}",
+                    grouped(chosen.count() as u64),
+                    grouped(places.len() as u64)
+                );
                 (t(folder.label()).to_owned(), places, count)
             }
             Row::One(place) => {

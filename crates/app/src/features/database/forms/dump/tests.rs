@@ -6,7 +6,9 @@ use std::path::Path;
 use std::rc::Rc;
 
 use async_channel::Sender;
+use gentle_core::sql::catalog::Kind;
 use gentle_core::sql::connection::Connection;
+use gentle_core::sql::dump::{LeftOut, LeftOutWhy, NoData};
 use gentle_core::sql::results::{MAX_ROWS, ResultSet};
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::{Entity, TestAppContext, VisualTestContext, WeakEntity};
@@ -445,7 +447,7 @@ fn what_is_not_in_the_script_is_in_view(cx: &mut TestAppContext) {
     assert!(drawn(cx, "database-dump-left-out"));
     form.read_with(cx, |form, _| {
         let whole = form.ended.as_ref().unwrap().how.as_ref().unwrap();
-        assert!(whole.left_out[0].starts_with("[dbo].[Resumen]: encrypted"));
+        assert!(whole.left_out[0].why == LeftOutWhy::Hidden);
     })
     .unwrap();
 }
@@ -500,4 +502,74 @@ fn the_objects_given_come_chosen_and_the_search_only_hides(cx: &mut TestAppConte
     assert_eq!(nodes(cx).unwrap().len(), 2);
     click(cx, "database-dump-none");
     assert_eq!(nodes(cx).unwrap(), given);
+}
+
+#[gpui_kit::test]
+fn masked_values_are_in_view_apart(cx: &mut TestAppContext) {
+    let temp = Temp::new();
+    let (view, _open, opened, cx) = pane(cx, &temp, false);
+    let (_, mut played) = dumping(&view, &opened, cx, SMALL, What::Data);
+    click(cx, "database-dump-row-1");
+    generate(cx, &folder(&temp).join("copia.sql"));
+    played.answer(cx, "sql_expression_dependencies", Ok(set(&[])));
+    let masked: &[&str] = &["id", "int", "0", "0", "0", "0", "1", "NULL", "1"];
+    played.answer(cx, "is_masked", Ok(set(&[masked])));
+    let (_, to) = played.sent.stream().unwrap();
+    give(cx, &to, rows(0, 1));
+    whole(cx, &to, 1);
+    assert!(drawn(cx, "database-dump-masked") && drawn(cx, "database-dump-tables"));
+    // Nothing is missing: they are there, with a mask.
+    assert!(!drawn(cx, "database-dump-left-out"));
+}
+
+#[test]
+fn what_is_left_out_is_said_in_the_apps_language() {
+    use gentle_core::i18n::Language;
+    let kind = |kind: Option<&str>| NoData::Type {
+        column: "[c]".into(),
+        kind: kind.map(str::to_owned),
+    };
+    let all = [
+        (LeftOutWhy::OnlyData, "[t]: solo se pidieron los datos"),
+        (
+            LeftOutWhy::Kind(Kind::Type),
+            "[t]: no se escribe el script de este tipo de objeto",
+        ),
+        (
+            LeftOutWhy::Hidden,
+            "[t]: está cifrado, o este inicio de sesión no puede ver su definición",
+        ),
+        (
+            LeftOutWhy::Part("[FK] (FOREIGN KEY)".into()),
+            "[t], sin [FK] (FOREIGN KEY)",
+        ),
+        (
+            LeftOutWhy::NoData(NoData::HiddenColumn),
+            "Los datos de [t]: este inicio de sesión no puede ver una de sus columnas",
+        ),
+        (
+            LeftOutWhy::NoData(NoData::Nothing),
+            "Los datos de [t]: este inicio de sesión no puede verla, o ninguna de sus columnas admite valores",
+        ),
+        (
+            LeftOutWhy::NoData(kind(Some("sql_variant"))),
+            "Los datos de [t]: [c] es sql_variant, que no se puede escribir completo",
+        ),
+        (
+            LeftOutWhy::NoData(kind(None)),
+            "Los datos de [t]: [c] es de un tipo propio, que no se puede escribir completo",
+        ),
+        (
+            LeftOutWhy::Masked(vec!["[a]".into(), "[b]".into()]),
+            "[t]: [a], [b]",
+        ),
+    ];
+    for (why, spanish) in all {
+        let name = "[t]".to_owned();
+        let left = LeftOut { name, why };
+        let said = crate::shared::i18n::with_test_language(Language::Spanish, || {
+            super::words::left_out(&left)
+        });
+        assert_eq!(said, spanish);
+    }
 }

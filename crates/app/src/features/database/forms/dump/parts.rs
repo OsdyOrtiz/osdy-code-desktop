@@ -20,6 +20,9 @@ use crate::features::database::view::{DatabaseView, Origin, connecting_line, pro
 use crate::shared::i18n::t;
 use crate::shared::ui;
 
+/// As tall as a text field, so that what goes beside one is level with it.
+pub(in super::super) const CONTROL: Rems = rems(34. / 16.);
+
 /// The form's connection.
 pub(in super::super) struct Link {
     pub(in super::super) origin: Origin,
@@ -275,6 +278,7 @@ pub(in super::super) fn choice<S: 'static>(
         cx.notify();
     });
     h_flex()
+        .h(CONTROL)
         .debug_selector(move || id.into())
         .child(ui::segmented(id, labels, selected, choose))
 }
@@ -314,7 +318,10 @@ pub(in super::super) fn menu<S: 'static>(
                 )
             })
         });
-    h_flex().debug_selector(move || id.into()).child(button)
+    h_flex()
+        .h(CONTROL)
+        .debug_selector(move || id.into())
+        .child(button)
 }
 
 /// `1.5 MB`.

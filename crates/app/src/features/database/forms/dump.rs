@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use gentle_core::sql::catalog::{Kind, Node};
 use gentle_core::sql::dump::{
-    Options, Origin as Source, Plan, objects_query, parse_objects, parse_sizes,
+    LeftOut, LeftOutWhy, Options, Origin as Source, Plan, objects_query, parse_objects, parse_sizes,
 };
 use gentle_core::usage::time::civil_from_days;
 use gpui_kit::assets::IconName;
@@ -22,6 +22,7 @@ use gpui_kit::component::{Disableable as _, Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use super::super::design::grouped;
 use super::super::results::heading;
 use super::super::view::{DatabaseView, Origin, warn};
 use super::fields::{labelled, line};
@@ -34,6 +35,7 @@ mod objects;
 pub(super) mod parts;
 #[cfg(test)]
 pub(super) mod tests;
+mod words;
 mod writing;
 
 use self::objects::{Objects, rows_of};
@@ -439,7 +441,7 @@ fn explain(why: &Why) -> String {
         Why::Unreadable(table, row) => {
             t("A value of {table}, in its row {row}, didn't come as it was asked for.")
                 .replace("{table}", table)
-                .replace("{row}", &row.to_string())
+                .replace("{row}", &grouped(*row))
         }
         Why::Miscounted(table) => {
             t("The rows written of {table} aren't as many as the server sent.")
@@ -527,8 +529,8 @@ impl Dumper {
             _ => None,
         };
         let tables = t("Tables done: {done} of {count}")
-            .replace("{done}", &run.done.0.to_string())
-            .replace("{count}", &run.tables.to_string());
+            .replace("{done}", &grouped(run.done.0 as u64))
+            .replace("{count}", &grouped(run.tables as u64));
         let now = run.now.as_ref().map(|(table, rows)| {
             line(format!("{table} · {}", rows_of(*rows)), ui::muted()).truncate()
         });
@@ -624,7 +626,12 @@ impl Dumper {
                 .child(div().flex_1().min_w_0().truncate().child(table.clone()))
                 .child(div().flex_none().child(rows_of(*rows)))
         });
-        let left_out = whole.left_out.iter().map(|what| div().child(what.clone()));
+        let is_masked = |left: &&LeftOut| matches!(left.why, LeftOutWhy::Masked(_));
+        let (masked, left_out): (Vec<_>, Vec<_>) = whole.left_out.iter().partition(is_masked);
+        let lines = |all: Vec<&LeftOut>| {
+            let lines = all.into_iter().map(words::left_out);
+            lines.map(|text| div().child(text)).collect::<Vec<_>>()
+        };
         v_flex()
             .debug_selector(|| "database-dump-done".into())
             .gap_3()
@@ -634,19 +641,28 @@ impl Dumper {
                 format!("{done} · {took}"),
             ))
             // First: what isn't there is what someone has to know.
-            .when(!whole.left_out.is_empty(), |page| {
+            .when(!left_out.is_empty(), |page| {
                 let text = t("Not in the script ({count}), as its comments say:")
-                    .replace("{count}", &whole.left_out.len().to_string());
+                    .replace("{count}", &grouped(left_out.len() as u64));
                 page.child(
                     v_flex()
                         .gap_1()
                         .child(line(text, ui::warning()))
-                        .child(list("database-dump-left-out").children(left_out)),
+                        .child(list("database-dump-left-out").children(lines(left_out))),
+                )
+            })
+            .when(!masked.is_empty(), |page| {
+                let text = t("These columns have a mask: unless this login has the UNMASK permission, the script has the mask and not the real value:");
+                page.child(
+                    v_flex()
+                        .gap_1()
+                        .child(line(text, ui::warning()))
+                        .child(list("database-dump-masked").children(lines(masked))),
                 )
             })
             .when(!whole.tables.is_empty(), |page| {
                 let text = t("Rows written, all that the server sent: {rows}")
-                    .replace("{rows}", &rows.to_string());
+                    .replace("{rows}", &grouped(rows));
                 page.child(
                     v_flex()
                         .gap_1()
