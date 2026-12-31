@@ -230,9 +230,10 @@ impl DatabaseView {
         cx.notify();
     }
 
-    /// Where a script of the query would run now, in words. `None` while it
+    /// Where a script of the query would run now, in words, and on which of its
+    /// connections: a transaction doesn't pass to the next one. `None` while it
     /// can't run, or is on its way to another database.
-    fn place(&self, id: usize) -> Option<String> {
+    fn place(&self, id: usize) -> Option<(String, Rc<()>)> {
         let query = self.queries.iter().find(|query| query.id == id)?;
         let (Link::On { connection, .. }, true) = (&self.link, query.is_ready()) else {
             return None;
@@ -241,7 +242,7 @@ impl DatabaseView {
         let place = t("Server {server}, database {database}.")
             .replace("{server}", &connection.server)
             .replace("{database}", database);
-        Some(place)
+        Some((place, query.link.as_ref()?.session.clone()))
     }
 
     /// Enter and Esc cancel: only the danger button runs it.
@@ -254,7 +255,7 @@ impl DatabaseView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(place) = self.place(id) else {
+        let Some((place, session)) = self.place(id) else {
             return;
         };
         let mut lines = Vec::new();
@@ -276,7 +277,8 @@ impl DatabaseView {
         let send = Rc::new(move |window: &mut Window, cx: &mut App| {
             let _ = this.update(cx, |this, cx| {
                 // The yes was for the place the question named.
-                if this.place(id).as_ref() == Some(&asked) {
+                let now = this.place(id);
+                if now.is_some_and(|(place, on)| place == asked && Rc::ptr_eq(&on, &session)) {
                     this.send(id, batches.clone(), first, cx);
                 } else {
                     let text = "The script didn't run: its query changed database or lost its connection while the question was open. Run it again.";

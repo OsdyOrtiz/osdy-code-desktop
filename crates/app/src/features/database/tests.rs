@@ -218,6 +218,7 @@ pub(crate) fn put_to_work(
         query.link = Some(QueryLink {
             driver: Driver::recorded().0,
             connected: true,
+            session: Default::default(),
             _work: Task::ready(()),
         });
         (query.run, query.open_transaction) = (run, transaction);

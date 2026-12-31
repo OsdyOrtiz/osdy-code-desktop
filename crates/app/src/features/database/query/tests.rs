@@ -753,6 +753,28 @@ fn a_yes_is_only_for_the_database_the_question_named(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn a_yes_is_not_for_a_connection_opened_after_the_question(cx: &mut TestAppContext) {
+    let temp = Temp::new();
+    let (view, cx, server, dialed) = start(cx, &temp);
+    write(&view, cx, "DELETE FROM t");
+    run(&view, cx);
+    // Its transaction and its settings went with the one it was asked on.
+    server.answer(cx, [lost()]);
+    view.update_in(cx, |view, window, cx| {
+        let id = view.query().id;
+        view.reconnect(id, window, cx);
+    });
+    let mut other = dialed.take_last();
+    other.answer(cx, [Event::Connected(session())]);
+    assert!(view.read_with(cx, |view, _| view.query().is_ready()));
+    click(cx, "database-run-anyway");
+    assert_eq!(other.ran(), None);
+    run(&view, cx);
+    click(cx, "database-run-anyway");
+    assert_eq!(other.ran().unwrap(), ["DELETE FROM t"]);
+}
+
+#[gpui_kit::test]
 fn a_result_behind_the_messages_is_not_shared(cx: &mut TestAppContext) {
     let temp = Temp::new();
     let (view, cx, mut server, _dialed) = start(cx, &temp);

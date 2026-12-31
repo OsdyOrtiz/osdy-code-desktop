@@ -2,6 +2,7 @@
 //! server, so that two run at once and a transaction belongs to one. Its
 //! current database is always the one the server says.
 
+use std::rc::Rc;
 use std::time::Instant;
 
 use async_channel::Receiver;
@@ -31,6 +32,8 @@ pub(super) struct Run {
 pub(super) struct QueryLink {
     pub(super) driver: Driver,
     pub(super) connected: bool,
+    /// Tells it from the connections before and after it.
+    pub(super) session: Rc<()>,
     pub(super) _work: Task<()>,
 }
 
@@ -269,6 +272,7 @@ impl DatabaseView {
         query.link = Some(QueryLink {
             driver,
             connected: false,
+            session: Rc::default(),
             _work: work,
         });
         cx.notify();
