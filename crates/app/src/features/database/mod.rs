@@ -12,6 +12,7 @@
 //! the queries' tabs and toolbar, and `library` keeps the scripts that ran and
 //! the favorites.
 
+mod agent;
 mod completion;
 mod connections;
 mod databases;
