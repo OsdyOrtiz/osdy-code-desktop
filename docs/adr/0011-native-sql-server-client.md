@@ -42,7 +42,7 @@ The screen shows when a script leaves a transaction open. Closing its query, dis
 
 ### Nothing for agents or phones
 
-Agents and paired phones get no database access. Giving it needs its own decision about which connections, which statements and who confirms.
+Agents and paired phones get no database access. Giving it needs its own decision about which connections, which statements and who confirms (one isolated assistant: see [ADR-0012](0012-isolated-database-assistant.md)).
 
 ## Consequences
 
@@ -55,4 +55,4 @@ Agents and paired phones get no database access. Giving it needs its own decisio
 
 ## Not now
 
-- Other engines, SSH tunnels, Microsoft Entra sign-in, editing rows in the grid, execution plans.
+- Other engines, SSH tunnels, Microsoft Entra sign-in, editing rows in the grid (since added), execution plans.
