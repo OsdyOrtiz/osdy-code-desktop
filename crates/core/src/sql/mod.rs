@@ -5,10 +5,16 @@
 
 pub mod batches;
 pub mod catalog;
+pub mod complete;
 pub mod connection;
+pub mod diagram;
 pub mod edit;
+pub mod format;
 pub mod guard;
+pub mod library;
 pub mod results;
+pub mod rows;
+pub mod schema;
 pub mod scripts;
 pub mod table_script;
 mod tokens;
