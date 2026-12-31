@@ -424,6 +424,7 @@ const USING: &[&str] = &[
     "login_name",
     "host_name",
     "program_name",
+    "elsewhere",
 ];
 
 #[gpui_kit::test]
@@ -455,8 +456,8 @@ fn going_offline_says_who_is_cut_off_and_what_of_this_window(cx: &mut TestAppCon
     );
     // The query's is the 51.
     let rows: &[&[&str]] = &[
-        &["0", "51", "sa", "MAC", "Osdy Code"],
-        &["0", "77", "ana", "PC-01", "Reports"],
+        &["0", "51", "sa", "MAC", "Osdy Code", "0"],
+        &["0", "77", "ana", "PC-01", "Reports", "0"],
     ];
     form.answer(cx, &[("dm_exec_sessions", USING, rows)]);
     assert!(cx.debug_bounds("database-form-own").is_some());

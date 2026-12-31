@@ -2,7 +2,7 @@
 
 use super::changes::Base;
 use super::warnings::{Altered, Family, altered, family, rebuilt};
-use super::{Changes, Column, Design, Edit, Severity, Warning, warnings};
+use super::{Changes, Column, Described, Design, Edit, Kind, Part, Severity, Warning, warnings};
 use crate::sql::batches::split;
 use crate::sql::rows::{BEGIN, WRITTEN, throw};
 use crate::sql::table_script::one_line;
@@ -76,8 +76,8 @@ const PATIENCE: u32 = 10_000;
 ///   carries along the indexes and keys, so nothing is written twice.
 /// - `sp_rename` says it failed with an error that stops nothing, not even
 ///   with `XACT_ABORT`: its answer is looked at.
-/// - What it makes again loses its extended properties, and the statistics
-///   their own sampling.
+/// - What it makes again would lose its extended properties: they are kept
+///   apart, with their types, and given back.
 /// - It has two batches: the second has to run in the table's database, which
 ///   it checks. It leaves `XACT_ABORT` and `LOCK_TIMEOUT` set in its session.
 pub fn script(design: &Design, changes: &Changes) -> Result<String, Problem> {
@@ -114,9 +114,10 @@ pub fn script(design: &Design, changes: &Changes) -> Result<String, Problem> {
         renames: false,
     };
     writer.start();
-    writer.drop_columns();
     let altered = altered(design, changes);
     let parts = rebuilt(design, &altered);
+    let described = writer.keep_descriptions(&parts);
+    writer.drop_columns();
     if !parts.is_empty() {
         let drops = parts.iter().map(|part| part.drop.clone()).collect();
         writer.step(
@@ -128,6 +129,9 @@ pub fn script(design: &Design, changes: &Changes) -> Result<String, Problem> {
     if !parts.is_empty() {
         let creates = parts.iter().rev().filter_map(|part| part.create.clone());
         writer.step("Made again as they were.", creates.flatten().collect());
+    }
+    if described {
+        writer.give_descriptions();
     }
     writer.rename_columns();
     writer.add_columns();
@@ -235,6 +239,11 @@ fn last_default(column: &Column, edit: &Edit) -> Option<String> {
         Some(default) => default.as_deref().map(value),
         None => column.default.as_ref()?.definition.clone(),
     }
+}
+
+/// Whether the default it has goes, for good or to come back.
+fn replaces_default(edit: &Edit, altered: Option<&Altered>) -> bool {
+    !edit.dropped && (edit.default.is_some() || altered.is_some_and(|altered| !altered.in_place()))
 }
 
 fn value(typed: &str) -> String {
@@ -352,6 +361,96 @@ IF (SELECT CONVERT(nvarchar(30), modify_date, 126) FROM sys.tables WHERE object_
         }
     }
 
+    /// Whether something that is made again has extended properties, which go
+    /// with what they are of.
+    fn keep_descriptions(&mut self, parts: &[&Part]) -> bool {
+        let design = self.design;
+        let mut constraints: Vec<&str> = Vec::new();
+        let mut indexes: Vec<&str> = Vec::new();
+        for part in parts {
+            let name = part.is.name.as_str();
+            match part.is.kind {
+                Kind::Index => indexes.push(name),
+                Kind::Unique | Kind::PrimaryKey => {
+                    constraints.push(name);
+                    indexes.push(name);
+                }
+                Kind::ForeignKey | Kind::Check => constraints.push(name),
+                _ => {}
+            }
+        }
+        let defaults = self.changes.edits(design).filter(|(_, column, edit)| {
+            replaces_default(edit, Altered::new(column, edit).as_ref())
+                && last_default(column, edit).is_some()
+        });
+        constraints.extend(
+            defaults.filter_map(|(_, column, _)| column.default.as_ref()?.constraint.as_deref()),
+        );
+        let named = |names: Vec<&str>, kind| {
+            let has = |name: &&str| {
+                let described = &mut design.described.iter();
+                described.any(|(of, is)| of == name && *is == kind)
+            };
+            let names: Vec<_> = names.into_iter().filter(has).map(literal).collect();
+            names.join(", ")
+        };
+        let constraints = named(constraints, Described::Constraint);
+        let indexes = named(indexes, Described::Index);
+        let id = format!("OBJECT_ID({}, N'U')", literal(&self.table));
+        let mut selects = Vec::new();
+        if !constraints.is_empty() {
+            selects.push(format!(
+                "SELECT p.name, p.value, 'CONSTRAINT', o.name
+FROM sys.extended_properties AS p
+JOIN sys.objects AS o ON o.object_id = p.major_id
+WHERE p.class = 1 AND o.parent_object_id = {id}
+    AND o.name IN ({constraints})"
+            ));
+        }
+        if !indexes.is_empty() {
+            selects.push(format!(
+                "SELECT p.name, p.value, 'INDEX', i.name
+FROM sys.extended_properties AS p
+JOIN sys.indexes AS i ON i.object_id = p.major_id AND i.index_id = p.minor_id
+WHERE p.class = 7 AND p.major_id = {id}
+    AND i.name IN ({indexes})"
+            ));
+        }
+        if selects.is_empty() {
+            return false;
+        }
+        self.step(
+            "The descriptions and other extended properties of what is made again.",
+            vec![
+                "DECLARE @described TABLE (name sysname, value sql_variant, kind varchar(10), \
+                 owner sysname)"
+                    .into(),
+                format!("INSERT INTO @described\n{}", selects.join("\nUNION ALL\n")),
+            ],
+        );
+        true
+    }
+
+    fn give_descriptions(&mut self) {
+        self.script.push_str(&format!(
+            "
+-- And given back.
+DECLARE @name sysname, @value sql_variant, @kind varchar(10), @owner sysname, @refused int;
+WHILE EXISTS (SELECT * FROM @described)
+BEGIN
+    SELECT TOP (1) @name = name, @value = value, @kind = kind, @owner = owner FROM @described;
+    EXEC @refused = sys.sp_addextendedproperty @name, @value,
+        N'SCHEMA', {}, N'TABLE', {}, @kind, @owner;
+    IF @refused <> 0
+        {}    DELETE FROM @described WHERE name = @name AND kind = @kind AND owner = @owner;
+END;
+",
+            literal(&self.design.schema),
+            literal(&self.design.table),
+            throw("A description could not be given back.")
+        ));
+    }
+
     fn drop_default(&self, column: &Column) -> Vec<String> {
         let name = column
             .default
@@ -368,8 +467,7 @@ IF (SELECT CONVERT(nvarchar(30), modify_date, 126) FROM sys.tables WHERE object_
                 continue;
             }
             let name = ident(&column.name);
-            let moves = altered.as_ref().is_some_and(|altered| !altered.in_place());
-            let replaces = moves || edit.default.is_some();
+            let replaces = replaces_default(edit, altered.as_ref());
             let default = last_default(column, edit);
             let (mut said, mut statements) = (Vec::new(), Vec::new());
             if replaces {

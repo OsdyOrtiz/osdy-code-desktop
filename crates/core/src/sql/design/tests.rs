@@ -478,6 +478,126 @@ ON UPDATE CASCADE;
 }
 
 #[test]
+fn what_describes_a_constraint_or_an_index_comes_back_with_it() {
+    let mut rows = hung();
+    rows.extend(column(
+        "d",
+        INT,
+        true,
+        &[(14, "1"), (15, "DF_d"), (16, "((0))")],
+    ));
+    for (name, kind) in [
+        ("CK_a", "CONSTRAINT"),
+        ("CK_a", "CONSTRAINT"),
+        ("UQ_a", "CONSTRAINT"),
+        ("UQ_a", "INDEX"),
+        ("IX_a", "INDEX"),
+        ("DF_d", "CONSTRAINT"),
+        // Of something that stays.
+        ("CK_other", "CONSTRAINT"),
+    ] {
+        rows.push(line("described", &[name, kind]));
+    }
+    let design = with(rows);
+    let strict = changes(&design, |design, changes| {
+        changes.set_nullable(design, AGE, false);
+        changes.set_type(design, 3, kind("bigint"));
+        changes.rename_table(design, "u");
+    });
+    let body = body(&design, &strict);
+    let keeps = "
+-- The descriptions and other extended properties of what is made again.
+DECLARE @described TABLE (name sysname, value sql_variant, kind varchar(10), owner sysname);
+INSERT INTO @described
+SELECT p.name, p.value, 'CONSTRAINT', o.name
+FROM sys.extended_properties AS p
+JOIN sys.objects AS o ON o.object_id = p.major_id
+WHERE p.class = 1 AND o.parent_object_id = OBJECT_ID(N'[dbo].[t''s]', N'U')
+    AND o.name IN (N'CK_a', N'UQ_a', N'DF_d')
+UNION ALL
+SELECT p.name, p.value, 'INDEX', i.name
+FROM sys.extended_properties AS p
+JOIN sys.indexes AS i ON i.object_id = p.major_id AND i.index_id = p.minor_id
+WHERE p.class = 7 AND p.major_id = OBJECT_ID(N'[dbo].[t''s]', N'U')
+    AND i.name IN (N'IX_a', N'UQ_a');
+";
+    let gives = "
+-- And given back.
+DECLARE @name sysname, @value sql_variant, @kind varchar(10), @owner sysname, @refused int;
+WHILE EXISTS (SELECT * FROM @described)
+BEGIN
+    SELECT TOP (1) @name = name, @value = value, @kind = kind, @owner = owner FROM @described;
+    EXEC @refused = sys.sp_addextendedproperty @name, @value,
+        N'SCHEMA', N'dbo', N'TABLE', N't''s', @kind, @owner;
+    IF @refused <> 0
+        THROW 50000, N'A description could not be given back. Nothing was written.', 1;
+    DELETE FROM @described WHERE name = @name AND kind = @kind AND owner = @owner;
+END;
+";
+    assert!(body.starts_with(keeps), "{body}");
+    let at = |text: &str| body.find(text).unwrap_or_else(|| panic!("{text}\n{body}"));
+    assert!(at("ADD CONSTRAINT [FK_a]") < at(gives) && at("ADD CONSTRAINT [DF_d]") < at(gives));
+    assert!(at(gives) < at("sp_rename"));
+
+    // Nothing of it when none is made again.
+    let other = retype(&design, NAME, "nvarchar(60)");
+    assert!(!super::script(&design, &other).unwrap().contains("extended"));
+    // A default that goes for good takes its own.
+    let without = changes(&design, |design, changes| {
+        changes.set_default(design, 3, None)
+    });
+    assert!(
+        !super::script(&design, &without)
+            .unwrap()
+            .contains("extended")
+    );
+}
+
+#[test]
+fn an_index_or_statistics_that_would_lose_an_option_are_not_touched() {
+    for (at, kind, name) in [
+        // Without its messages, with its XML compressed, with a sample of its own.
+        (14, Kind::Index, "IX_a"),
+        (15, Kind::Index, "IX_a"),
+        (16, Kind::Index, "IX_a"),
+        (6, Kind::Statistics, "ST_a"),
+    ] {
+        let mut rows = hung();
+        let what = if kind == Kind::Index {
+            "options"
+        } else {
+            "statistics"
+        };
+        let own = rows
+            .iter_mut()
+            .filter(|row| row[0].as_deref() == Some(what) && row[1].as_deref() == Some(name));
+        own.for_each(|row| row[at] = Some("1".into()));
+        let design = with(rows);
+        let strict = changes(&design, |design, changes| {
+            changes.set_nullable(design, AGE, false)
+        });
+        let by = vec![dependent(kind, name)];
+        assert_eq!(
+            blocked(&design, &strict),
+            [Warning::HeldBy {
+                column: "Age".into(),
+                by
+            }]
+        );
+    }
+    let mut rows = hung();
+    let own = rows
+        .iter_mut()
+        .filter(|row| row[0].as_deref() == Some("statistics"));
+    own.for_each(|row| row[7] = Some("1".into()));
+    let design = with(rows);
+    let strict = changes(&design, |design, changes| {
+        changes.set_nullable(design, AGE, false)
+    });
+    assert!(body(&design, &strict).contains("WITH NORECOMPUTE, AUTO_DROP = ON;"));
+}
+
+#[test]
 fn a_clustered_index_goes_last_and_comes_back_first() {
     let mut rows = index("index", "IX_n", "2", "Id", "NONCLUSTERED", "NULL");
     rows.extend(column("Zero", INT, false, &[]));
@@ -1086,8 +1206,9 @@ fn each_conversion_says_only_what_can_happen() {
         (&varchar50, "int", "cf", Work::RewritesRows),
         (&varchar50, "decimal(5,2)", "cf", Work::RewritesRows),
         (&varchar50, "datetime2", "cfd", Work::RewritesRows),
-        (&varchar50, "uniqueidentifier", "f", Work::RewritesRows),
-        (&varchar50, "xml", "f", Work::RewritesRows),
+        (&varchar50, "float", "cf", Work::RewritesRows),
+        (&varchar50, "uniqueidentifier", "cf", Work::RewritesRows),
+        (&varchar50, "xml", "cf", Work::RewritesRows),
         (&nvarchar50, "varchar(50)", "cf", Work::RewritesRows),
         (&nvarchar50, "varchar(150)", "c", Work::RewritesRows),
         (&int, "bigint", "", Work::MayRewriteRows),
@@ -1119,6 +1240,8 @@ fn each_conversion_says_only_what_can_happen() {
         (&ntext, "nvarchar(max)", "", Work::MayRewriteRows),
         (&ntext, "varchar(max)", "c", Work::MayRewriteRows),
         (&binary, "varbinary(10)", "f", Work::ReadsRows),
+        // Filled with zeros up to its length.
+        (&binary, "binary(50)", "c", Work::RewritesRows),
     ] {
         let from = &design.columns[0].declared.text;
         let found = warnings(design, &retype(design, 0, to));
@@ -1204,8 +1327,45 @@ WHERE CONVERT(varbinary(max), CONVERT(nvarchar(max), CONVERT(varchar(max), [c]))
                 Meaning::DoesNotConvert,
                 count("[c] IS NOT NULL AND TRY_CONVERT(int, [c]) IS NULL")
             ),
+            // `007` is 7, and a `-` alone is 0.
+            (
+                Meaning::Changes,
+                count("[c] <> '' AND LTRIM([c]) <> CONVERT(nvarchar(20), TRY_CONVERT(int, [c]))")
+            ),
             (Meaning::Blank, count("[c] = ''")),
         ]
+    );
+    assert_eq!(
+        asked(&nvarchar, "bit")[1].1,
+        count(
+            "[c] <> '' AND LTRIM([c]) <> CONVERT(nvarchar(20), TRY_CONVERT(bit, [c]))
+    AND LOWER([c]) NOT IN ('true', 'false')"
+        )
+    );
+    // What follows the 36 characters of one is cut without a word.
+    assert_eq!(
+        asked(&nvarchar, "uniqueidentifier"),
+        [
+            (
+                Meaning::DoesNotConvert,
+                count("[c] IS NOT NULL AND TRY_CONVERT(uniqueidentifier, [c]) IS NULL")
+            ),
+            (
+                Meaning::Changes,
+                count(
+                    "REPLACE(REPLACE([c], '{', ''), '}', '') COLLATE Latin1_General_100_CI_AS
+    <> CONVERT(nvarchar(36), TRY_CONVERT(uniqueidentifier, [c]))"
+                )
+            ),
+        ]
+    );
+    let binary = typed("varbinary", "50", "0", "0");
+    assert_eq!(
+        asked(&binary, "binary(50)"),
+        [(
+            Meaning::Changes,
+            count("DATALENGTH([c]) < DATALENGTH(TRY_CONVERT(binary(50), [c]))")
+        )]
     );
     assert_eq!(
         asked(&nvarchar, "decimal(5,2)")[1],
@@ -1635,6 +1795,19 @@ fn the_query_asks_for_one_table_and_works_on_old_servers() {
         assert!(sql.contains(&format!("0 AS {name}")), "{name}");
         assert_eq!(sql.matches(name).count(), 2, "{name}");
     }
+    for (name, times) in [
+        ("suppress_dup_key_messages", 1),
+        ("xml_compression", 1),
+        ("auto_drop", 1),
+        ("has_persisted_sample", 2),
+    ] {
+        assert_eq!(
+            sql.matches(&format!("0 AS {name}")).count(),
+            times,
+            "{name}"
+        );
+        assert_eq!(sql.matches(name).count(), 2 * times, "{name}");
+    }
 }
 
 fn finding(column: usize, meaning: Meaning, count: u64, whole: bool) -> Finding {
@@ -1704,13 +1877,26 @@ fn every_way_to_lose_a_value_has_to_be_answered() {
     assert!(left(&design, &int, std::slice::from_ref(&changes))[0]);
     assert!(!left(&design, &int, &[changes.clone(), blank.clone()])[0]);
     // Its question leaves out the thousandths, and texts it can't compare.
-    for to in ["datetime", "decimal(10,2)", "date"] {
+    for to in ["datetime", "decimal(10,2)", "date", "float", "money", "xml"] {
         let changed = retype(&design, NAME, to);
         assert!(
             left(&design, &changed, &[changes.clone(), blank.clone()])[0],
             "{to}"
         );
     }
+    // A number that becomes a day goes there and back: it is one no more.
+    let day = retype(&design, AGE, "datetime");
+    assert!(left(&design, &day, &[finding(AGE, Meaning::Changes, 0, true)])[0]);
+    // This one sees all of them.
+    let guid = retype(&design, NAME, "uniqueidentifier");
+    assert!(
+        left(
+            &design,
+            &guid,
+            &[finding(NAME, Meaning::DoesNotConvert, 0, true)]
+        )[0]
+    );
+    assert!(!left(&design, &guid, std::slice::from_ref(&changes))[0]);
 }
 
 #[test]

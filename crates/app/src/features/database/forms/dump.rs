@@ -601,12 +601,32 @@ impl Dumper {
                     });
             }
         };
-        let done = match (&ended.path, ended.place) {
-            (Some(path), _) => {
-                t("The script is whole in {path}").replace("{path}", &path.display().to_string())
+        let lacks = !whole.without_data.is_empty();
+        let done = match (&ended.path, ended.place, lacks) {
+            (Some(_), _, false) => "The script is whole in {path}",
+            (Some(_), _, true) => {
+                "The script in {path} isn't whole: it doesn't have the data of {tables}"
             }
-            (None, Place::Clipboard) => t("The whole script is in the clipboard.").into(),
-            _ => t("The whole script is in the editor.").into(),
+            (None, Place::Clipboard, false) => "The whole script is in the clipboard.",
+            (None, Place::Clipboard, true) => {
+                "The script in the clipboard isn't whole: it doesn't have the data of {tables}"
+            }
+            (None, _, false) => "The whole script is in the editor.",
+            (None, _, true) => {
+                "The script in the editor isn't whole: it doesn't have the data of {tables}"
+            }
+        };
+        let path = ended.path.as_ref().map(|path| path.display().to_string());
+        let done = t(done)
+            .replace("{tables}", &whole.without_data.join(", "))
+            .replace("{path}", &path.unwrap_or_default());
+        let (selector, icon, tone) = match lacks {
+            true => (
+                "database-dump-lacking",
+                IconName::TriangleAlert,
+                ui::warning(),
+            ),
+            false => ("database-dump-whole", IconName::CircleCheck, ui::success()),
         };
         let took = ui::format_duration(ended.elapsed.as_millis() as u64);
         let rows: u64 = whole.tables.iter().map(|(_, rows)| rows).sum();
@@ -635,11 +655,10 @@ impl Dumper {
         v_flex()
             .debug_selector(|| "database-dump-done".into())
             .gap_3()
-            .child(head(
-                IconName::CircleCheck,
-                ui::success(),
-                format!("{done} · {took}"),
-            ))
+            .child(
+                head(icon, tone, format!("{done} · {took}"))
+                    .debug_selector(move || selector.into()),
+            )
             // First: what isn't there is what someone has to know.
             .when(!left_out.is_empty(), |page| {
                 let text = t("Not in the script ({count}), as its comments say:")
@@ -649,6 +668,13 @@ impl Dumper {
                         .gap_1()
                         .child(line(text, ui::warning()))
                         .child(list("database-dump-left-out").children(lines(left_out))),
+                )
+            })
+            .when(!whole.kept.is_empty(), |page| {
+                let text = t("Not dropped first, as the script couldn't give them back: {names}");
+                let text = text.replace("{names}", &whole.kept.join(", "));
+                page.child(
+                    line(text, ui::warning()).debug_selector(|| "database-dump-kept".into()),
                 )
             })
             .when(!masked.is_empty(), |page| {

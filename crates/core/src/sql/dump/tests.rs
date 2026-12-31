@@ -375,6 +375,131 @@ BEGIN
 }
 
 #[test]
+fn what_cannot_be_written_whole_is_not_dropped() {
+    let [t, a, o] = ["t", "a", "o"].map(|name| object(Folder::Tables, "dbo", name));
+    let (seen, secret) = ("v", "encrypted");
+    let [v, e] = [seen, secret].map(|name| object(Folder::Views, "dbo", name));
+    let made = item(
+        &database(),
+        Folder::Types,
+        &["dbo", "tt", "NULL", "NULL", "0", "0", "0", "0", "1"],
+    );
+    let mut plan = plan(&[&t, &a, &o, &v, &e, &made], true, true);
+    plan.options.drop_existing = true;
+    let links: &[&[&str]] = &[
+        // Of the one that stays, to one that is made again; and the opposite.
+        &["foreign", "dbo", "t", "dbo", "a", "FK_ta", "0", "1"],
+        &["foreign", "dbo", "o", "dbo", "t", "FK_ot", "0", "0"],
+    ];
+    let key = |name: &'static str, to: &'static str, untrusted: &'static str| {
+        vec![
+            "foreign",
+            name,
+            "id",
+            "dbo",
+            to,
+            "id",
+            "NO_ACTION",
+            "NO_ACTION",
+            "0",
+            untrusted,
+        ]
+    };
+    let answers = |sql: &str| {
+        let is = |name: &str| sql.contains(&format!("o.name = N'{name}'"));
+        if sql.contains("generated_always_type") {
+            return match is("t") {
+                true => set(&[ID_DATA, &["v", "sql_variant"]]),
+                false => set(&[ID_DATA]),
+            };
+        }
+        if sql.contains("sql_modules") {
+            return match sql.contains("N'encrypted'") {
+                true => ResultSet::default(),
+                false => set(&[&["CREATE v", "1", "1"]]),
+            };
+        }
+        match (is("t"), is("o")) {
+            (true, _) => set(&[
+                ID,
+                &key("FK_ta", "a", "1"),
+                &key("FK_x", "elsewhere", "0"),
+                &["check", "CK", "([id]>(0))", "0", "0"],
+            ]),
+            (_, true) => set(&[ID, &key("FK_ot", "t", "0")]),
+            _ => set(&[ID]),
+        }
+    };
+    let (text, dump) = written(plan, links, answers, one);
+    for kept in [
+        "TABLE [dbo].[t]",
+        "VIEW [dbo].[encrypted]",
+        "TYPE [dbo].[tt]",
+    ] {
+        assert!(!text.contains(&format!("DROP {kept}")), "{kept}\n{text}");
+        assert!(!text.contains(&format!("CREATE {kept}")), "{kept}\n{text}");
+    }
+    assert!(!text.contains("[CK]") && !text.contains("[FK_x]"));
+    in_this_order(
+        &text,
+        &[
+            "-- What has these names here is dropped, with its rows.\n",
+            "-- Not dropped, as this script doesn't have them whole: \
+             [dbo].[tt], [dbo].[t], [dbo].[encrypted]\n",
+            "ALTER TABLE [dbo].[t] DROP CONSTRAINT [FK_ta]\nGO\n",
+            "DROP VIEW [dbo].[v]\n",
+            "DROP TABLE [dbo].[o]\n",
+            "DROP TABLE [dbo].[a]\n",
+            "-- Not scripted: the data of [dbo].[t]: [v] is sql_variant, which can't be written \
+             whole\n",
+            "INSERT INTO [dbo].[a]",
+            "INSERT INTO [dbo].[o]",
+            "CONSTRAINT [FK_ot]",
+            "IF OBJECT_ID(N'[dbo].[t]', N'U') IS NOT NULL\n    \
+             -- Its existing rows aren't checked, as on the original.\nALTER TABLE [dbo].[t] WITH NOCHECK ADD CONSTRAINT [FK_ta]",
+            "CREATE v",
+        ],
+    );
+    assert_eq!(
+        dump.kept(),
+        ["[dbo].[tt]", "[dbo].[t]", "[dbo].[encrypted]"]
+    );
+    // The guard is for the ones it makes.
+    assert_eq!(text.matches("already exists here").count(), 2);
+}
+
+#[test]
+fn a_script_without_data_that_was_asked_for_does_not_end_as_a_whole_one() {
+    let [t, u] = ["t", "u"].map(|name| object(Folder::Tables, "dbo", name));
+    let answers = |sql: &str| {
+        let of_t = sql.contains("o.name = N't'");
+        match sql.contains("generated_always_type") {
+            true if of_t => set(&[ID_DATA, &["v", "sql_variant"]]),
+            true => set(&[ID_DATA]),
+            false if of_t => set(&[ID]),
+            false => ResultSet::default(),
+        }
+    };
+    for (structure, data, without) in [
+        (true, true, &["[dbo].[t]", "[dbo].[u]"][..]),
+        (false, true, &["[dbo].[t]"]),
+        // Nobody asked for it.
+        (true, false, &[]),
+    ] {
+        let (text, dump) = written(plan(&[&t, &u], structure, data), &[], answers, one);
+        assert_eq!(dump.without_data(), without);
+        let end = match without {
+            [] => format!("{END}\n"),
+            _ => format!(
+                "-- NOT WHOLE: it doesn't have the data of {}\n",
+                without.join(", ")
+            ),
+        };
+        assert!(text.ends_with(&format!("GO\n{end}")), "{text}");
+    }
+}
+
+#[test]
 fn rows_alone_go_where_the_foreign_keys_let_them() {
     let [a, b, c] = ["a", "b", "c"].map(|name| object(Folder::Tables, "dbo", name));
     let (text, _) = written(

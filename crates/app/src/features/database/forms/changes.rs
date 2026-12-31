@@ -7,6 +7,7 @@ use gentle_core::sql::results::ResultSet;
 use gentle_core::sql::rows::Counts;
 use gentle_core::sql::scripts::Secret;
 use gpui_kit::component::{WindowExt as _, v_flex};
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use super::super::view::{DatabaseView, Origin};
@@ -19,6 +20,8 @@ type Read = Rc<dyn Fn(ResultSet, &mut Window, &mut App)>;
 
 pub(in super::super) struct RowChanges {
     pub(in super::super) script: String,
+    /// The columns where someone else's change wouldn't be noticed.
+    pub(in super::super) unchecked: Vec<String>,
     pub(in super::super) table: String,
     pub(in super::super) database: String,
     pub(in super::super) counts: Counts,
@@ -107,5 +110,12 @@ impl Page for RowChanges {
             .gap_1()
             .child(line(place, ui::fg()))
             .child(line(counts, ui::muted()))
+            .when(!form.unchecked.is_empty(), |fields| {
+                let text = t("Not compared with what you read, so a change someone else made there isn't noticed: {columns}.");
+                let text = text.replace("{columns}", &form.unchecked.join(", "));
+                fields.child(
+                    line(text, ui::warning()).debug_selector(|| "database-form-unchecked".into()),
+                )
+            })
     }
 }

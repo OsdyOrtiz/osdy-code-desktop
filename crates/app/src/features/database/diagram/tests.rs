@@ -200,6 +200,51 @@ fn a_database_that_cannot_be_read_says_so_and_can_be_asked_again(cx: &mut TestAp
 }
 
 #[gpui_kit::test]
+fn a_diagram_of_what_could_not_be_read_again_says_that_it_is_old(cx: &mut TestAppContext) {
+    let temp = Temp::new();
+    let (view, cx, _server, dialed) = start(cx, &temp);
+    open(&view, cx, None);
+    tell(&dialed, cx, &many(2), &[]);
+    assert!(!shown(cx, "database-diagram-old"));
+    click(cx, "database-explorer-refresh");
+    loop {
+        let asked = dialed.0.borrow_mut()[0].1.sent.next();
+        let Some(Asked::Query(sql, reply)) = asked else {
+            panic!("nobody asked");
+        };
+        if is_about_names(&sql) && sql.contains("[ventas]") {
+            reply.try_send(Err(error(0))).unwrap();
+            break;
+        }
+    }
+    redraw(cx);
+    assert!(shown(cx, "database-diagram-old"));
+    assert_eq!(drawn(&view, cx), ["t00", "t01"]);
+    click(cx, "database-diagram-old-retry");
+    tell(&dialed, cx, &many(3), &[]);
+    assert!(!shown(cx, "database-diagram-old"));
+    assert_eq!(drawn(&view, cx).len(), 3);
+}
+
+#[gpui_kit::test]
+fn the_table_written_exactly_goes_before_the_ones_that_differ_in_case(cx: &mut TestAppContext) {
+    let temp = Temp::new();
+    let (view, cx, _server, dialed) = start(cx, &temp);
+    open(&view, cx, None);
+    let tables: Tables = ["Ventas", "ventas"]
+        .map(|name| (name.to_owned(), vec!["id".to_owned()]))
+        .to_vec();
+    tell(&dialed, cx, &tables, &[]);
+    for name in ["ventas", "Ventas"] {
+        click(cx, "database-diagram-tables");
+        cx.simulate_input(name);
+        press(cx, "enter");
+        let selected = view.read_with(cx, |view, _| view.diagram().unwrap().selected.clone());
+        assert_eq!(selected.unwrap().1, name);
+    }
+}
+
+#[gpui_kit::test]
 fn opening_a_table_shows_it_in_the_explorer(cx: &mut TestAppContext) {
     let temp = Temp::new();
     let (view, cx, _server, dialed) = start(cx, &temp);

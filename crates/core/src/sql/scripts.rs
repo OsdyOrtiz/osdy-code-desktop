@@ -4,6 +4,7 @@
 //! are here too.
 
 use super::results::ResultSet;
+use super::tokens::{Kind, statement_starts, tokens};
 use super::{ident, literal, qualified};
 
 /// The field a script can't be written without: empty, or not valid.
@@ -181,6 +182,8 @@ pub struct Session {
     /// Empty for what the client didn't say.
     pub host: String,
     pub program: String,
+    /// It uses the database from another one.
+    pub elsewhere: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -273,21 +276,40 @@ pub(super) fn is_system(database: &str) -> bool {
     own.any(|own| own.eq_ignore_ascii_case(name))
 }
 
-/// Who else is in a database, for [`parse_sessions`]. The app's other
-/// connections are among them. A session that uses it from another database
-/// isn't: only the locks tell, and reading them fails without permission.
+/// Who else is in a database, for [`parse_sessions`]: whose current one it is,
+/// and who holds it from another, which only the locks tell. The app's other
+/// connections are among them. A script that only names it from another database
+/// holds nothing between its statements, and can't be seen then.
 pub fn sessions_query(database: &str) -> String {
-    // Without permission the server shows a login only its own sessions.
-    // SQL Server 2022 has a narrower one; older ones answer NULL for it.
-    format!(
-        "SELECT v.complete, s.session_id, s.login_name, s.host_name, s.program_name
-FROM (SELECT CASE WHEN 1 IN (HAS_PERMS_BY_NAME(NULL, NULL, 'VIEW SERVER STATE'),
-        HAS_PERMS_BY_NAME(NULL, NULL, 'VIEW SERVER PERFORMANCE STATE'))
-    THEN 1 ELSE 0 END AS complete) AS v
-LEFT JOIN sys.dm_exec_sessions AS s ON s.database_id = DB_ID({})
+    let id = &format!("DB_ID({})", literal(database));
+    let sessions = |complete: u8, elsewhere: &str, held: &str| {
+        format!(
+            "SELECT v.complete, s.session_id, s.login_name, s.host_name, s.program_name,{elsewhere} AS elsewhere
+FROM (SELECT {complete} AS complete) AS v
+LEFT JOIN sys.dm_exec_sessions AS s ON (s.database_id = {id}{held})
     AND s.is_user_process = 1 AND s.session_id <> @@SPID
-ORDER BY s.login_name, s.session_id;",
-        literal(database)
+ORDER BY s.login_name, s.session_id;"
+        )
+    };
+    let all = sessions(
+        1,
+        &format!("\n    CASE WHEN s.database_id = {id} THEN 0 ELSE 1 END"),
+        &format!(
+            "\n    OR s.session_id IN (SELECT l.request_session_id FROM sys.dm_tran_locks AS l
+        WHERE l.resource_type = N'DATABASE' AND l.resource_database_id = {id})"
+        ),
+    );
+    // Without permission the server shows a login only its own sessions, and
+    // reading the locks fails: as a text, that isn't even looked at. SQL
+    // Server 2022 has a narrower one; older ones answer NULL for it.
+    format!(
+        "IF 1 IN (HAS_PERMS_BY_NAME(NULL, NULL, 'VIEW SERVER STATE'),
+        HAS_PERMS_BY_NAME(NULL, NULL, 'VIEW SERVER PERFORMANCE STATE'))
+    EXEC ({});
+ELSE
+    {}",
+        literal(&all),
+        sessions(0, " 0", "")
     )
 }
 
@@ -298,18 +320,20 @@ pub fn parse_sessions(set: &ResultSet) -> Sessions {
         "login_name",
         "host_name",
         "program_name",
+        "elsewhere",
     ];
     let rows = columns(set, names);
     Sessions {
         complete: rows.first().is_some_and(|[complete, ..]| complete == "1"),
         found: rows
             .into_iter()
-            .filter_map(|[_, id, login, host, program]| {
+            .filter_map(|[_, id, login, host, program, elsewhere]| {
                 Some(Session {
                     id: id.parse().ok()?,
                     login,
                     host,
                     program,
+                    elsewhere: elsewhere == "1",
                 })
             })
             .collect(),
@@ -560,6 +584,21 @@ fn reopen_script(database: &str) -> String {
         literal(database),
         ident(database)
     )
+}
+
+/// The database a batch has to leave in use: its last `USE`'s.
+pub fn database_used(batch: &str) -> Option<String> {
+    let tokens = tokens(batch);
+    let starts = statement_starts(&tokens);
+    let mut uses = starts.iter().rev().filter(|at| tokens[**at].is("USE"));
+    let name = tokens.get(uses.next()? + 1)?;
+    let inside = || &name.text[1..name.text.len() - 1];
+    Some(match (name.kind, name.text.as_bytes()[0]) {
+        (Kind::Quoted, b'[') => inside().replace("]]", "]"),
+        (Kind::Quoted, _) => inside().replace("\"\"", "\""),
+        (Kind::Word, _) => name.text.to_owned(),
+        _ => return None,
+    })
 }
 
 fn in_database(database: &str, sql: &str) -> String {
@@ -1800,11 +1839,20 @@ ALTER DATABASE [a] SET OFFLINE WITH NO_WAIT;"
     fn who_uses_a_database_is_told_with_whether_everyone_is_seen() {
         assert_eq!(
             sessions_query("it's]"),
-            "SELECT v.complete, s.session_id, s.login_name, s.host_name, s.program_name
-FROM (SELECT CASE WHEN 1 IN (HAS_PERMS_BY_NAME(NULL, NULL, 'VIEW SERVER STATE'),
+            "IF 1 IN (HAS_PERMS_BY_NAME(NULL, NULL, 'VIEW SERVER STATE'),
         HAS_PERMS_BY_NAME(NULL, NULL, 'VIEW SERVER PERFORMANCE STATE'))
-    THEN 1 ELSE 0 END AS complete) AS v
-LEFT JOIN sys.dm_exec_sessions AS s ON s.database_id = DB_ID(N'it''s]')
+    EXEC (N'SELECT v.complete, s.session_id, s.login_name, s.host_name, s.program_name,
+    CASE WHEN s.database_id = DB_ID(N''it''''s]'') THEN 0 ELSE 1 END AS elsewhere
+FROM (SELECT 1 AS complete) AS v
+LEFT JOIN sys.dm_exec_sessions AS s ON (s.database_id = DB_ID(N''it''''s]'')
+    OR s.session_id IN (SELECT l.request_session_id FROM sys.dm_tran_locks AS l
+        WHERE l.resource_type = N''DATABASE'' AND l.resource_database_id = DB_ID(N''it''''s]'')))
+    AND s.is_user_process = 1 AND s.session_id <> @@SPID
+ORDER BY s.login_name, s.session_id;');
+ELSE
+    SELECT v.complete, s.session_id, s.login_name, s.host_name, s.program_name, 0 AS elsewhere
+FROM (SELECT 0 AS complete) AS v
+LEFT JOIN sys.dm_exec_sessions AS s ON (s.database_id = DB_ID(N'it''s]'))
     AND s.is_user_process = 1 AND s.session_id <> @@SPID
 ORDER BY s.login_name, s.session_id;"
         );
@@ -1814,12 +1862,20 @@ ORDER BY s.login_name, s.session_id;"
             "login_name",
             "host_name",
             "program_name",
+            "elsewhere",
         ];
         let answer = result(
             columns,
             &[
-                &[Some("1"), Some("53"), Some("ana"), Some("PC"), Some("app")],
-                &[Some("1"), Some("60"), Some("bob"), None, None],
+                &[
+                    Some("1"),
+                    Some("53"),
+                    Some("ana"),
+                    Some("PC"),
+                    Some("app"),
+                    Some("0"),
+                ],
+                &[Some("1"), Some("60"), Some("bob"), None, None, Some("1")],
             ],
         );
         let session = |id, login: &str, host: &str, program: &str| Session {
@@ -1827,6 +1883,8 @@ ORDER BY s.login_name, s.session_id;"
             login: login.into(),
             host: host.into(),
             program: program.into(),
+            // Its current database is another, and it holds this one.
+            elsewhere: id == 60,
         };
         assert_eq!(
             parse_sessions(&answer),
@@ -1835,7 +1893,7 @@ ORDER BY s.login_name, s.session_id;"
                 complete: true,
             }
         );
-        let none = |complete| result(columns, &[&[Some(complete), None, None, None, None]]);
+        let none = |complete| result(columns, &[&[Some(complete), None, None, None, None, None]]);
         for (answer, complete) in [
             (none("1"), true),
             (none("0"), false),
@@ -1843,6 +1901,22 @@ ORDER BY s.login_name, s.session_id;"
         ] {
             let found = Vec::new();
             assert_eq!(parse_sessions(&answer), Sessions { found, complete });
+        }
+    }
+
+    #[test]
+    fn a_batch_says_the_database_it_leaves_in_use() {
+        for (batch, database) in [
+            ("USE [a]]b]", Some("a]b")),
+            ("use Ventas;", Some("Ventas")),
+            ("-- x\nUSE \"a b\" SELECT 1", Some("a b")),
+            ("USE a\nUSE b", Some("b")),
+            ("SELECT 1", None),
+            ("SELECT 'USE a' -- USE b", None),
+            ("SELECT * FROM t OPTION (USE HINT('a'))", None),
+            ("USE", None),
+        ] {
+            assert_eq!(database_used(batch).as_deref(), database, "{batch}");
         }
     }
 }

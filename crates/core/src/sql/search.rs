@@ -195,7 +195,7 @@ pub fn query(database: &str, text: &str) -> Option<String> {
         )
     });
     // Without a match there is still a row, with the count.
-    Some(format!(
+    Some(patient(&format!(
         "WITH code AS (\n{code}\n)\n\
          SELECT h.hidden, f.what, f.type, f.schema_name, f.name, f.parent_schema, f.parent, \
          f.parent_type, f.text, f.member\n\
@@ -205,7 +205,18 @@ pub fn query(database: &str, text: &str) -> Option<String> {
          ORDER BY f.place, f.schema_name, f.name, f.member;",
         MOST + 1,
         places.collect::<Vec<_>>().join("\nUNION ALL\n")
-    ))
+    )))
+}
+
+/// How long a question waits for what someone else is changing, in thousandths
+/// of a second.
+const PATIENCE: u32 = 5_000;
+/// The server's error when that is over.
+pub const LOCKED: u32 = 1222;
+
+/// `sql`, that gives up when a lock keeps it waiting.
+pub fn patient(sql: &str) -> String {
+    format!("SET LOCK_TIMEOUT {PATIENCE};\n{sql}")
 }
 
 /// From the rows of [`query`] for the same database and text.
@@ -291,44 +302,50 @@ fn child(folder: &Node, row: &[Option<&str>]) -> Option<Node> {
 
 impl Code {
     fn new(member: Option<String>, definition: &str, text: &[char]) -> Self {
-        let all: Vec<char> = definition.chars().collect();
-        let mut code = Self {
+        let mut lines = lines_with(definition, text);
+        let count = lines.len();
+        lines.truncate(MOST_LINES);
+        Self {
             member,
-            lines: Vec::new(),
-            count: 0,
+            lines,
+            count,
             cut: definition.encode_utf16().count() >= LONGEST,
             length: definition.trim_end().split('\n').count(),
-        };
-        let (mut start, mut number) = (0, 1);
-        while start < all.len() {
-            let end = all[start..].iter().position(|c| *c == '\n');
-            let end = end.map_or(all.len(), |at| start + at);
-            // The text may go on in the next line.
-            if let Some(at) = (start..end).find(|at| starts_with(&all[*at..], text)) {
-                code.count += 1;
-                if code.lines.len() < MOST_LINES {
-                    let text = around(&all[start..end], at - start);
-                    code.lines.push(Line { number, text });
-                }
-            }
-            (start, number) = (end + 1, number + 1);
         }
-        code
     }
 
-    /// The line, from 1, of `script` that has the definition's `number`:
-    /// `script` is its CREATE or ALTER, as the explorer writes it, with lines
-    /// of its own before. `None` when it can't be told, as for a member of a
-    /// table: its script has the definition among other things.
-    pub fn line_in(&self, script: &str, number: usize) -> Option<usize> {
-        let whole = self.member.is_none() && !self.cut && (1..=self.length).contains(&number);
-        let before = script
-            .trim_end()
-            .split('\n')
-            .count()
-            .checked_sub(self.length)?;
-        whole.then_some(before + number)
+    /// The line, from 1, of `script` that has the `line`th of these: `script` is
+    /// its CREATE or ALTER, as the explorer writes it, with lines of its own
+    /// before. The code may have changed since: it is the same line wherever it
+    /// is now or, without it, the nearest with the searched `text`. `None` when
+    /// none has it.
+    pub fn line_in(&self, script: &str, line: usize, text: &str) -> Option<usize> {
+        let was = self.lines.get(line)?;
+        let text: Vec<char> = text.chars().collect();
+        let before = script.trim_end().split('\n').count();
+        let expected = before.saturating_sub(self.length) + was.number;
+        let now = lines_with(script, &text).into_iter();
+        let nearest = now.min_by_key(|now| (now.text != was.text, now.number.abs_diff(expected)));
+        nearest.map(|now| now.number)
     }
+}
+
+/// The lines with `text`, all of them.
+fn lines_with(definition: &str, text: &[char]) -> Vec<Line> {
+    let all: Vec<char> = definition.chars().collect();
+    let mut lines = Vec::new();
+    let (mut start, mut number) = (0, 1);
+    while start < all.len() {
+        let end = all[start..].iter().position(|c| *c == '\n');
+        let end = end.map_or(all.len(), |at| start + at);
+        // The text may go on in the next line.
+        if let Some(at) = (start..end).find(|at| starts_with(&all[*at..], text)) {
+            let text = around(&all[start..end], at - start);
+            lines.push(Line { number, text });
+        }
+        (start, number) = (end + 1, number + 1);
+    }
+    lines
 }
 
 fn starts_with(all: &[char], text: &[char]) -> bool {
@@ -482,8 +499,6 @@ mod tests {
         let check = code(&found.matches[6]);
         assert_eq!(check.member.as_deref(), Some("CK_a"));
         assert_eq!(check.lines[0].text, "([xa]>(0))");
-        // The table's script has it anywhere.
-        assert_eq!(check.line_in("CREATE TABLE a (\n)", 1), None);
     }
 
     #[test]
@@ -562,10 +577,47 @@ mod tests {
         let mut answer = ResultSet::default();
         answer.push([definition, "1", "1"].map(|text| Some(text.into())).into());
         let script = one.node.finish_as(ScriptAs::Alter, &answer).unwrap();
-        let line = code(one).line_in(&script, 4).unwrap();
+        let line = code(one).line_in(&script, 0, "x").unwrap();
         assert_eq!(script.lines().nth(line - 1), Some("SELECT x"));
-        assert_eq!(code(one).line_in(&script, 9), None);
-        assert_eq!(code(one).line_in("short", 4), None);
+        assert_eq!(code(one).line_in(&script, 9, "x"), None);
+    }
+
+    #[test]
+    fn a_line_is_looked_for_again_when_the_code_changed() {
+        let definition = "CREATE PROC p AS\nSELECT x\nSELECT 1\nDELETE x";
+        let row = ["code", "P ", "dbo", "p", "NULL", "NULL", "NULL", definition];
+        let found = parse("db", "x", &set("0", &[&row]));
+        let code = code(&found.matches[0]);
+        for (script, line, now) in [
+            ("ALTER PROC p AS\nSELECT x\nSELECT 1\nDELETE x", 1, Some(4)),
+            // Two lines more, before it.
+            (
+                "ALTER PROC p AS\n\n-- x\nSELECT x\nSELECT 1\nDELETE x",
+                0,
+                Some(4),
+            ),
+            (
+                "ALTER PROC p AS\n\n-- x\nSELECT x\nSELECT 1\nDELETE x",
+                1,
+                Some(6),
+            ),
+            // It isn't that one any more: the nearest with the text.
+            (
+                "ALTER PROC p AS\nSELECT 1\nSELECT X + 1\nSELECT 2",
+                0,
+                Some(3),
+            ),
+            ("ALTER PROC p AS\nSELECT 1", 0, None),
+        ] {
+            assert_eq!(code.line_in(script, line, "x"), now, "{script} {line}");
+        }
+    }
+
+    #[test]
+    fn a_question_waits_for_locks_only_so_long() {
+        let sql = query("db", "x").unwrap();
+        assert!(sql.starts_with("SET LOCK_TIMEOUT 5000;\n"), "{sql}");
+        assert_eq!(patient("SELECT 1"), "SET LOCK_TIMEOUT 5000;\nSELECT 1");
     }
 
     #[test]
@@ -575,6 +627,5 @@ mod tests {
         let found = parse("db", "x", &set("0", &[&row]));
         let code = code(&found.matches[0]);
         assert!(code.cut);
-        assert_eq!(code.line_in("any", 1), None);
     }
 }

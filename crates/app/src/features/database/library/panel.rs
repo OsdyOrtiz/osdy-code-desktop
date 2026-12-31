@@ -4,7 +4,7 @@
 use std::ops::Range;
 
 use gentle_core::sessions::relative_time_in;
-use gentle_core::sql::library::{Favorites, History, Outcome, headline, masked};
+use gentle_core::sql::library::{Favorites, History, Outcome, headline, is_masked, masked};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
 use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem};
@@ -40,6 +40,15 @@ pub(in super::super) fn bind_keys(cx: &mut App) {
         KeyBinding::new("enter", OpenScript, context),
         KeyBinding::new("escape", CloseLibrary, context),
     ]);
+}
+
+/// It comes back with asterisks where its passwords were, and would run with
+/// them.
+fn warn_if_masked(sql: &str, window: &mut Window, cx: &mut App) {
+    if is_masked(sql) {
+        let text = "The passwords of this script weren't kept: write them in place of the asterisks before running it.";
+        warn(t(text).into(), window, cx);
+    }
 }
 
 type Act = Box<dyn Fn(&mut DatabaseView, &mut Window, &mut Context<DatabaseView>)>;
@@ -112,10 +121,42 @@ impl DatabaseView {
         self.library.found.as_ref()?.item(at)
     }
 
+    /// Enter: the chosen one, once what is listed is what was typed.
+    fn open_chosen_script(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.library.stale {
+            return self.open_script_at(self.library.cursor, window, cx);
+        }
+        if let Some(looking) = self.library.looking.take() {
+            self.library.looking = Some(cx.spawn_in(window, async move |this, cx| {
+                looking.await;
+                let _ = this.update_in(cx, |this, window, cx| {
+                    if this.library.open && !this.library.stale {
+                        this.open_script_at(this.library.cursor, window, cx);
+                    }
+                });
+            }));
+        }
+    }
+
     fn open_script_at(&mut self, at: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(item) = self.item(at) else {
-            return;
-        };
+        if let Some((sql, database)) = self.item(at).map(|item| self.to_open(item)) {
+            self.open_kept(sql, database, window, cx);
+        }
+    }
+
+    fn open_kept(
+        &mut self,
+        sql: String,
+        database: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        warn_if_masked(&sql, window, cx);
+        self.open_in_new_query(sql, database, window, cx);
+    }
+
+    /// A script and the database it goes to.
+    fn to_open(&self, item: Item) -> (String, Option<String>) {
         let database = match item {
             // The database of another server may not be in this one.
             Item::Run(entry) => match &self.link {
@@ -126,8 +167,7 @@ impl DatabaseView {
             },
             Item::Favorite(favorite) => favorite.database.clone(),
         };
-        let sql = item.sql().to_owned();
-        self.open_in_new_query(sql, database, window, cx);
+        (item.sql().to_owned(), database)
     }
 
     /// The selection, or the whole script, under the name it has.
@@ -196,17 +236,24 @@ impl DatabaseView {
                 this.focus_library(window, cx);
             })
         };
-        let sql = row.sql().to_owned();
-        let (inserted, copied) = (sql.clone(), sql.clone());
+        // Not by its place: another run can move it while the menu is open.
+        let (sql, to) = self.to_open(row);
+        let (opened, inserted, copied) = (sql.clone(), sql.clone(), sql.clone());
+        let Some(row) = self.item(at) else {
+            return menu;
+        };
         let menu = menu
             .item(item(
                 "Open in a new query",
-                Box::new(move |this, window, cx| this.open_script_at(at, window, cx)),
+                Box::new(move |this, window, cx| {
+                    this.open_kept(opened.clone(), to.clone(), window, cx);
+                }),
             ))
             .item(item(
                 "Insert in this query",
                 Box::new(move |this, window, cx| {
                     this.library.close();
+                    warn_if_masked(&inserted, window, cx);
                     this.insert_script(inserted.clone(), window, cx);
                 }),
             ))
@@ -314,6 +361,7 @@ impl DatabaseView {
             move |at, window, cx| {
                 let _ = view.update(cx, |this, cx| {
                     (this.library.tab, this.library.cursor) = (TABS[*at], 0);
+                    this.library.stale = true;
                     this.look_for_scripts(cx);
                     this.focus_library(window, cx);
                 });
@@ -345,7 +393,7 @@ impl DatabaseView {
             .on_action(cx.listener(|this, _: &PrevScript, _, cx| this.move_in_library(false, cx)))
             .on_action(cx.listener(|this, _: &NextScript, _, cx| this.move_in_library(true, cx)))
             .on_action(cx.listener(|this, _: &OpenScript, window, cx| {
-                this.open_script_at(this.library.cursor, window, cx);
+                this.open_chosen_script(window, cx);
             }))
             .on_action(cx.listener(|this, _: &CloseLibrary, window, cx| {
                 this.close_library(window, cx);

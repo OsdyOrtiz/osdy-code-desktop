@@ -11,6 +11,7 @@ use async_channel::{Receiver, Sender};
 use gentle_core::sql::batches::Batch;
 use gentle_core::sql::connection::{Auth, Connection, Encryption};
 use gentle_core::sql::results::ResultSet;
+use gentle_core::sql::scripts::database_used;
 use mssql_tds::connection::client_context::{ClientContext, TdsAuthenticationMethod};
 use mssql_tds::connection::tds_client::{
     BatchErrorMode, ExecuteOptions, ResultSet as _, StatementResult, TdsClient,
@@ -22,6 +23,7 @@ use mssql_tds::error::{Error, SqlErrorInfo, SqlInfoMessage};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
 use super::values;
+use crate::shared::i18n::t;
 
 /// What SSMS sets on every connection, so a script does here what it does there.
 const DEFAULTS: &str = "SET ANSI_NULLS, ANSI_PADDING, ANSI_WARNINGS, ARITHABORT, \
@@ -140,7 +142,8 @@ pub enum StreamEnd {
 /// Whether the batches after one with an error still run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OnError {
-    /// As in SSMS.
+    /// As in SSMS, but after a failed `USE`: what follows was written for that
+    /// database, and may drop what has the same name in this one.
     Continue,
     /// For the forms' scripts, whose batches depend on the ones before: after a
     /// failed `USE` they would run in another database.
@@ -496,25 +499,37 @@ async fn run(
 ) -> Option<Problem> {
     let started = Instant::now();
     let (mut cancelled, mut failed, mut lost) = (false, false, None);
-    let times = batches
+    let mut times = batches
         .iter()
         .enumerate()
-        .flat_map(|(at, batch)| std::iter::repeat_n((at, batch), batch.count as usize));
-    for (at, batch) in times {
+        .flat_map(|(at, batch)| std::iter::repeat_n((at, batch), batch.count as usize))
+        .peekable();
+    while let Some((at, batch)) = times.next() {
+        let (before, mut wrong) = (client.database().to_owned(), false);
         let end = if cancel.requested() {
             End::Cancelled
         } else {
-            let database = client.database().to_owned();
+            let database = before.clone();
             emit(events, Event::Batch { at, database });
             execute(client, &batch.sql, batch.line, cancel, None, &mut |event| {
-                failed |= matches!(&event, Event::Message(message) if message.error);
+                wrong |= matches!(&event, Event::Message(message) if message.error);
                 emit(events, event);
             })
             .await
         };
+        failed |= wrong;
         match end {
             End::Done if failed && on_error == OnError::Stop => {}
-            End::Done => continue,
+            End::Done => {
+                let now = client.database();
+                let missed = missed_use(&batch.sql, &before, now).filter(|_| wrong);
+                match missed.filter(|_| times.peek().is_some()) {
+                    Some(missed) => {
+                        emit(events, Event::Message(not_there(&missed, now, batch.line)))
+                    }
+                    None => continue,
+                }
+            }
             End::Cancelled => cancelled = true,
             End::Lost(problem) => {
                 failed = true;
@@ -538,6 +553,26 @@ async fn run(
         }),
     );
     lost
+}
+
+/// The database a batch with an error had to leave in use and didn't.
+fn missed_use(batch: &str, before: &str, after: &str) -> Option<String> {
+    let wanted = database_used(batch)?;
+    // The server may answer with its name as it was created.
+    let moved = after != before && after.to_lowercase() == wanted.to_lowercase();
+    (after != wanted && !moved).then_some(wanted)
+}
+
+/// Why the rest of a script doesn't run after its `USE`, at `line`, failed.
+fn not_there(missed: &str, now: &str, line: usize) -> Message {
+    let text = t(
+        "The rest of the script didn't run: it is for “{database}”, which couldn't be opened, and it would have run in “{now}”.",
+    );
+    let text = text.replace("{database}", missed).replace("{now}", now);
+    Message {
+        line: Some(line),
+        ..own_error(text)
+    }
 }
 
 /// `Err` only when the connection died.
@@ -1006,6 +1041,53 @@ mod tests {
         assert!(finished.failed && !finished.cancelled);
         driver.run(vec![batch("d", 0, 1)], OnError::Stop);
         assert_eq!(until_finished(&events).0, [Event::Affected(1)]);
+    }
+
+    #[test]
+    fn after_a_failed_use_a_persons_script_does_not_go_on_elsewhere() {
+        let tokens = || {
+            vec![
+                sql_error(911, 16, "Database 'b' does not exist."),
+                done_no_more(),
+                done_more_with_count(1),
+                done_no_more(),
+            ]
+        };
+        let error = said("Database 'b' does not exist.", 911, 16, 2, true);
+        let (driver, events) = server(tokens(), vec![]);
+        let script = [batch("USE [b]", 2, 1), batch("DROP TABLE c", 4, 1)];
+        driver.run(script.to_vec(), OnError::Continue);
+        let (seen, finished) = until_finished(&events);
+        let [first, Event::Message(why)] = seen.as_slice() else {
+            panic!("{seen:?}");
+        };
+        assert!(*first == error && why.error && why.line == Some(2));
+        assert!(why.text.contains("“b”"), "{}", why.text);
+        assert!(finished.failed && !finished.cancelled);
+        // What is sent next runs.
+        driver.run(vec![batch("d", 0, 1)], OnError::Continue);
+        assert_eq!(until_finished(&events).0, [Event::Affected(1)]);
+
+        // Nothing was left to run, so there is nothing else to say.
+        let (driver, events) = server(tokens(), vec![]);
+        driver.run(vec![batch("USE [b]", 2, 1)], OnError::Continue);
+        assert_eq!(until_finished(&events).0, [error]);
+    }
+
+    #[test]
+    fn a_use_failed_when_its_database_is_not_the_one_in_use() {
+        for (sql, before, after, missed) in [
+            ("USE [b]", "a", "a", Some("b")),
+            ("USE [b]", "a", "b", None),
+            // Another statement's error, once there.
+            ("USE b\nSELECT 1/0", "a", "b", None),
+            ("USE VENTAS SELECT 1/0", "a", "Ventas", None),
+            // Two that differ only in case, and the other is offline.
+            ("USE [ventas]", "Ventas", "Ventas", Some("ventas")),
+            ("SELECT 1/0", "a", "a", None),
+        ] {
+            assert_eq!(missed_use(sql, before, after).as_deref(), missed, "{sql}");
+        }
     }
 
     #[test]

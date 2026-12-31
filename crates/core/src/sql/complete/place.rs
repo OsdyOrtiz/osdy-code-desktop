@@ -146,6 +146,12 @@ pub(super) fn same(a: &str, b: &str) -> bool {
     a.eq_ignore_ascii_case(b) || !a.is_ascii() && a.to_lowercase() == b.to_lowercase()
 }
 
+/// The one called `name`, or without it, the first in another case.
+fn meant<T>(all: impl Iterator<Item = T>, name: &str, called: impl Fn(&T) -> &str) -> Option<T> {
+    all.filter(|one| same(called(one), name))
+        .min_by_key(|one| called(one) != name)
+}
+
 /// What a query reads from.
 struct Source<'a> {
     /// The alias, or the table's name.
@@ -298,19 +304,26 @@ impl<'a> Place<'a> {
             // Another database's.
             _ => return None,
         };
-        let mut found = self.schema.objects.iter().filter(|object| {
+        let found = self.schema.objects.iter().filter(|object| {
             wanted(object.kind)
                 && same(&object.name, name)
                 && schema.is_none_or(|schema| same(&object.schema, schema))
         });
-        let first = found.clone().next();
-        found.find(|object| same(&object.schema, "dbo")).or(first)
+        // Where cases are told apart, only the exact one is meant.
+        found.min_by_key(|object| {
+            let schema_is_exact = schema.is_none_or(|schema| *schema == object.schema);
+            (
+                object.name != *name,
+                !schema_is_exact,
+                !same(&object.schema, "dbo"),
+            )
+        })
     }
 
     /// What a table's name reads from.
     fn resolve(&self, path: &[String]) -> Option<Columns<'a>> {
         if let [name] = path {
-            let query = self.queries.iter().find(|(query, _)| same(query, name));
+            let query = meant(self.queries.iter(), name, |(query, _)| query);
             if let Some((_, columns)) = query {
                 return Some(columns.clone());
             }
@@ -742,8 +755,13 @@ impl<'a> Place<'a> {
     fn offer_members(&self, offers: &mut Offers<'a>, path: &[String], wanted: Wanted) {
         let in_schema = |offers: &mut Offers<'a>, wanted: fn(ObjectKind) -> bool| {
             if let [schema] = path {
-                let objects = self.schema.objects.iter();
-                for object in objects.filter(|o| wanted(o.kind) && same(&o.schema, schema)) {
+                let objects = || self.schema.objects.iter();
+                let exact = objects().any(|o| o.schema == *schema);
+                let is_in = |o: &&Object| match exact {
+                    true => o.schema == *schema,
+                    false => same(&o.schema, schema),
+                };
+                for object in objects().filter(is_in).filter(|o| wanted(o.kind)) {
                     offers.add(0, &object.name, Offer::Member(object));
                 }
             }
@@ -755,7 +773,7 @@ impl<'a> Place<'a> {
             Wanted::Any => {
                 let source = match path {
                     [name] => (self.queries_around().iter())
-                        .find_map(|q| self.sources(q).into_iter().find(|s| same(&s.name, name)))
+                        .find_map(|q| meant(self.sources(q).into_iter(), name, |s| &s.name))
                         .map(|source| source.columns),
                     _ => None,
                 };
@@ -1012,5 +1030,5 @@ fn is_table(kind: ObjectKind) -> bool {
 }
 
 fn is_end(columns: &Columns, (schema, name): &(String, String)) -> bool {
-    matches!(columns, Columns::Of(o) if same(&o.schema, schema) && same(&o.name, name))
+    matches!(columns, Columns::Of(o) if (&o.schema, &o.name) == (schema, name))
 }

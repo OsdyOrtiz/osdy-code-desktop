@@ -251,6 +251,7 @@ fn a_table_longer_than_a_result_is_written_whole(cx: &mut TestAppContext) {
     })
     .unwrap();
     assert!(drawn(cx, "database-dump-tables") && !drawn(cx, "database-dump-left-out"));
+    assert!(drawn(cx, "database-dump-whole") && !drawn(cx, "database-dump-lacking"));
     assert!(!view.read_with(cx, |view, _| view.is_running()));
     // Nothing of it goes to the history: it isn't a run of the person's.
     assert!(!folder(&temp).join("database-history.json").exists());
@@ -450,6 +451,25 @@ fn what_is_not_in_the_script_is_in_view(cx: &mut TestAppContext) {
         assert!(whole.left_out[0].why == LeftOutWhy::Hidden);
     })
     .unwrap();
+}
+
+#[gpui_kit::test]
+fn a_script_without_data_that_was_asked_for_is_not_called_whole(cx: &mut TestAppContext) {
+    let temp = Temp::new();
+    let (view, _open, opened, cx) = pane(cx, &temp, false);
+    let (form, mut played) = dumping(&view, &opened, cx, SMALL, What::Both);
+    form.update(cx, |form, _| form.options.drop_existing = true)
+        .unwrap();
+    click(cx, "database-dump-row-1");
+    generate(cx, &folder(&temp).join("copia.sql"));
+    played.answer(cx, "sql_expression_dependencies", Ok(set(&[])));
+    let variant: &[&str] = &["v", "sql_variant", "0", "0", "0", "0", "0", "NULL", "NULL"];
+    played.answer(cx, "is_masked", Ok(set(&[ID, variant])));
+    played.answer(cx, "sys.default_constraints", Ok(set(&[])));
+    assert!(drawn(cx, "database-dump-lacking") && drawn(cx, "database-dump-kept"));
+    assert!(!drawn(cx, "database-dump-whole"));
+    let script = std::fs::read_to_string(folder(&temp).join("copia.sql")).unwrap();
+    assert!(!script.contains("DROP TABLE"));
 }
 
 #[gpui_kit::test]

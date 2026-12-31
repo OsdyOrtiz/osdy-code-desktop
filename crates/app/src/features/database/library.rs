@@ -201,6 +201,8 @@ pub(super) struct Library {
     search: Entity<InputState>,
     search_language: Language,
     found: Option<Found>,
+    /// `found` is of what was typed, or of the tab, before.
+    stale: bool,
     /// Dropping it ignores the answer.
     looking: Option<Task<()>>,
     /// Among `found`.
@@ -225,12 +227,14 @@ impl Library {
             tab: Tab::History,
             search_language: language(),
             found: None,
+            stale: false,
             looking: None,
             cursor: 0,
             scroll: UniformListScrollHandle::new(),
             _typed: cx.subscribe(&search, |this, _, event: &InputEvent, cx| {
                 if matches!(event, InputEvent::Change) {
                     this.library.cursor = 0;
+                    this.library.stale = true;
                     this.look_for_scripts(cx);
                 }
             }),
@@ -410,6 +414,7 @@ impl DatabaseView {
                 let library = &mut this.library;
                 library.cursor = library.cursor.min(found.len().saturating_sub(1));
                 library.found = Some(found);
+                library.stale = false;
                 cx.notify();
             });
         }));

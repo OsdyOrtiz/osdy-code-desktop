@@ -386,6 +386,15 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
         "The search was stopped. Press Enter to search again." => {
             "Se detuvo la búsqueda. Pulsa Enter para volver a buscar."
         }
+        "The search took too long and was stopped: not everything was looked at. Press Enter to search again." => {
+            "La búsqueda tardó demasiado y se detuvo: no se miró todo. Pulsa Enter para volver a buscar."
+        }
+        "The code took too long to read: someone may be changing it. Try again." => {
+            "El código tardó demasiado en leerse: puede que alguien lo esté cambiando. Inténtalo de nuevo."
+        }
+        "The code changed since the search, and what you looked for isn't in it any more: it is open at its start." => {
+            "El código cambió desde la búsqueda y lo que buscaste ya no está: se abrió por el principio."
+        }
         "The search failed. Press Enter to search again." => {
             "La búsqueda falló. Pulsa Enter para volver a buscar."
         }

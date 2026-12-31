@@ -108,7 +108,10 @@ impl Text {
             }
 
             let used = (0..record.len()).rev().find(|at| !record[*at].is_empty());
-            let Some(last) = used else {
+            // `""` alone is a row with an empty text; `;` has nothing.
+            let read = reader.position().byte() as usize;
+            let quoted = || text[counted..read.min(text.len())].contains(&b'"');
+            let Some(last) = used.or_else(|| quoted().then(|| record.len() - 1)) else {
                 blank.get_or_insert(line);
                 continue;
             };

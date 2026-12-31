@@ -64,6 +64,18 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
         "The script is whole in {path}" => "El script está completo en {path}",
         "The whole script is in the clipboard." => "El script completo está en el portapapeles.",
         "The whole script is in the editor." => "El script completo está en el editor.",
+        "The script in {path} isn't whole: it doesn't have the data of {tables}" => {
+            "El script de {path} no está completo: le faltan los datos de {tables}"
+        }
+        "The script in the clipboard isn't whole: it doesn't have the data of {tables}" => {
+            "El script del portapapeles no está completo: le faltan los datos de {tables}"
+        }
+        "The script in the editor isn't whole: it doesn't have the data of {tables}" => {
+            "El script del editor no está completo: le faltan los datos de {tables}"
+        }
+        "Not dropped first, as the script couldn't give them back: {names}" => {
+            "No se eliminan primero, porque el script no podría devolverlos: {names}"
+        }
         "Not in the script ({count}), as its comments say:" => {
             "Fuera del script ({count}), como dicen sus comentarios:"
         }

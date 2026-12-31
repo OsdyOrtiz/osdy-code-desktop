@@ -193,6 +193,9 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
         "The passwords in this script aren't saved: asterisks go in their place." => {
             "Las contraseñas de este script no se guardan: en su lugar quedan asteriscos."
         }
+        "The passwords of this script weren't kept: write them in place of the asterisks before running it." => {
+            "Las contraseñas de este script no se guardaron: escríbelas en lugar de los asteriscos antes de ejecutarlo."
+        }
         "Clear history" => "Borrar historial",
         "Clear the history of scripts?" => "¿Borrar el historial de scripts?",
         "The favorites stay. This can't be undone." => {
@@ -342,6 +345,12 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
             "está fuera del rango de un {type} o no existe"
         }
         "a {type} doesn't keep that many decimals" => "un {type} no guarda tantos decimales",
+        "the third decimal of a {type} can only be 0, 3 or 7" => {
+            "el tercer decimal de un {type} solo puede ser 0, 3 o 7"
+        }
+        "Not compared with what you read, so a change someone else made there isn't noticed: {columns}." => {
+            "No se comparan con lo que leíste, así que no se nota si alguien los cambió: {columns}."
+        }
         "it's longer than the {count} characters it holds" => {
             "supera los {count} caracteres que admite"
         }
@@ -478,6 +487,12 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
         "No tables" => "Sin tablas",
         "Reading the tables…" => "Leyendo las tablas…",
         "The tables couldn't be read." => "No se pudieron leer las tablas.",
+        "The database couldn't be read again: this may not be how it is now." => {
+            "No se pudo volver a leer la base de datos: puede que ya no sea así."
+        }
+        "The rest of the script didn't run: it is for “{database}”, which couldn't be opened, and it would have run in “{now}”." => {
+            "El resto del script no se ejecutó: es para “{database}”, que no se pudo abrir, y se habría ejecutado en “{now}”."
+        }
         // Closing and quitting.
         "{count} script running in a database" => {
             "{count} script en ejecución en una base de datos"

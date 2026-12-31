@@ -25,6 +25,8 @@ pub(super) enum Names {
 struct Known {
     /// While it is read again, what it was.
     names: Names,
+    /// They may have changed since, and couldn't be read again.
+    old: bool,
     /// Dropping it ignores the answer.
     reading: Option<Task<()>>,
 }
@@ -46,6 +48,12 @@ impl DatabaseView {
         Some(&self.names.0.get(database)?.names)
     }
 
+    /// Whether what `database` holds is from before a change, as nobody could
+    /// read it again.
+    pub(super) fn names_are_old(&self, database: &str) -> bool {
+        self.names.0.get(database).is_some_and(|known| known.old)
+    }
+
     fn databases_in_use(&self) -> HashSet<String> {
         let connected = self.queries.iter().filter(|query| query.driver().is_some());
         let queries = connected.filter_map(|q| q.database.clone());
@@ -63,10 +71,12 @@ impl DatabaseView {
         }
     }
 
-    /// Read the databases of the queries that nobody has.
+    /// Read the databases of the queries that nobody has, or whose names are
+    /// old.
     pub(super) fn read_names(&mut self, cx: &mut Context<Self>) {
         for database in self.databases_in_use() {
-            if !self.names.0.contains_key(&database) {
+            let known = self.names.0.get(&database);
+            if known.is_none_or(|known| known.old && known.reading.is_none()) {
                 self.read_names_of(database, cx);
             }
         }
@@ -84,6 +94,10 @@ impl DatabaseView {
     /// One question after the other, so that the tree's own can go between.
     fn read_names_of(&mut self, database: String, cx: &mut Context<Self>) {
         let Some(objects) = self.query_explorer(schema::objects_query(&database)) else {
+            if let Some(known) = self.names.0.get_mut(&database) {
+                known.old = true;
+                cx.notify();
+            }
             return;
         };
         let of = database.clone();
@@ -110,16 +124,17 @@ impl DatabaseView {
                 };
                 known.reading = None;
                 match read {
-                    Some(names) => known.names = names,
+                    Some(names) => (known.names, known.old) = (names, false),
                     None if known.names == Names::Loading => known.names = Names::Failed,
                     // Better than nothing.
-                    None => {}
+                    None => known.old = true,
                 }
                 cx.notify();
             });
         });
         let known = self.names.0.entry(database).or_insert(Known {
             names: Names::Loading,
+            old: false,
             reading: None,
         });
         if known.names == Names::Failed {

@@ -39,6 +39,8 @@ pub struct Design {
     /// The database's alias types.
     pub aliases: Vec<Alias>,
     parts: Vec<Part>,
+    /// The constraints and indexes with extended properties, as a description.
+    described: Vec<(String, Described)>,
     /// When something in it last changed, as the server writes it.
     modified: String,
 }
@@ -143,6 +145,13 @@ pub enum Kind {
     Partition,
     /// Replication, change capture or change tracking.
     Tracking,
+}
+
+/// What an extended property is of. A key has them as either.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Described {
+    Constraint,
+    Index,
 }
 
 /// Something that depends on a column.
@@ -266,6 +275,19 @@ pub fn query(database: &str, schema: &str, table: &str) -> String {
             "d.name",
             "d.type",
             "i.is_disabled",
+            &format!(
+                "(SELECT suppress_dup_key_messages FROM {db}.sys.indexes AS x \
+                 WHERE x.object_id = i.object_id AND x.index_id = i.index_id)"
+            ),
+            &format!(
+                "(SELECT TOP (1) xml_compression FROM {db}.sys.partitions AS p \
+                 WHERE p.object_id = i.object_id AND p.index_id = i.index_id \
+                 ORDER BY p.partition_number)"
+            ),
+            &format!(
+                "(SELECT has_persisted_sample FROM {db}.sys.stats AS y \
+                 WHERE y.object_id = i.object_id AND y.stats_id = i.index_id)"
+            ),
         ],
         format!(
             "FROM {db}.sys.indexes AS i\n{}\
@@ -273,11 +295,22 @@ pub fn query(database: &str, schema: &str, table: &str) -> String {
              LEFT JOIN {db}.sys.stats AS st \
              ON st.object_id = i.object_id AND st.stats_id = i.index_id\n{}\n\
              AND i.type IN (1, 2) AND i.is_hypothetical = 0",
-            missing(&["optimize_for_sequential_key"]),
+            missing(&[
+                "optimize_for_sequential_key",
+                "suppress_dup_key_messages",
+                "xml_compression",
+                "has_persisted_sample",
+            ]),
             of("i.object_id")
         ),
     ));
 
+    let newer_of_stats = |name: &str| {
+        format!(
+            "(SELECT {name} FROM {db}.sys.stats AS y \
+             WHERE y.object_id = st.object_id AND y.stats_id = st.stats_id)"
+        )
+    };
     selects.push(part(
         "N'statistics'",
         "st.stats_id",
@@ -287,10 +320,9 @@ pub fn query(database: &str, schema: &str, table: &str) -> String {
             "c.name",
             "st.filter_definition",
             "st.no_recompute",
-            &format!(
-                "(SELECT is_incremental FROM {db}.sys.stats AS y \
-                 WHERE y.object_id = st.object_id AND y.stats_id = st.stats_id)"
-            ),
+            &newer_of_stats("is_incremental"),
+            &newer_of_stats("has_persisted_sample"),
+            &newer_of_stats("auto_drop"),
         ],
         format!(
             "FROM {db}.sys.stats AS st\n{}\
@@ -299,8 +331,25 @@ pub fn query(database: &str, schema: &str, table: &str) -> String {
              JOIN {db}.sys.columns AS c \
              ON c.object_id = x.object_id AND c.column_id = x.column_id\n{}\n\
              AND st.user_created = 1",
-            missing(&["is_incremental"]),
+            missing(&["is_incremental", "has_persisted_sample", "auto_drop"]),
             of("st.object_id")
+        ),
+    ));
+
+    selects.push(part(
+        "N'described'",
+        "p.major_id",
+        "p.minor_id",
+        &[
+            "COALESCE(i.name, k.name)",
+            "CASE p.class WHEN 7 THEN N'INDEX' ELSE N'CONSTRAINT' END",
+        ],
+        format!(
+            "FROM {db}.sys.extended_properties AS p\n\
+             LEFT JOIN {db}.sys.objects AS k ON p.class = 1 AND k.object_id = p.major_id\n\
+             LEFT JOIN {db}.sys.indexes AS i \
+             ON p.class = 7 AND i.object_id = p.major_id AND i.index_id = p.minor_id\n{}",
+            of("COALESCE(i.object_id, k.parent_object_id)")
         ),
     ));
 
@@ -507,6 +556,15 @@ impl Design {
             kilobytes: number(2),
             traits: traits(about),
             aliases,
+            described: of("described")
+                .filter_map(|row| {
+                    let kind = match cell(row, 2)? {
+                        "INDEX" => Described::Index,
+                        _ => Described::Constraint,
+                    };
+                    Some((cell(row, 1)?.into(), kind))
+                })
+                .collect(),
             parts: parts(&qualified(schema, table), &columns, about, of),
             columns,
             modified: cell(about, 3)?.into(),
@@ -657,13 +715,17 @@ fn parts<'a, I: Iterator<Item = &'a Row>>(
         if let Some(filter) = cell(first, 3) {
             create.push_str(&format!(" WHERE {filter}"));
         }
-        if flag(first, 4) {
-            create.push_str(" WITH NORECOMPUTE");
+        let options = [(4, "NORECOMPUTE"), (7, "AUTO_DROP = ON")];
+        let options = options.into_iter().filter(|(at, _)| flag(first, *at));
+        let options: Vec<_> = options.map(|(_, option)| option).collect();
+        if !options.is_empty() {
+            create.push_str(&format!(" WITH {}", options.join(", ")));
         }
         parts.push(Part {
             expression: cell(first, 3).map(str::to_owned),
             drop: format!("DROP STATISTICS {table}.{}", ident(name)),
-            create: (!flag(first, 5)).then(|| vec![create]),
+            // By partition, or with a sample of its own, whose size isn't here.
+            create: (!flag(first, 5) && !flag(first, 6)).then(|| vec![create]),
             ..plain(Kind::Statistics, name.into(), names(&rows))
         });
     }
@@ -793,10 +855,11 @@ fn by_owner<'a>(
 }
 
 /// What goes after an index's columns for it to be as it was. `None` for one
-/// that wouldn't be: partitioned, or disabled.
+/// that wouldn't be: partitioned, disabled, that hides its repeated keys, with
+/// its XML compressed, or whose statistics keep a sample of their own.
 fn index_options(row: &Row) -> Option<String> {
     let space = cell(row, 11)?;
-    if cell(row, 12).map(str::trim) != Some("FG") || flag(row, 13) {
+    if cell(row, 12).map(str::trim) != Some("FG") || (13..=16).any(|at| flag(row, at)) {
         return None;
     }
     let mut with = Vec::new();

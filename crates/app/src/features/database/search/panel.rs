@@ -213,6 +213,14 @@ impl DatabaseView {
                     .debug_selector(|| "database-search-stopped".into())
                     .into_any_element();
             }
+            State::Late => {
+                let text = t(
+                    "The search took too long and was stopped: not everything was looked at. Press Enter to search again.",
+                );
+                return say(IconName::TriangleAlert, text.into())
+                    .debug_selector(|| "database-search-late".into())
+                    .into_any_element();
+            }
             State::Failed(why) => {
                 let text = t("The search failed. Press Enter to search again.");
                 return say(IconName::CircleAlert, text.into())

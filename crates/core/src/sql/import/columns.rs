@@ -1228,16 +1228,7 @@ impl Target<'_> {
             | Kind::SmallDateTime => self.as_moment(text, fill.reading)?,
             Kind::Guid | Kind::Text { .. } | Kind::Binary | Kind::Other => text,
         };
-        let written = self.kind.write(&read).map_err(Why::Misfit)?;
-        // It keeps thirds of a hundredth of a second, and would round the rest.
-        let rounded = |literal: &str| {
-            let last = literal.trim_end_matches('\'').chars().last();
-            !matches!(last, Some('0' | '3' | '7'))
-        };
-        if self.kind == Kind::DateTime && rounded(&written) {
-            return Err(Why::Misfit(Misfit::Decimals));
-        }
-        Ok(Some(written))
+        self.kind.write(&read).map(Some).map_err(Why::Misfit)
     }
 
     fn as_number<'a>(
@@ -1247,25 +1238,16 @@ impl Target<'_> {
         reading: Reading,
     ) -> Result<Cow<'a, str>, Why> {
         let format = Why::Misfit(Misfit::Format);
-        let read = if matches!(value, Cell::Text(_)) && text.contains(['.', ',']) {
-            let trimmed = text.trim();
-            match reading.numbers {
-                Some(written) => Cow::Owned(number(trimmed, written).ok_or(format)?),
-                // Only when a number is what it is.
-                None if is_plain(trimmed) => return Err(format),
-                None => return Err(Why::NumberFormat),
-            }
-        } else {
-            text
-        };
-        // It takes any number and keeps the digits it has room for.
-        if matches!(self.kind, Kind::Float | Kind::Real) {
-            let kept = self.kind.write(&read).map_err(Why::Misfit)?;
-            if significant(&kept) != significant(&read) {
-                return Err(Why::Misfit(Misfit::Decimals));
-            }
+        if !matches!(value, Cell::Text(_)) || !text.contains(['.', ',']) {
+            return Ok(text);
         }
-        Ok(read)
+        let trimmed = text.trim();
+        match reading.numbers {
+            Some(written) => Ok(Cow::Owned(number(trimmed, written).ok_or(format)?)),
+            // Only when a number is what it is.
+            None if is_plain(trimmed) => Err(format),
+            None => Err(Why::NumberFormat),
+        }
     }
 
     fn as_moment<'a>(&self, text: Cow<'a, str>, reading: Reading) -> Result<Cow<'a, str>, Why> {
@@ -1281,12 +1263,4 @@ impl Target<'_> {
             (None, ticks) => clock_text(ticks.unwrap_or_default()),
         }))
     }
-}
-
-/// A number's digits, without its sign, its point, its exponent and the zeros
-/// at both ends.
-fn significant(number: &str) -> String {
-    let mantissa = number.split(['e', 'E']).next().unwrap_or_default();
-    let digits: String = mantissa.chars().filter(char::is_ascii_digit).collect();
-    digits.trim_matches('0').to_owned()
 }

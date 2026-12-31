@@ -88,6 +88,52 @@ const TABLES: [&str; 6] = [
 ];
 
 #[test]
+fn of_two_names_that_differ_in_case_the_one_written_is_meant() {
+    let schema = Schema {
+        objects: vec![
+            object(Kind::Table, "dbo", "Clientes", "Upper"),
+            object(Kind::Table, "dbo", "clientes", "lower"),
+            object(Kind::Table, "Ventas", "x", "Upper"),
+            object(Kind::Table, "ventas", "x", "lower"),
+        ],
+        links: Vec::new(),
+    };
+    let first = |marked: &str| {
+        let cursor = marked.find('|').unwrap();
+        let found = complete(&marked.replacen('|', "", 1), cursor, &schema, 1000);
+        let columns = found
+            .items
+            .into_iter()
+            .filter(|i| i.kind == ItemKind::Column);
+        columns.map(|i| i.insert).collect::<Vec<_>>()
+    };
+    for (marked, column) in [
+        ("SELECT c.| FROM Clientes c", "Upper"),
+        ("SELECT c.| FROM clientes c", "lower"),
+        ("SELECT c.| FROM dbo.[clientes] c", "lower"),
+        ("SELECT c.| FROM ventas.x c", "lower"),
+        ("SELECT c.| FROM Ventas.X c", "Upper"),
+        ("SELECT a.| FROM Clientes A, clientes a", "lower"),
+        ("SELECT A.| FROM Clientes A, clientes a", "Upper"),
+        // Without an exact one, any case.
+        ("SELECT c.| FROM CLIENTES c", "Upper"),
+    ] {
+        assert_eq!(first(marked), [column], "{marked}");
+    }
+    let tables = |marked: &str| {
+        let cursor = marked.find('|').unwrap();
+        let found = complete(&marked.replacen('|', "", 1), cursor, &schema, 1000);
+        let tables = found
+            .items
+            .into_iter()
+            .filter(|i| i.kind == ItemKind::Table);
+        tables.count()
+    };
+    assert_eq!(tables("SELECT * FROM ventas.|"), 1);
+    assert_eq!(tables("SELECT * FROM VENTAS.|"), 2);
+}
+
+#[test]
 fn nothing_inside_text_comments_or_numbers() {
     for marked in [
         "SELECT 'cl|",

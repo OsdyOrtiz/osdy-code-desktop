@@ -745,6 +745,8 @@ fn convert(from: Base, to: Base) -> Option<Conversion> {
         }
         (Family::Binary, Family::Binary) => Conversion {
             cuts: length(to) < length(from),
+            // Filled with zeros, which are part of the value.
+            changes: from.name == "varbinary" && to.name == "binary",
             work: if from.name == to.name {
                 same_type
             } else {
@@ -761,12 +763,16 @@ fn convert(from: Base, to: Base) -> Option<Conversion> {
             work: Work::MayRewriteRows,
             ..kept
         },
+        // Its white space, its `CDATA` and its declaration go.
         (Text, Other) if to.name == "xml" => Conversion {
             fails: true,
+            changes: true,
             ..kept
         },
+        // What follows its 36 characters is cut.
         (Text, Guid) => Conversion {
             fails: true,
+            changes: true,
             ..kept
         },
         (Text, Moment) => Conversion {
@@ -778,7 +784,8 @@ fn convert(from: Base, to: Base) -> Option<Conversion> {
         },
         (Text, Whole | Exact | Approximate) => Conversion {
             fails: true,
-            changes: family(to) == Exact,
+            // Rounded, or without the zeros a code starts with.
+            changes: true,
             // As a `decimal`, an empty text fails.
             blank: !matches!(to.size, Size::Decimal(..)),
             ..kept

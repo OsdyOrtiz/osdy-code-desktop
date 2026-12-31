@@ -2,11 +2,12 @@
 //! and the favorites, on this computer. A password in a script is masked here
 //! before it is kept: they only go to the system's credential store.
 
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
 use serde::{Deserialize, Serialize};
 
-use super::tokens::{Kind, Token, pieces, skip_quoted};
+use super::tokens::{Kind, Token, pieces, reserved, skip_quoted};
 
 /// A run, and how it ended.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -34,6 +35,16 @@ pub enum Outcome {
     Cancelled,
     /// The connection died.
     Lost,
+}
+
+impl Outcome {
+    /// Whether two runs ended the same way, whatever their rows.
+    fn is_like(self, other: Self) -> bool {
+        match (self, other) {
+            (Self::Done { .. }, Self::Done { .. }) => true,
+            _ => self == other,
+        }
+    }
 }
 
 pub const MAX_ENTRIES: usize = 1_000;
@@ -84,16 +95,33 @@ const SECRETS: &[&str] = &[
     "key_source",
 ];
 
-/// Procedures that take a password, most without naming it.
+/// Procedures that take a password, most without naming it: every one whose page
+/// in Microsoft's reference of system stored procedures has it as a parameter.
+/// The rest say it in the property they are given.
+#[rustfmt::skip]
 const PROCEDURES: &[&str] = &[
-    "sp_addapprole",
-    "sp_addlinkedsrvlogin",
-    "sp_addlogin",
-    "sp_approlepassword",
-    "sp_change_users_login",
-    "sp_password",
-    "sp_setapprole",
+    // Logins, application roles and linked servers.
+    "sp_addapprole", "sp_addlinkedsrvlogin", "sp_addlogin", "sp_approlepassword",
+    "sp_change_users_login", "sp_control_dbmasterkey_password", "sp_password", "sp_setapprole",
     "sp_xp_cmdshell_proxy_account",
+    // Database Mail.
+    "sysmail_add_account_sp", "sysmail_update_account_sp",
+    // Log shipping.
+    "sp_add_log_shipping_primary_database", "sp_add_log_shipping_secondary_primary",
+    "sp_change_log_shipping_primary_database", "sp_change_log_shipping_secondary_primary",
+    // Replication.
+    "sp_adddistpublisher", "sp_adddistributiondb", "sp_adddistributor",
+    "sp_adddynamicsnapshot_job", "sp_addlogreader_agent", "sp_addmergepublication",
+    "sp_addmergepullsubscription_agent", "sp_addmergepushsubscription_agent",
+    "sp_addmergesubscription", "sp_addpublication", "sp_addpublication_snapshot",
+    "sp_addpullsubscription_agent", "sp_addpushsubscription_agent", "sp_addqreader_agent",
+    "sp_addsubscriber", "sp_addsubscription", "sp_attachsubscription",
+    "sp_changedistributor_password", "sp_changedynamicsnapshot_job", "sp_changelogreader_agent",
+    "sp_changepublication_snapshot", "sp_changeqreader_agent",
+    "sp_changereplicationserverpasswords", "sp_changesubscriber", "sp_changesubscriptiondtsinfo",
+    "sp_changesubstatus", "sp_dsninfo", "sp_link_publication",
+    "sp_mschange_logreader_agent_properties", "sp_mschange_snapshot_agent_properties",
+    "sp_vupgrade_mergeobjects", "sp_vupgrade_replication",
 ];
 
 /// Functions that take one.
@@ -148,12 +176,20 @@ const STARTS: &[&str] = &[
 
 /// The script with its passwords and secrets replaced by asterisks, and
 /// whether it had any. In doubt it masks more, never less: a text or a comment
-/// with a password inside goes whole. A password that nothing announces (a
-/// procedure of one's own, an unnamed column) can't be told from any text.
+/// with a password inside goes whole, one that runs with everything it is
+/// given, and a variable that takes part in one loses its value too. A password
+/// that nothing announces (a procedure of one's own, an unnamed column) can't be
+/// told from any text.
 pub fn masked(script: &str) -> (String, bool) {
     let text = mask(script);
     let changed = text != script;
     (text, changed)
+}
+
+/// Whether a script had a password that wasn't kept: run as it is, it would use
+/// the asterisks.
+pub fn is_masked(script: &str) -> bool {
+    script.contains(MASK)
 }
 
 fn mask(script: &str) -> String {
@@ -191,6 +227,9 @@ fn mask(script: &str) -> String {
     let secrets = Secrets {
         tokens: &tokens,
         found: Vec::new(),
+        masked: HashSet::new(),
+        asked: HashSet::new(),
+        variables: Vec::new(),
     };
     masks.extend(secrets.find().into_iter().map(|range| (range, MASK.into())));
     masks.sort_by_key(|(range, _)| range.start);
@@ -269,22 +308,52 @@ fn in_comment(comment: Token) -> Option<(Range<usize>, String)> {
 struct Secrets<'a> {
     tokens: &'a [Token<'a>],
     found: Vec<Range<usize>>,
+    /// The tokens that are in `found`.
+    masked: HashSet<usize>,
+    /// Where the arguments that are masked whole start.
+    asked: HashSet<usize>,
+    /// The ones that are, or are in, a password: their values go too. In lower
+    /// case, each once.
+    variables: Vec<String>,
+}
+
+/// An `EXEC`, from its word or its procedure's name.
+#[derive(Clone, Copy)]
+struct Call {
+    at: usize,
+    /// It starts a batch, without the word.
+    bare: bool,
 }
 
 impl Secrets<'_> {
     fn find(mut self) -> Vec<Range<usize>> {
         // A batch can start with a procedure's name, without `EXEC`.
-        let mut runs = true;
+        let mut call = Some(Call { at: 0, bare: true });
+        let mut dynamic = Vec::new();
         for (at, token) in self.tokens.iter().enumerate() {
             if token.is_any(STARTS) {
-                runs = token.is_any(&["EXEC", "EXECUTE", "GO"]);
+                call = if token.is("GO") {
+                    Some(Call {
+                        at: at + 1,
+                        bare: true,
+                    })
+                } else {
+                    let runs = token.is_any(&["EXEC", "EXECUTE"]);
+                    runs.then_some(Call { at, bare: false })
+                };
+                if call.is_some() && self.symbol(at + 1, "(") {
+                    dynamic.push(at);
+                }
                 continue;
             }
+            let runs = call.is_some();
             if self.is_text(at) {
                 let inside = &token.text[1..token.text.len() - 1];
-                if carries(inside) || (runs && announced(inside).is_some()) {
-                    // What is joined to it can be the password.
-                    self.expression(at);
+                if let Some(call) = call.filter(|_| announced(inside).is_some()) {
+                    // The text runs, or names what another argument is.
+                    self.arguments(call.at, !call.bare, false);
+                } else if carries(inside) || (announced(inside).is_some() && self.is_joined(at)) {
+                    self.around(at);
                 }
                 continue;
             }
@@ -294,8 +363,11 @@ impl Secrets<'_> {
                 _ => continue,
             };
             let called = self.symbol(at + 1, "(");
+            if let Some(call) = call.filter(|_| name == "sp_executesql") {
+                dynamic.push(call.at);
+            }
             if PROCEDURES.contains(&&*name) {
-                self.arguments(at + 1, runs);
+                self.arguments(at + 1, runs, runs);
             } else if FUNCTIONS.contains(&&*name) && called {
                 self.expression(at + 1);
             } else if called && matches!(&*name, "openrowset" | "opendatasource") {
@@ -311,10 +383,157 @@ impl Secrets<'_> {
                     self.expression(value);
                 } else if let Some(values) = self.inserted(at + 1) {
                     self.list(values);
+                } else if runs && !name.starts_with('@') && !self.symbol(at + 1, ".") {
+                    // `EXEC SetPassword 'a', 'b'`.
+                    self.arguments(at + 1, runs, runs);
                 }
             }
         }
+        self.follow(dynamic);
         self.found
+    }
+
+    /// Mask what the variables that carry a password are given, wherever it is,
+    /// and what goes with one in a text that runs, at `dynamic`.
+    fn follow(&mut self, mut dynamic: Vec<usize>) {
+        let mut places: HashMap<String, Vec<usize>> = HashMap::new();
+        for at in (0..self.tokens.len()).filter(|at| self.is_variable(*at)) {
+            let name = self.tokens[at].text.to_ascii_lowercase();
+            places.entry(name).or_default().push(at);
+        }
+        let mut done = 0;
+        while done < self.variables.len() {
+            while let Some(name) = self.variables.get(done) {
+                done += 1;
+                for at in places.get(name).cloned().unwrap_or_default() {
+                    if let Some(value) = self.given(at) {
+                        self.expression(value);
+                    }
+                }
+            }
+            let known: HashSet<_> = self.variables.iter().cloned().collect();
+            let tokens = self.tokens;
+            let has_one = |at: &usize| {
+                let rest = tokens[*at + 1..].iter();
+                let mut own = rest.take_while(|token| !token.symbol(";") && !token.is_any(STARTS));
+                own.any(|token| {
+                    token.text.starts_with('@') && known.contains(&token.text.to_ascii_lowercase())
+                })
+            };
+            let with_one: Vec<_>;
+            (with_one, dynamic) = dynamic.into_iter().partition(has_one);
+            for at in with_one {
+                self.arguments(at, true, false);
+            }
+        }
+    }
+
+    /// Mask the text at `at` and what it makes one with: what is joined to it,
+    /// all that a variable is given with it, or all of the call it is in.
+    fn around(&mut self, at: usize) {
+        /// How far back a variable that is given it is looked for: a statement
+        /// can have thousands of texts, and each one looks.
+        const FAR: usize = 1_000;
+        if self.masked.contains(&at) {
+            return;
+        }
+        let mut depth = 0;
+        let mut from = at;
+        // Where the innermost call it is in opens, and the first of what is
+        // joined to it.
+        let (mut inside, mut joined) = (None, at);
+        for before in (at.saturating_sub(FAR)..at).rev() {
+            let token = &self.tokens[before];
+            if token.symbol(")") {
+                depth += 1;
+            } else if token.symbol("(") && depth > 0 {
+                depth -= 1;
+            } else if token.symbol("(") {
+                let word = before.checked_sub(1).map(|at| self.tokens[at]);
+                let calls = word.is_some_and(|word| {
+                    let sources = word.is_any(&["OPENROWSET", "OPENDATASOURCE"]);
+                    word.kind == Kind::Word && !sources && !reserved(word.text)
+                });
+                inside = inside.or(calls.then_some(before));
+            } else if token.symbol(";") || token.is_any(STARTS) && !token.is("END") {
+                break;
+            } else if token.symbol("=")
+                && let Some(name) = self.assigned(before)
+            {
+                if self.expression(from) > at {
+                    // By pieces, the rest of the text may come apart.
+                    self.remember(name);
+                    return;
+                }
+                break;
+            }
+            from = before;
+        }
+        while let Some(plus) = self.plus_before(joined) {
+            joined = self.operand(plus);
+        }
+        self.expression(inside.unwrap_or(joined));
+    }
+
+    /// The `+` before the operand at `at`.
+    fn plus_before(&self, at: usize) -> Option<usize> {
+        let before = at.checked_sub(1)?;
+        let before = match self.is_prefix(before) {
+            true => before.checked_sub(1)?,
+            false => before,
+        };
+        (self.symbol(before, "+") && before > 0).then_some(before)
+    }
+
+    /// Where the operand that ends before the `+` at `plus` starts.
+    fn operand(&self, plus: usize) -> usize {
+        let mut at = plus - 1;
+        let mut depth = 0;
+        // A call's parentheses, and its name.
+        loop {
+            if self.symbol(at, ")") {
+                depth += 1;
+            } else if self.symbol(at, "(") {
+                depth -= 1;
+            }
+            if depth <= 0 || at == 0 {
+                break;
+            }
+            at -= 1;
+        }
+        let named = self.symbol(at, "(") && at > 0 && self.tokens[at - 1].kind == Kind::Word;
+        at -= usize::from(named);
+        while at > 1 && self.symbol(at - 1, ".") {
+            at -= 2;
+        }
+        at - usize::from(at > 0 && self.is_prefix(at - 1))
+    }
+
+    /// The variable that the `=` at `sign` gives a value to.
+    fn assigned(&self, sign: usize) -> Option<usize> {
+        // Its type can be between them.
+        let mut near = (sign.saturating_sub(12)..sign).rev();
+        let name = near.find(|at| self.is_variable(*at))?;
+        (self.given(name) == Some(sign + 1)).then_some(name)
+    }
+
+    fn is_variable(&self, at: usize) -> bool {
+        self.tokens.get(at).is_some_and(|token| {
+            let text = token.text;
+            token.kind == Kind::Word && text.starts_with('@') && !text.starts_with("@@")
+        })
+    }
+
+    fn is_joined(&self, at: usize) -> bool {
+        self.symbol(at + 1, "+") || self.plus_before(at).is_some()
+    }
+
+    /// What the variable at `at` is given goes too.
+    fn remember(&mut self, at: usize) {
+        let name = self.tokens[at].text.to_ascii_lowercase();
+        if !self.variables.contains(&name) {
+            self.variables.push(name);
+        }
     }
 
     fn symbol(&self, at: usize, symbol: &str) -> bool {
@@ -365,6 +584,9 @@ impl Secrets<'_> {
         if token.kind == Kind::Text && token.text.len() == 2 {
             return;
         }
+        if !self.masked.insert(at) {
+            return;
+        }
         let prefix = at.checked_sub(1).filter(|before| self.is_prefix(*before));
         let start = self.tokens[prefix.unwrap_or(at)].start;
         self.found.push(start..token.end());
@@ -387,12 +609,15 @@ impl Secrets<'_> {
                 break;
             } else if self.is_text(at) {
                 self.add(at);
+            } else if self.is_variable(at) {
+                self.remember(at);
             } else if word && token.text.starts_with(|c: char| c.is_ascii_digit()) {
                 // Inside a call it can be a type's length.
                 if depth == 0 || token.text[1..].starts_with(['x', 'X']) {
                     self.add(at);
                 }
             } else if depth == 0 && word {
+                // `@@SERVERNAME`.
                 let goes_on = token.text.starts_with('@')
                     || self.is_prefix(at)
                     || self.symbol(at + 1, "(")
@@ -418,17 +643,24 @@ impl Secrets<'_> {
         }
     }
 
-    /// Mask everything a procedure is given, up to the next statement.
-    fn arguments(&mut self, from: usize, runs: bool) {
+    /// Mask everything a procedure is given, up to the next statement. `first`:
+    /// what is at `from` is its first argument.
+    fn arguments(&mut self, from: usize, runs: bool, first: bool) {
+        if !self.asked.insert(from) {
+            return;
+        }
         for at in from..self.tokens.len() {
             let token = &self.tokens[at];
-            if token.symbol(";") || token.is_any(STARTS) {
+            if token.symbol(";") || (token.is_any(STARTS) && at > from) {
                 return;
             }
-            let given = at == from || self.symbol(at - 1, ",") || self.symbol(at - 1, "=");
+            let given = (first && at == from)
+                || at > from && (self.symbol(at - 1, ",") || self.symbol(at - 1, "="));
             // The name of an argument isn't its value.
             if self.is_text(at) || (runs && given && self.is_bare(at)) {
                 self.add(at);
+            } else if self.is_variable(at) && !self.symbol(at + 1, "=") {
+                self.remember(at);
             }
         }
     }
@@ -457,9 +689,14 @@ impl Secrets<'_> {
         if self.tokens[name].text.starts_with('@') && !self.word(at, COMPARES) {
             // `@password AS nvarchar(50) = `.
             let mut end = at + usize::from(self.word(at, &["AS"]));
+            const OF_A_TYPE: &[&str] =
+                &["DOUBLE", "NATIONAL", "PRECISION", "VARYING", "NOT", "NULL"];
             let part = |at: usize| {
-                let token = self.tokens.get(at);
-                token.is_some_and(|token| matches!(token.kind, Kind::Word | Kind::Quoted))
+                let token = self.tokens.get(at).filter(|_| !self.is_variable(at));
+                token.is_some_and(|token| match token.kind {
+                    Kind::Word => !reserved(token.text) || token.is_any(OF_A_TYPE),
+                    kind => kind == Kind::Quoted,
+                })
             };
             while part(end) || self.symbol(end, ".") {
                 end += 1;
@@ -539,7 +776,8 @@ impl History {
     }
 
     /// Keep a run, with its passwords masked. The same script again on the
-    /// same database updates the run before it, which keeps its id. `false`
+    /// same database, with the same end, updates the run before it, which keeps
+    /// its id. `false`
     /// for one over [`MAX_SCRIPT`], which isn't kept.
     pub fn add(&mut self, mut entry: Entry) -> bool {
         if entry.sql.len() > MAX_SCRIPT {
@@ -551,6 +789,7 @@ impl History {
         let same = |other: &&mut Entry| {
             (&other.sql, &other.server, &other.database)
                 == (&entry.sql, &entry.server, &entry.database)
+                && other.outcome.is_like(entry.outcome)
         };
         if let Some(before) = self.entries.get_mut(place).filter(same) {
             before.started = entry.started;
@@ -817,8 +1056,88 @@ mod tests {
     }
 
     #[test]
+    fn a_password_on_its_way_through_variables_is_masked_where_it_is_written() {
+        for (script, expected) in [
+            (
+                "DECLARE @p nvarchar(50) = N'x', @n int = 5; EXEC sp_addlogin 'ana', @p",
+                "DECLARE @p nvarchar(50) = •, @n int = 5; EXEC sp_addlogin •, @p",
+            ),
+            (
+                "DECLARE @p sysname\nSET @P = 'x'\nEXEC NewUser @name = 'ana', @password = @p\nPRINT 'y'",
+                "DECLARE @p sysname\nSET @P = •\nEXEC NewUser @name = 'ana', @password = @p\nPRINT 'y'",
+            ),
+            (
+                "SELECT @a = 'x', @b = 'y'; SET @c = @a + 'z'; SELECT PWDCOMPARE(@c, h)",
+                "SELECT @a = •, @b = 'y'; SET @c = @a + •; SELECT PWDCOMPARE(@c, h)",
+            ),
+            (
+                "DECLARE @p varchar(9) = 'x'; INSERT u (Name, Password) VALUES (@n, @p)",
+                "DECLARE @p varchar(9) = •; INSERT u (Name, Password) VALUES (@n, @p)",
+            ),
+            (
+                "SET @p = 'x'; SELECT * FROM u WHERE Pwd = @p AND a = 'b'",
+                "SET @p = •; SELECT * FROM u WHERE Pwd = @p AND a = 'b'",
+            ),
+            // By pieces, in a text that will run.
+            (
+                "SET @p = 'x'; SET @s = 'ALTER LOGIN a WITH PASSWORD = ''' + @p + ''''; EXEC (@s)",
+                "SET @p = •; SET @s = • + @p + •; EXEC (@s)",
+            ),
+            (
+                "DECLARE @s nvarchar(max) = N'ALTER LOGIN a WITH PASSWORD = '; \
+                 SET @s += '''x'''; SET @s = @s + @q; SELECT @q = 'y'; PRINT 'z'",
+                "DECLARE @s nvarchar(max) = •; \
+                 SET @s += •; SET @s = @s + @q; SELECT @q = •; PRINT 'z'",
+            ),
+            (
+                "SET @s = REPLACE('ALTER LOGIN a WITH PASSWORD = ''?''', '?', 'x')",
+                "SET @s = REPLACE(•, •, •)",
+            ),
+            (
+                "PRINT REPLACE('PASSWORD = ''?''', '?', 'x')",
+                "PRINT REPLACE(•, •, •)",
+            ),
+            (
+                "SET @s = 'x' + ' is the password of ' + @u",
+                "SET @s = • + • + @u",
+            ),
+            (
+                "SET @s = N'ALTER LOGIN a WITH PASSWORD = ' + QUOTENAME(@p); \
+                 EXEC sp_executesql @s, N'@p sysname', @p = N'x'",
+                "SET @s = • + QUOTENAME(@p); \
+                 EXEC sp_executesql @s, •, @p = •",
+            ),
+        ] {
+            check(script, expected);
+        }
+    }
+
+    #[test]
     fn what_the_password_procedures_take_is_masked() {
         for (script, expected) in [
+            // Microsoft's own, by position.
+            (
+                "EXEC sp_addlogreader_agent 'corp\\ana', 'x', 1; PRINT 'y'",
+                "EXEC sp_addlogreader_agent •, •, •; PRINT 'y'",
+            ),
+            (
+                "EXEC sp_changedistributor_password 'x'",
+                "EXEC sp_changedistributor_password •",
+            ),
+            (
+                "EXEC msdb.dbo.sysmail_add_account_sp 'a', 'b', 'c', 'd', 'e', 'f', 'g', 25, 'u', 'x'",
+                "EXEC msdb.dbo.sysmail_add_account_sp •, •, •, •, •, •, •, •, •, •",
+            ),
+            // The password is another argument's.
+            (
+                "EXEC sp_changepublication @publication = 'p', @property = 'ftp_password', @value = 'x'",
+                "EXEC sp_changepublication @publication = •, @property = •, @value = •",
+            ),
+            // One of the person's that says it in its name.
+            (
+                "EXEC dbo.SetPassword 'ana', x; EXEC dbo.p 'a'",
+                "EXEC dbo.SetPassword •, •; EXEC dbo.p 'a'",
+            ),
             (
                 "EXEC sp_addlogin 'ana', N'x', 'db' SELECT 'y'",
                 "EXEC sp_addlogin •, •, • SELECT 'y'",
@@ -861,7 +1180,7 @@ mod tests {
             ),
             (
                 "EXEC sp_executesql N'SELECT 1 WHERE @password LIKE 1', N'@a int'",
-                "EXEC sp_executesql •, N'@a int'",
+                "EXEC sp_executesql •, •",
             ),
             ("EXEC ('sp_addlogin a, b')", "EXEC (•)"),
             (
@@ -930,6 +1249,10 @@ mod tests {
             "CREATE TABLE u (Password nvarchar(50) NOT NULL)",
             "-- the password of each user\nSELECT 1",
             "EXEC p 'a', b, 1",
+            "DECLARE @a int = 1, @b sysname = 'x'; EXEC p @a, @b; SELECT @a, 'y' WHERE @b = 'z'",
+            "SET @s = 'SELECT ''a'''; EXEC sp_executesql @s, N'@a int', @a = 1",
+            "IF @password IS NULL SELECT 'a' WHERE b = 'c'",
+            "SELECT @password FROM t WHERE a = 'b'",
         ] {
             check(script, script);
         }
@@ -971,20 +1294,40 @@ mod tests {
         let sql = "ALTER LOGIN a WITH PASSWORD = 'x'";
         history.add(run("a", sql, 10));
         let mut again = run("b", sql, 20);
-        again.outcome = Outcome::Failed { number: 15151 };
         again.elapsed_ms = 7;
         history.add(again);
         let [entry] = history.entries() else {
             panic!("{history:?}");
         };
         assert_eq!((&*entry.id, entry.started, entry.elapsed_ms), ("a", 20, 7));
-        assert_eq!(entry.outcome, Outcome::Failed { number: 15151 });
-
         let mut elsewhere = run("c", sql, 30);
         elsewhere.database = "Other".into();
         history.add(elsewhere);
         history.add(run("d", sql, 40));
         assert_eq!(ids(&history), ["d", "c", "a"]);
+    }
+
+    #[test]
+    fn a_run_that_ended_otherwise_does_not_hide_the_one_before() {
+        let mut history = History::default();
+        let sql = "UPDATE a SET b = 1";
+        let ended = |id, at, outcome| Entry {
+            outcome,
+            ..run(id, sql, at)
+        };
+        history.add(ended("a", 10, Outcome::Failed { number: 1205 }));
+        history.add(ended("b", 20, Outcome::Failed { number: 208 }));
+        history.add(ended("c", 30, Outcome::Failed { number: 208 }));
+        history.add(ended("d", 40, Outcome::Done { rows: Some(1) }));
+        // How many rows it had doesn't make it another end.
+        history.add(ended("e", 50, Outcome::Done { rows: Some(2) }));
+        history.add(ended("f", 60, Outcome::Lost));
+        assert_eq!(ids(&history), ["f", "d", "b", "a"]);
+        assert_eq!(
+            history.entries()[1].outcome,
+            Outcome::Done { rows: Some(2) }
+        );
+        assert_eq!(history.entries()[2].started, 30);
     }
 
     #[test]
