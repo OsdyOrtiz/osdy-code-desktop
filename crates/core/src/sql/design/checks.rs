@@ -249,11 +249,13 @@ fn text_length(column: &str, from: Base, to: Base) -> String {
 }
 
 /// Whether [`differs`] sees every value that changes. Not a text it can't read
-/// as the wider type it compares with, nor the thousandths of a `datetime`.
+/// as the wider type it compares with, nor the thousandths of a `datetime`; nor
+/// a number that becomes a day, which goes back to the same one.
 fn finds_all(from: Base, to: Base) -> bool {
+    use Family::{Approximate, Exact, Moment, Other, Text, Whole};
     !matches!(
         (family(from), family(to)),
-        (Family::Text, Family::Exact | Family::Moment)
+        (Text, Exact | Approximate | Moment | Other) | (Whole | Exact | Approximate, Moment)
     )
 }
 
@@ -269,6 +271,24 @@ fn differs(column: &str, new: &str, from: Base, to: Base) -> Option<String> {
             all(&format!("CONVERT(varchar(max), {column})")),
             all(column)
         )),
+        // As the server would write it. Without its braces, which it takes.
+        (Family::Text, Family::Guid) => Some(format!(
+            "REPLACE(REPLACE({column}, '{{', ''), '}}', '') COLLATE Latin1_General_100_CI_AS\n    \
+             <> CONVERT(nvarchar(36), {new})"
+        )),
+        (Family::Text, Family::Whole) => {
+            let words = match to.name {
+                "bit" => format!("\n    AND LOWER({column}) NOT IN ('true', 'false')"),
+                _ => String::new(),
+            };
+            Some(format!(
+                "{column} <> '' AND LTRIM({column}) <> CONVERT(nvarchar(20), {new}){words}"
+            ))
+        }
+        (Family::Text, Family::Approximate | Family::Other) => None,
+        (Family::Binary, Family::Binary) => {
+            Some(format!("DATALENGTH({column}) < DATALENGTH({new})"))
+        }
         (Family::Text, Family::Exact) => {
             Some(format!("TRY_CONVERT(decimal(38,19), {column}) <> {new}"))
         }

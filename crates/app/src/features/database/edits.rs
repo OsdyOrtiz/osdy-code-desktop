@@ -19,7 +19,7 @@ use gentle_core::sql::rows::{self, Changes, Editable, Misfit, NotEditable, Probl
 use gpui_kit::component::table::TableState;
 use gpui_kit::*;
 
-use super::driver::{Driver, Event};
+use super::driver::{Driver, Event, Message};
 use super::forms::{RowChanges, confirm, open_changes};
 use super::library::Sent;
 use super::query::LOST_CHANGES;
@@ -191,6 +191,9 @@ fn explain(why: NotEditable) -> String {
 /// What is wrong with a value for its column.
 fn misfit(misfit: Misfit, declared: &str) -> String {
     let text = match misfit {
+        Misfit::Decimals if declared == "datetime" => {
+            "the third decimal of a {type} can only be 0, 3 or 7"
+        }
         Misfit::Null => "it can't be NULL",
         Misfit::Format => "it isn't written as a {type}",
         Misfit::Range => "it's out of the range of a {type}, or doesn't exist",
@@ -284,11 +287,16 @@ impl Apart {
     }
 
     pub(super) async fn ask(&self, sql: String) -> Result<ResultSet, String> {
-        match self.driver.query(sql).recv().await {
-            Ok(Ok(set)) => Ok(set),
-            Ok(Err(message)) => Err(message.text),
-            Err(_) => Err(t("The connection was lost.").into()),
+        match self.answer(sql).await {
+            Some(Ok(set)) => Ok(set),
+            Some(Err(message)) => Err(message.text),
+            None => Err(t("The connection was lost.").into()),
         }
+    }
+
+    /// What the server says, as it says it; `None` if the connection died.
+    pub(super) async fn answer(&self, sql: String) -> Option<Result<ResultSet, Message>> {
+        self.driver.query(sql).recv().await.ok()
     }
 }
 
@@ -526,8 +534,8 @@ impl DatabaseView {
             return;
         };
         let editable = &edits.editable;
-        let script = match rows::script(editable, &set, &edits.changes) {
-            Ok(script) => script,
+        let written = match rows::script(editable, &set, &edits.changes) {
+            Ok(written) => written,
             Err(problem) => {
                 let (text, at) = describe(problem, editable);
                 return self.point_at(text, at, window, cx);
@@ -541,11 +549,13 @@ impl DatabaseView {
             let text = t("Connect to its server to edit it.");
             return self.say(text.into(), Tone::Bad, cx);
         };
+        let script = written.sql;
         let (view, connection) = (cx.weak_entity(), origin.connection.clone());
         let (ended_view, ended_grid) = (view.clone(), grid.clone());
         let (database, sent) = (editable.database.clone(), script.clone());
         let page = RowChanges {
             script,
+            unchecked: written.unchecked,
             table: format!("{}.{}", editable.schema, editable.table),
             database: editable.database.clone(),
             counts: edits.changes.counts(),

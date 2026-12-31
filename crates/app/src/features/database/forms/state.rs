@@ -45,7 +45,10 @@ impl SetState {
 fn name(session: &Session) -> String {
     let parts = [&session.login, &session.host, &session.program];
     let parts = parts.into_iter().map(|part| part.trim());
-    let parts: Vec<_> = parts.filter(|part| !part.is_empty()).collect();
+    let elsewhere = session.elsewhere.then(|| t("from another database"));
+    let parts: Vec<_> = (parts.filter(|part| !part.is_empty()))
+        .chain(elsewhere)
+        .collect();
     parts.join(" · ")
 }
 
@@ -65,7 +68,9 @@ impl Using {
     fn render(&self) -> Div {
         let count = self.others.len();
         let text = match (count, self.complete) {
-            (0, true) => "Nobody else is using it.",
+            (0, true) => {
+                "Nobody else is connected to it, nor using it from another database, right now."
+            }
             (0, false) => "No other connection is in sight.",
             (1, true) => "{count} other connection is using it:",
             (_, true) => "{count} other connections are using it:",
@@ -145,7 +150,7 @@ impl Page for SetState {
         };
         let what = match form.close {
             true => {
-                "All of them are cut off, this window's too, and what they haven't committed is undone."
+                "All of them are cut off, this window's too and the ones that use it from another database, and what they haven't committed is undone."
             }
             false => "While someone is using it the script fails at once and changes nothing.",
         };
@@ -188,6 +193,7 @@ mod tests {
             login: login.into(),
             host: String::new(),
             program: "Reports".into(),
+            elsewhere: id == 78,
         };
         let found = Sessions {
             found: vec![session(51, "sa"), session(77, "ana")],
@@ -199,5 +205,9 @@ mod tests {
         assert_eq!(using.others, [session(77, "ana")]);
         assert_eq!(using.own, ["Query 1"]);
         assert_eq!(name(&using.others[0]), "ana · Reports");
+        assert_eq!(
+            name(&session(78, "eva")),
+            "eva · Reports · from another database"
+        );
     }
 }

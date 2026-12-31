@@ -95,18 +95,6 @@ pub enum Children {
     Query(String),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum Action {
-    SelectTop,
-    ScriptCreate,
-    ScriptAlter,
-    ScriptDrop,
-    ScriptInsert,
-    ScriptUpdate,
-    ScriptDelete,
-    Execute,
-}
-
 /// What "Script as" offers, in Management Studio's order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ScriptAs {
@@ -122,28 +110,12 @@ pub enum ScriptAs {
     Execute,
 }
 
-/// Text for the editor, or the query whose rows [`Node::finish`] or
-/// [`Node::finish_as`] needs.
+/// Text for the editor, or the query whose rows [`Node::finish_as`] needs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Script {
     Ready(String),
     Definition(String),
     Columns(String),
-}
-
-impl Action {
-    /// The same script under its new name.
-    fn script_as(self) -> Option<ScriptAs> {
-        Some(match self {
-            Self::ScriptCreate => ScriptAs::Create,
-            Self::ScriptAlter => ScriptAs::Alter,
-            Self::ScriptDrop => ScriptAs::Drop,
-            Self::ScriptInsert => ScriptAs::Insert,
-            Self::ScriptUpdate => ScriptAs::Update,
-            Self::ScriptDelete => ScriptAs::Delete,
-            Self::SelectTop | Self::Execute => return None,
-        })
-    }
 }
 
 impl Folder {
@@ -481,56 +453,6 @@ impl Node {
         found
     }
 
-    /// What the context menu offers.
-    pub fn actions(&self) -> &'static [Action] {
-        use Action::*;
-        match self.kind {
-            Kind::Table => &[
-                SelectTop,
-                ScriptCreate,
-                ScriptDrop,
-                ScriptInsert,
-                ScriptUpdate,
-                ScriptDelete,
-            ],
-            Kind::View => &[SelectTop, ScriptCreate, ScriptAlter, ScriptDrop],
-            Kind::Procedure => &[Execute, ScriptCreate, ScriptAlter, ScriptDrop],
-            Kind::Function | Kind::Trigger | Kind::DatabaseTrigger => {
-                &[ScriptCreate, ScriptAlter, ScriptDrop]
-            }
-            Kind::Synonym | Kind::Type | Kind::Sequence => &[ScriptDrop],
-            _ => &[],
-        }
-    }
-
-    /// One of its [`actions`](Self::actions); any other gives an empty text.
-    pub fn script(&self, action: Action) -> Script {
-        if !self.actions().contains(&action) {
-            return Script::Ready(String::new());
-        }
-        match action.script_as() {
-            Some(what) => self.script_for(what),
-            None if action == Action::Execute => self.query_of(Folder::Parameters),
-            None => Script::Ready(self.select_top(1000).unwrap_or_default()),
-        }
-    }
-
-    /// The text from the rows of the query [`script`](Self::script) gave.
-    /// `None` when they lack what it needs: an encrypted module, or no
-    /// permission to see its definition.
-    pub fn finish(&self, action: Action, rows: &ResultSet) -> Option<String> {
-        if !self.actions().contains(&action) {
-            return None;
-        }
-        match action.script_as() {
-            Some(what) => self.finish_as(what, rows),
-            None if action == Action::Execute => {
-                Some(self.in_database(&execute(&self.qualified(), rows)))
-            }
-            None => None,
-        }
-    }
-
     /// The first rows of a table or a view.
     pub fn select_top(&self, rows: u32) -> Option<String> {
         let from = self.qualified();
@@ -593,7 +515,9 @@ impl Node {
         }
     }
 
-    /// As [`finish`](Self::finish), for [`script_for`](Self::script_for).
+    /// The text from the rows of the query [`script_for`](Self::script_for)
+    /// gave. `None` when they lack what it needs: an encrypted module, or no
+    /// permission to see its definition.
     pub fn finish_as(&self, what: ScriptAs, rows: &ResultSet) -> Option<String> {
         use ScriptAs::*;
         if !self.script_as().contains(&what) {
@@ -1369,26 +1293,6 @@ fn assignments(columns: &[(String, String)]) -> Vec<String> {
     columns.iter().map(assignment).collect()
 }
 
-fn execute(procedure: &str, rows: &ResultSet) -> String {
-    let mut text = format!("EXEC {procedure}\n");
-    let parameters: Vec<_> = rows
-        .rows
-        .iter()
-        .filter_map(|row| Some((cell(row, 1)?, row)))
-        .collect();
-    for (at, (name, row)) in parameters.iter().enumerate() {
-        let value = if flag(row, 8) {
-            "<variable> OUTPUT"
-        } else {
-            "<value>"
-        };
-        let comma = if at + 1 < parameters.len() { "," } else { "" };
-        let kind = one_line(&data_type(row, 2).unwrap_or_default());
-        text.push_str(&format!("    {name} = {value}{comma} -- {kind}\n"));
-    }
-    text
-}
-
 /// A row of [`Node::call_query`].
 struct Parameter<'a> {
     name: &'a str,
@@ -1557,13 +1461,6 @@ mod tests {
 
     fn object(kind: Folder) -> Node {
         folder(&database(), kind).parse(&set(&[&["s'x", "o]y"]]))[0].clone()
-    }
-
-    fn ready(node: &Node, action: Action) -> String {
-        match node.script(action) {
-            Script::Ready(text) => text,
-            other => panic!("{other:?}"),
-        }
     }
 
     #[test]
@@ -1861,8 +1758,8 @@ mod tests {
                 pending.extend(nodes);
             }
             node.parse(&rows);
-            for action in node.actions() {
-                node.finish(*action, &rows);
+            for what in node.script_as() {
+                node.finish_as(*what, &rows);
             }
         }
         // A row without a name is no node.
@@ -1870,54 +1767,7 @@ mod tests {
     }
 
     #[test]
-    fn each_kind_offers_what_can_be_done_with_it() {
-        use Action::*;
-        let cases: &[(Folder, &[Action])] = &[
-            (
-                Folder::Tables,
-                &[
-                    SelectTop,
-                    ScriptCreate,
-                    ScriptDrop,
-                    ScriptInsert,
-                    ScriptUpdate,
-                    ScriptDelete,
-                ],
-            ),
-            (
-                Folder::Views,
-                &[SelectTop, ScriptCreate, ScriptAlter, ScriptDrop],
-            ),
-            (
-                Folder::Procedures,
-                &[Execute, ScriptCreate, ScriptAlter, ScriptDrop],
-            ),
-            (Folder::Functions, &[ScriptCreate, ScriptAlter, ScriptDrop]),
-            (
-                Folder::DatabaseTriggers,
-                &[ScriptCreate, ScriptAlter, ScriptDrop],
-            ),
-            (Folder::Synonyms, &[ScriptDrop]),
-            (Folder::Types, &[ScriptDrop]),
-            (Folder::Sequences, &[ScriptDrop]),
-            (Folder::Users, &[]),
-        ];
-        for (kind, actions) in cases {
-            let node = object(*kind);
-            assert_eq!(node.actions(), *actions);
-            for action in *actions {
-                assert_ne!(node.script(*action), Script::Ready(String::new()));
-            }
-        }
-        assert_eq!(folder(&database(), Folder::Tables).actions(), []);
-    }
-
-    #[test]
     fn scripts_that_need_no_data() {
-        assert_eq!(
-            ready(&object(Folder::Tables), Action::SelectTop),
-            "USE [d]]b]\nGO\nSELECT TOP (1000) *\nFROM [s'x].[o]]y]\n"
-        );
         for (kind, statement) in [
             (Folder::Tables, "DROP TABLE [s'x].[o]]y]"),
             (Folder::Views, "DROP VIEW [s'x].[o]]y]"),
@@ -1929,13 +1779,13 @@ mod tests {
             (Folder::DatabaseTriggers, "DROP TRIGGER [o]]y] ON DATABASE"),
         ] {
             assert_eq!(
-                ready(&object(kind), Action::ScriptDrop),
+                dropped(&object(kind)),
                 format!("USE [d]]b]\nGO\n{statement}\n")
             );
         }
         let triggers = folder(&object(Folder::Tables), Folder::Triggers);
         assert_eq!(
-            ready(&triggers.parse(&set(&[&["s", "t"]]))[0], Action::ScriptDrop),
+            dropped(&triggers.parse(&set(&[&["s", "t"]]))[0]),
             "USE [d]]b]\nGO\nDROP TRIGGER [s].[t]\n"
         );
     }
@@ -1943,7 +1793,7 @@ mod tests {
     #[test]
     fn a_modules_definition_comes_with_the_settings_it_was_created_with() {
         let view = object(Folder::Views);
-        let Script::Definition(sql) = view.script(Action::ScriptCreate) else {
+        let Script::Definition(sql) = view.script_for(ScriptAs::Create) else {
             panic!()
         };
         assert!(sql.contains("FROM [d]]b].sys.sql_modules AS m"), "{sql}");
@@ -1953,13 +1803,13 @@ mod tests {
         );
         let rows = set(&[&["-- CREATE\nCREATE VIEW v AS SELECT 1 a\r\n", "1", "0"]]);
         assert_eq!(
-            view.finish(Action::ScriptCreate, &rows).unwrap(),
+            view.finish_as(ScriptAs::Create, &rows).unwrap(),
             "USE [d]]b]\nGO\nSET ANSI_NULLS ON\nGO\nSET QUOTED_IDENTIFIER OFF\nGO\n\
              -- CREATE\nCREATE VIEW v AS SELECT 1 a\n"
         );
 
         let trigger = object(Folder::DatabaseTriggers);
-        let Script::Definition(sql) = trigger.script(Action::ScriptAlter) else {
+        let Script::Definition(sql) = trigger.script_for(ScriptAs::Alter) else {
             panic!()
         };
         assert!(
@@ -1986,7 +1836,7 @@ mod tests {
             let rows = set(&[&[definition, "1", "1"]]);
             let header = "USE [d]]b]\nGO\nSET ANSI_NULLS ON\nGO\nSET QUOTED_IDENTIFIER ON\nGO\n";
             assert_eq!(
-                procedure.finish(Action::ScriptAlter, &rows).unwrap(),
+                procedure.finish_as(ScriptAs::Alter, &rows).unwrap(),
                 format!("{header}{expected}\n")
             );
         }
@@ -1995,17 +1845,17 @@ mod tests {
     #[test]
     fn nothing_from_the_server_is_no_script() {
         for rows in [set(&[]), set(&[&["NULL", "1", "1"]])] {
-            for action in [Action::ScriptCreate, Action::ScriptAlter] {
-                assert_eq!(object(Folder::Views).finish(action, &rows), None);
+            for what in [ScriptAs::Create, ScriptAs::Alter] {
+                assert_eq!(object(Folder::Views).finish_as(what, &rows), None);
             }
         }
-        for action in [
-            Action::ScriptCreate,
-            Action::ScriptInsert,
-            Action::ScriptUpdate,
-            Action::ScriptDelete,
+        for what in [
+            ScriptAs::Create,
+            ScriptAs::Insert,
+            ScriptAs::Update,
+            ScriptAs::Delete,
         ] {
-            assert_eq!(object(Folder::Tables).finish(action, &set(&[])), None);
+            assert_eq!(object(Folder::Tables).finish_as(what, &set(&[])), None);
         }
     }
 
@@ -2041,20 +1891,17 @@ mod tests {
         "s", "note", "dbo", "Note", "1", "-1", "0", "0", "1", "0", "NULL", "NULL", "0", "0",
     ];
 
-    fn template(action: Action, rows: &[&[&str]]) -> String {
+    fn template(what: ScriptAs, rows: &[&[&str]]) -> String {
         let table = object(Folder::Tables);
-        assert!(matches!(table.script(action), Script::Columns(_)));
-        let text = table.finish(action, &set(rows)).unwrap();
+        assert!(matches!(table.script_for(what), Script::Columns(_)));
+        let text = table.finish_as(what, &set(rows)).unwrap();
         text.strip_prefix("USE [d]]b]\nGO\n").unwrap().to_string()
     }
 
     #[test]
     fn insert_names_only_the_columns_that_take_a_value() {
         assert_eq!(
-            template(
-                Action::ScriptInsert,
-                &[ID, LINE, NAME, TOTAL, VERSION, NOTE]
-            ),
+            template(ScriptAs::Insert, &[ID, LINE, NAME, TOTAL, VERSION, NOTE]),
             "\
 INSERT INTO [s'x].[o]]y] (
     [line],
@@ -2069,7 +1916,7 @@ VALUES (
 "
         );
         assert_eq!(
-            template(Action::ScriptInsert, &[ID, VERSION]),
+            template(ScriptAs::Insert, &[ID, VERSION]),
             "INSERT INTO [s'x].[o]]y] DEFAULT VALUES\n"
         );
     }
@@ -2077,10 +1924,7 @@ VALUES (
     #[test]
     fn update_and_delete_always_have_a_where() {
         assert_eq!(
-            template(
-                Action::ScriptUpdate,
-                &[ID, LINE, NAME, TOTAL, VERSION, NOTE]
-            ),
+            template(ScriptAs::Update, &[ID, LINE, NAME, TOTAL, VERSION, NOTE]),
             "\
 UPDATE [s'x].[o]]y]
 SET [na]]me] = <nvarchar(50)>,
@@ -2090,50 +1934,20 @@ WHERE [id] = <int>
 "
         );
         assert_eq!(
-            template(Action::ScriptUpdate, &[ID]),
+            template(ScriptAs::Update, &[ID]),
             "UPDATE [s'x].[o]]y]\nSET <column> = <value>\nWHERE [id] = <int>\n"
         );
         assert_eq!(
-            template(Action::ScriptUpdate, &[TOTAL]),
+            template(ScriptAs::Update, &[TOTAL]),
             "UPDATE [s'x].[o]]y]\nSET <column> = <value>\nWHERE <condition>\n"
         );
         assert_eq!(
-            template(Action::ScriptDelete, &[ID, NAME]),
+            template(ScriptAs::Delete, &[ID, NAME]),
             "DELETE FROM [s'x].[o]]y]\nWHERE [id] = <int>\n"
         );
         assert_eq!(
-            template(Action::ScriptDelete, &[NAME]),
+            template(ScriptAs::Delete, &[NAME]),
             "DELETE FROM [s'x].[o]]y]\nWHERE <condition>\n"
-        );
-    }
-
-    #[test]
-    fn execute_lists_the_parameters_with_their_types() {
-        let procedure = object(Folder::Procedures);
-        let Script::Columns(sql) = procedure.script(Action::Execute) else {
-            panic!()
-        };
-        assert!(sql.contains("FROM [d]]b].sys.parameters AS p"), "{sql}");
-        let rows = set(&[
-            &["s", "@id", "sys", "int", "0", "4", "10", "0", "0"],
-            &["s", "@list", "dbo", "Li\nst", "1", "-1", "0", "0", "0"],
-            &["s", "@total", "sys", "decimal", "0", "9", "18", "2", "1"],
-        ]);
-        assert_eq!(
-            procedure.finish(Action::Execute, &rows).unwrap(),
-            "\
-USE [d]]b]
-GO
-EXEC [s'x].[o]]y]
-    @id = <value>, -- int
-    @list = <value>, -- [dbo].[Li st]
-    @total = <variable> OUTPUT -- decimal(18,2)
-"
-        );
-        // One without parameters returns no rows.
-        assert_eq!(
-            procedure.finish(Action::Execute, &set(&[])).unwrap(),
-            "USE [d]]b]\nGO\nEXEC [s'x].[o]]y]\n"
         );
     }
 

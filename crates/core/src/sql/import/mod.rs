@@ -405,7 +405,7 @@ fn looks_like_headers(rows: &[Row]) -> bool {
         return false;
     };
     let mut cells = first.cells.iter();
-    let some = cells.clone().any(|cell| *cell != Cell::Empty);
+    let some = cells.clone().any(|cell| !cell.text().is_empty());
     some && cells.all(|cell| match cell {
         Cell::Empty => true,
         Cell::Text(text) => columns::is_plain(text),

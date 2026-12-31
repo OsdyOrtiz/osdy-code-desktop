@@ -179,6 +179,24 @@ fn a_pause_or_enter_searches_and_only_the_last_answer_counts(cx: &mut TestAppCon
 }
 
 #[gpui_kit::test]
+fn enter_right_after_a_key_opens_nothing_of_the_search_before(cx: &mut TestAppContext) {
+    let temp = Temp::new();
+    let (view, cx, _server, dialed) = start(cx, &temp);
+    open(&view, cx, Some("total"));
+    let (_own, reply) = asked(&dialed, cx, "'total'");
+    tell(cx, &reply, Ok(found()));
+    press(cx, "right");
+    for key in ["x", "enter"] {
+        cx.update(|window, cx| {
+            window.dispatch_keystroke(gpui_kit::Keystroke::parse(key).unwrap(), cx);
+        });
+    }
+    cx.run_until_parked();
+    assert!(shown(cx, "database-search-panel") && shown(cx, "database-search-searching"));
+    asked(&dialed, cx, "'totalx'");
+}
+
+#[gpui_kit::test]
 fn a_search_is_stopped_or_fails_in_words(cx: &mut TestAppContext) {
     let temp = Temp::new();
     let (view, cx, _server, dialed) = start(cx, &temp);
@@ -205,6 +223,57 @@ fn a_search_is_stopped_or_fails_in_words(cx: &mut TestAppContext) {
     disconnect(&view, cx);
     view.read_with(cx, |view, _| assert!(view.search.database.is_none()));
     assert_eq!(dialed.count(), before);
+}
+
+#[gpui_kit::test]
+fn a_search_that_takes_too_long_is_stopped_and_says_it_is_not_all(cx: &mut TestAppContext) {
+    let temp = Temp::new();
+    let (view, cx, _server, dialed) = start(cx, &temp);
+    open(&view, cx, Some("total"));
+    let (own, _reply) = asked(&dialed, cx, "SET LOCK_TIMEOUT");
+    cx.executor().advance_clock(super::PATIENCE);
+    cx.run_until_parked();
+    assert!(shown(cx, "database-search-late"));
+    assert!(own.events.is_closed(), "the server goes on with it");
+    // The same when someone else's lock is in its way.
+    press(cx, "enter");
+    let (_own, reply) = asked(&dialed, cx, "'total'");
+    let locked = Message {
+        number: 1222,
+        ..error(0)
+    };
+    tell(cx, &reply, Err(locked));
+    assert!(shown(cx, "database-search-late") && !shown(cx, "database-search-failed"));
+    press(cx, "enter");
+    let (_own, reply) = asked(&dialed, cx, "'total'");
+    tell(cx, &reply, Ok(found()));
+    assert!(!shown(cx, "database-search-late") && !rows(&view, cx).is_empty());
+}
+
+#[gpui_kit::test]
+fn code_that_changed_opens_where_the_text_is_now_or_says_so(cx: &mut TestAppContext) {
+    let temp = Temp::new();
+    let (view, cx, _server, dialed) = start(cx, &temp);
+    let before =
+        "CREATE PROCEDURE dbo.cobrar AS\r\n-- one\r\n-- two\r\nSELECT total FROM t\r\nSELECT 1";
+    let without = "CREATE PROCEDURE dbo.cobrar AS\r\nSELECT 1\r\nSELECT 2";
+    for (code, line, said) in [
+        (before, "SELECT total FROM t", 0),
+        (without, "USE [ventas]", 1),
+    ] {
+        open(&view, cx, Some("total"));
+        let (_own, reply) = asked(&dialed, cx, "'total'");
+        tell(cx, &reply, Ok(found()));
+        press(cx, "up enter");
+        let (_own, reply) = asked(&dialed, cx, "[ventas].sys.sql_modules");
+        tell(cx, &reply, Ok(set(&[&[code, "1", "1"]])));
+        let script = text(&view, cx);
+        let at = view.read_with(cx, |view, cx| {
+            view.query().script.editor.read(cx).cursor_position().line
+        });
+        assert_eq!(script.lines().nth(at as usize), Some(line));
+        assert_eq!(cx.update(|window, cx| window.notifications(cx).len()), said);
+    }
 }
 
 #[gpui_kit::test]

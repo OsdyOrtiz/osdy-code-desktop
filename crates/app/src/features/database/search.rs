@@ -10,7 +10,8 @@ use std::time::Duration;
 
 use gentle_core::i18n::Language;
 use gentle_core::sql::catalog::{Kind, Node, Script, ScriptAs};
-use gentle_core::sql::search::{Code, Found, What, parse, query};
+use gentle_core::sql::results::ResultSet;
+use gentle_core::sql::search::{Code, Found, LOCKED, What, parse, patient, query};
 use gpui_kit::component::input::{InputEvent, InputState, Position};
 use gpui_kit::*;
 
@@ -28,6 +29,10 @@ pub(super) use panel::bind_keys;
 const SEARCH: &str = "Search in names and code";
 /// How long nothing has to be typed for the search to start by itself.
 const PAUSE: Duration = Duration::from_millis(500);
+
+/// How long the server has to answer. It gives up on its own when someone's
+/// lock keeps it waiting.
+const PATIENCE: Duration = Duration::from_secs(60);
 
 /// A row of the results.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -98,6 +103,8 @@ enum State {
     Idle,
     Searching,
     Stopped,
+    /// It took too long, or someone's lock was in the way.
+    Late,
     Failed(String),
     Done(Rc<Answer>),
 }
@@ -164,6 +171,23 @@ impl CodeSearch {
             _ => None,
         }
     }
+}
+
+/// The answer to `sql`, or how the search is left without it.
+async fn ask(apart: &Apart, sql: String, cx: &AsyncApp) -> Result<ResultSet, State> {
+    let late = async {
+        cx.background_executor().timer(PATIENCE).await;
+        Err(State::Late)
+    };
+    let answer = async {
+        match apart.answer(sql).await {
+            Some(Ok(set)) => Ok(set),
+            Some(Err(message)) if message.number == LOCKED => Err(State::Late),
+            Some(Err(message)) => Err(State::Failed(message.text)),
+            None => Err(State::Failed(t("The connection was lost.").into())),
+        }
+    };
+    smol::future::or(answer, late).await
 }
 
 /// Where `typed` is in `text`, as the search compares: upper and lower case are
@@ -272,8 +296,8 @@ impl DatabaseView {
         self.search.state = State::Searching;
         self.search.work = Some(cx.spawn(async move |this, cx| {
             let found = async {
-                apart.ready().await?;
-                let rows = apart.ask(sql).await?;
+                apart.ready().await.map_err(State::Failed)?;
+                let rows = ask(&apart, sql, cx).await?;
                 // Whole definitions, up to hundreds of them.
                 let read = cx.background_executor().spawn(async move {
                     let found = parse(&database, &text, &rows);
@@ -285,7 +309,7 @@ impl DatabaseView {
             let _ = this.update(cx, |this, cx| {
                 this.search.state = match found {
                     Ok(answer) => State::Done(Rc::new(answer)),
-                    Err(why) => State::Failed(why),
+                    Err(state) => state,
                 };
                 cx.notify();
             });
@@ -346,10 +370,11 @@ impl DatabaseView {
             (_, What::Code(code)) if code.member.is_some() => Reveal::of(&one.node),
             (row, What::Code(code)) => {
                 let line = match row {
-                    Row::Line { line, .. } => code.lines.get(*line).map(|line| line.number),
+                    Row::Line { line, .. } => Some(*line),
                     _ => None,
                 };
-                return self.open_code(&one.node, code.clone(), line, window, cx);
+                let text = answer.text.clone();
+                return self.open_code(&one.node, code.clone(), line, text, window, cx);
             }
         };
         if let Some(reveal) = reveal {
@@ -358,13 +383,14 @@ impl DatabaseView {
         cx.notify();
     }
 
-    /// The object's `ALTER` in a new query, with the cursor on the line of its
-    /// definition. Nothing runs.
+    /// The object's `ALTER` in a new query, with the cursor on the `line`th of
+    /// the ones found with `searched`, wherever it is now. Nothing runs.
     fn open_code(
         &mut self,
         node: &Node,
         code: Code,
         line: Option<usize>,
+        searched: String,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -377,7 +403,11 @@ impl DatabaseView {
         self.search.work = Some(cx.spawn_in(window, async move |this, cx| {
             let read = async {
                 apart.ready().await?;
-                let rows = apart.ask(sql).await?;
+                let rows = ask(&apart, patient(&sql), cx).await;
+                let rows = rows.map_err(|state| match state {
+                    State::Failed(why) => why,
+                    _ => t("The code took too long to read: someone may be changing it. Try again.").into(),
+                })?;
                 node.finish_as(ScriptAs::Alter, &rows).ok_or_else(|| {
                     let why = "“{name}” can't be scripted: its definition is encrypted or not visible to this login.";
                     Message::with(why, [("{name}", node.label())]).render()
@@ -389,12 +419,16 @@ impl DatabaseView {
                     Ok(text) => text,
                     Err(why) => return warn(why, window, cx),
                 };
-                let line = line.and_then(|line| code.line_in(&text, line));
+                let place = line.and_then(|line| code.line_in(&text, line, &searched));
+                if line.is_some() && place.is_none() {
+                    let text = "The code changed since the search, and what you looked for isn't in it any more: it is open at its start.";
+                    warn(t(text).into(), window, cx);
+                }
                 this.search.hide();
                 this.open_in_new_query(text, node.database.clone(), window, cx);
                 let editor = this.query().script.editor.clone();
                 editor.update(cx, |editor, cx| {
-                    let line = line.unwrap_or(1).saturating_sub(1);
+                    let line = place.unwrap_or(1).saturating_sub(1);
                     editor.set_cursor_position(Position::new(line as u32, 0), window, cx);
                 });
             });

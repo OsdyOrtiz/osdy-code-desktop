@@ -123,16 +123,20 @@ fn ran(view: &Entity<DatabaseView>, cx: &mut VisualTestContext, server: &mut Ser
 
 /// The result of `SELECT`, being edited.
 fn editing(view: &Entity<DatabaseView>, cx: &mut VisualTestContext, dialed: &Dialed) {
+    editing_as(view, cx, dialed, described("clientes"));
+}
+
+fn editing_as(
+    view: &Entity<DatabaseView>,
+    cx: &mut VisualTestContext,
+    dialed: &Dialed,
+    described: ResultSet,
+) {
     click(cx, "database-edit");
     let (to, mut own) = opened(dialed);
     assert_eq!(to.database, "ventas");
     own.answer(cx, [on("ventas")]);
-    let asked = reply(
-        &mut own,
-        cx,
-        "describe_first_result_set",
-        Ok(described("clientes")),
-    );
+    let asked = reply(&mut own, cx, "describe_first_result_set", Ok(described));
     assert!(asked.contains(SELECT));
     reply(&mut own, cx, "is_primary_key", Ok(keys(&[Some("id")])));
     assert!(own.events.is_closed(), "its connection stays open");
@@ -290,6 +294,26 @@ fn only_what_changed_is_written_on_a_connection_of_its_own(cx: &mut TestAppConte
     let kept = &history(&temp)[0];
     assert_eq!((&kept.sql, &*kept.database), (&script, "ventas"));
     assert_eq!(kept.outcome, Outcome::Done { rows: Some(1) });
+}
+
+#[gpui_kit::test]
+fn what_is_not_compared_is_told_before_running(cx: &mut TestAppContext) {
+    let temp = Temp::new();
+    let (view, cx, mut server, dialed) = start(cx, &temp);
+    ran(&view, cx, &mut server, SELECT);
+    editing(&view, cx, &dialed);
+    type_over(cx, "database-cell-0-2", "Eva");
+    let _own = review(cx, &dialed);
+    assert!(!shown(cx, "database-form-unchecked"));
+    press(cx, "escape");
+    click(cx, "database-edit-discard");
+    ran(&view, cx, &mut server, SELECT);
+    let mut with_xml = described("clientes");
+    with_xml.rows[3][3] = Some("xml".into());
+    editing_as(&view, cx, &dialed, with_xml);
+    type_over(cx, "database-cell-0-2", "Eva");
+    let _own = review(cx, &dialed);
+    assert!(shown(cx, "database-form-unchecked"));
 }
 
 #[gpui_kit::test]

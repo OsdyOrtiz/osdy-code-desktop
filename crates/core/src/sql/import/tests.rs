@@ -488,12 +488,35 @@ fn a_number_is_a_date_or_a_time_by_its_format() {
         ),
         (false, 2, "45385.99999999999", Cell::Date(days(2024, 4, 4))),
         (false, 3, "0.75", Cell::Time(18 * hour)),
+        // In a workbook that counts from 1904, 0 is its first day.
+        (true, 1, "0", Cell::Date(days(1904, 1, 1))),
+        (true, 6, "0", Cell::Date(days(1904, 1, 1))),
+        (true, 2, "0.5", Cell::DateTime(days(1904, 1, 1), 12 * hour)),
+        (true, 3, "0", Cell::Time(0)),
+        (true, 3, "0.75", Cell::Time(18 * hour)),
+        (true, 4, "0", Cell::Time(0)),
         (false, 3, "0", Cell::Time(0)),
         (false, 4, "0.0625", Cell::Time(hour * 3 / 2)),
         (false, 4, "1.0625", text("25:30:00")),
     ] {
         assert_eq!(styled(is_1904, style, value).0, cell, "{value} {style}");
     }
+}
+
+#[test]
+fn a_record_of_an_empty_text_is_a_row_and_a_blank_line_is_not() {
+    let table = csv("nota\r\n\"\"\r\n\r\nb\r\n\"\"");
+    let lines: Vec<_> = table.rows.iter().map(|row| row.line).collect();
+    assert_eq!(lines, [2, 4, 5]);
+    assert_eq!(cells(&table), [[""], ["b"], [""]]);
+    assert_eq!(kinds(&table), [(Oddity::BlankRow, 1, vec![(3, None)])]);
+    // An empty text names no column.
+    let table = csv("\"\"\nb\nc");
+    assert_eq!((table.has_headers(), table.rows.len()), (false, 3));
+    // With several columns, only delimiters are still nothing.
+    let table = csv("a;b\n\"\";\"\"\n;\n1;2\n");
+    let lines: Vec<_> = table.rows.iter().map(|row| row.line).collect();
+    assert_eq!(lines, [2, 4]);
 }
 
 #[test]

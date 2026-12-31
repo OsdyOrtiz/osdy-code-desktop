@@ -145,6 +145,35 @@ fn it_is_read_again_when_it_may_have_changed(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn what_could_not_be_read_again_is_old_until_it_is(cx: &mut TestAppContext) {
+    let temp = Temp::new();
+    let (view, cx, mut server, dialed) = start(cx, &temp);
+    tell_names(&dialed, cx, "master", &[("clientes", &["id"])]);
+    let is_old =
+        |cx: &VisualTestContext| view.read_with(cx, |view, _| view.names_are_old("master"));
+    let mut runs = |cx: &mut VisualTestContext, sql: &str| {
+        write(&view, cx, sql);
+        run(&view, cx);
+        server.ran().unwrap();
+        server.answer(cx, [ended("master", false)]);
+    };
+    runs(cx, "CREATE TABLE nueva(i int)");
+    assert!(!is_old(cx), "it is being read");
+    assert_eq!(asked(&dialed), ["master"]);
+    cx.run_until_parked();
+    // Nobody answered. It is still offered.
+    assert!(is_old(cx));
+    assert_eq!(tables(&view, cx, "master"), ["clientes"]);
+    // The next time it is needed, it is asked again.
+    runs(cx, "SELECT 1");
+    tell_names(&dialed, cx, "master", &[("nueva", &["i"])]);
+    assert!(!is_old(cx));
+    assert_eq!(tables(&view, cx, "master"), ["nueva"]);
+    runs(cx, "SELECT 1");
+    assert_eq!(asked(&dialed), [""; 0]);
+}
+
+#[gpui_kit::test]
 fn a_database_that_cannot_be_read_says_so_and_a_cut_one_too(cx: &mut TestAppContext) {
     let temp = Temp::new();
     let (view, cx, server, dialed) = start(cx, &temp);

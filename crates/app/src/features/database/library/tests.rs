@@ -312,6 +312,56 @@ fn the_panel_is_used_from_the_keyboard(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn enter_waits_for_what_was_just_typed(cx: &mut TestAppContext) {
+    let temp = Temp::new();
+    keep(
+        &temp,
+        &[
+            entry("a", "SELECT 7", "x", 1),
+            entry("b", "SELECT 1", "x", 2),
+        ],
+    );
+    let (view, cx, _server, _dialed) = start(cx, &temp);
+    click(cx, "database-library");
+    // One key after the other, before anything looks for them.
+    for key in ["7", "enter"] {
+        cx.update(|window, cx| {
+            window.dispatch_keystroke(gpui_kit::Keystroke::parse(key).unwrap(), cx);
+        });
+    }
+    cx.run_until_parked();
+    assert!(!is_open(cx));
+    assert_eq!(text(&view, cx), "SELECT 7");
+}
+
+#[gpui_kit::test]
+fn a_script_that_lost_its_password_says_so_when_it_comes_back(cx: &mut TestAppContext) {
+    let temp = Temp::new();
+    let login = "ALTER LOGIN a WITH PASSWORD = 's3cret-word'";
+    keep(
+        &temp,
+        &[entry("a", login, "x", 1), entry("b", "SELECT 1", "x", 2)],
+    );
+    let (view, cx, _server, _dialed) = start(cx, &temp);
+    click(cx, "database-library");
+    click(cx, "database-library-row-0");
+    assert_eq!(notes(cx), 0);
+    click(cx, "database-library");
+    click(cx, "database-library-row-1");
+    assert!(text(&view, cx).starts_with("ALTER LOGIN a WITH PASSWORD = N'***"));
+    assert_eq!(notes(cx), 1);
+    // The notice is over the button.
+    cx.update(|window, cx| window.clear_notifications(cx));
+    cx.executor()
+        .advance_clock(std::time::Duration::from_secs(1));
+    cx.run_until_parked();
+    click(cx, "database-library");
+    click(cx, "database-library-more-1");
+    press(cx, "down down enter");
+    assert_eq!(notes(cx), 1, "inserted");
+}
+
+#[gpui_kit::test]
 fn a_row_can_be_inserted_copied_deleted_and_all_cleared(cx: &mut TestAppContext) {
     let temp = Temp::new();
     let old = entry("a", "SELECT 1", "x", 1);

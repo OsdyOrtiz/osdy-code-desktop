@@ -11,6 +11,7 @@
 //! one made on purpose, with a long text in millions of cells, can still take
 //! the memory of the process.
 
+use std::collections::HashMap;
 use std::io::{Cursor, Read};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
@@ -226,13 +227,45 @@ pub(super) fn read(book: &mut Book, name: &str, rows: &mut Rows) -> Result<(), R
         Sheets::Xlsx(book) => {
             let is_1904 = book.has_1904_epoch();
             let mut cells = book.worksheet_cells_reader(name).map_err(xlsx)?;
+            let mut first_days = HashMap::new();
             while let Some(cell) = cells.next_cell_with_formula_metadata().map_err(xlsx)? {
                 let value = Data::from(cell.value);
+                if let Data::DateTime(moment) = &value
+                    && is_1904
+                    && !moment.is_duration()
+                    && (0. ..1.).contains(&moment.as_f64())
+                {
+                    first_days.insert(cell.pos, moment.as_f64());
+                }
                 if put(rows, cell.pos, value, cell.formula.is_some(), is_1904)? {
-                    return Ok(());
+                    break;
                 }
             }
             drop(cells);
+            if !first_days.is_empty() {
+                let mut cells = book.worksheet_cells_reader(name).map_err(xlsx)?;
+                while let Some((row, column, style)) = cells.next_style_id().map_err(xlsx)? {
+                    let Some(days) = first_days.remove(&(row, column)) else {
+                        continue;
+                    };
+                    let format = (cells.styles().get(style))
+                        .and_then(|style| style.number_format.as_ref())
+                        .map(|format| format.format_code.as_str());
+                    let shows = match format {
+                        Some(format) if has_only_time(format) => Shows::Time,
+                        Some(_) => Shows::Date,
+                        None => Shows::Either,
+                    };
+                    let line = row as usize + 1;
+                    let own = rows.rows.iter_mut().find(|row| row.line == line);
+                    if let Some(cell) = own.and_then(|row| row.cells.get_mut(column as usize)) {
+                        *cell = serial(days, shows, true);
+                    }
+                    if first_days.is_empty() {
+                        break;
+                    }
+                }
+            }
             // A second reading, which a preview is spared.
             let merged = match rows.most {
                 None => book.merge_cells_by_sheet_name(name).map_err(xlsx)?,
@@ -363,7 +396,13 @@ fn cell(value: Data, is_1904: bool) -> Cell {
         Data::Float(number) => Cell::Number(number),
         Data::String(text) => Cell::Text(text.into()),
         Data::Bool(value) => Cell::Bool(value),
-        Data::DateTime(moment) => serial(moment.as_f64(), moment.is_duration(), is_1904),
+        Data::DateTime(moment) => {
+            let shows = match moment.is_duration() {
+                true => Shows::Time,
+                false => Shows::Either,
+            };
+            serial(moment.as_f64(), shows, is_1904)
+        }
         // An offset, or decimals past what is kept: as it is written.
         Data::DateTimeIso(text) => moment(&text).unwrap_or(Cell::Text(text.into())),
         Data::DurationIso(text) => match period(&text) {
@@ -374,10 +413,43 @@ fn cell(value: Data, is_1904: bool) -> Cell {
     }
 }
 
+/// What a cell's format shows of its number.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Shows {
+    Time,
+    /// With its time or without it.
+    Date,
+    /// The file's reader says that it has a date's format, not which.
+    Either,
+}
+
+/// Whether a date's format shows an hour, or a part of one, and no day.
+fn has_only_time(format: &str) -> bool {
+    let (mut clock, mut day) = (false, false);
+    let mut quoted = false;
+    let mut all = format.chars();
+    while let Some(c) = all.next() {
+        match c.to_ascii_lowercase() {
+            '"' => quoted = !quoted,
+            _ if quoted => {}
+            '\\' | '_' | '*' => _ = all.next(),
+            // `[Red]`, `[$-409]`; `[h]` is a duration, which was told before.
+            '[' => _ = all.find(|c| *c == ']'),
+            // The rest is for numbers below zero.
+            ';' => break,
+            'h' | 's' => clock = true,
+            'd' | 'y' | 'b' | 'e' | 'g' => day = true,
+            _ => {}
+        }
+    }
+    clock && !day
+}
+
 /// A date and time as a spreadsheet counts it, in days, to the millisecond:
-/// its own precision. Less than a day is a time: the file's reader says that a
-/// cell has a date's format, not which.
-fn serial(days: f64, duration: bool, is_1904: bool) -> Cell {
+/// its own precision. Less than a day is a time unless its format shows the
+/// day, which in a workbook that counts from 1904 is its first one; there, a
+/// whole 0 whose format isn't known is that day too.
+fn serial(days: f64, shows: Shows, is_1904: bool) -> Cell {
     // Up to 9999-12-31.
     let most = if is_1904 { 2_957_003. } else { 2_958_465. };
     let milliseconds = (days * DAY as f64).round();
@@ -386,7 +458,8 @@ fn serial(days: f64, duration: bool, is_1904: bool) -> Cell {
     }
     let milliseconds = milliseconds as i64;
     let (day, rest) = (milliseconds / DAY, milliseconds % DAY);
-    if duration || day == 0 {
+    let first = is_1904 && (shows == Shows::Date || shows == Shows::Either && rest == 0);
+    if shows == Shows::Time || day == 0 && !first {
         return time(milliseconds);
     }
     let first = match (is_1904, day) {

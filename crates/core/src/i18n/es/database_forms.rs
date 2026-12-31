@@ -153,7 +153,10 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
         // Taking a database offline.
         "Take “{name}” offline" => "Poner “{name}” fuera de línea",
         "Bring “{name}” online" => "Poner “{name}” en línea",
-        "Nobody else is using it." => "Nadie más la está usando.",
+        "Nobody else is connected to it, nor using it from another database, right now." => {
+            "Ahora mismo no hay nadie más conectado a ella, ni que la use desde otra base de datos."
+        }
+        "from another database" => "desde otra base de datos",
         "No other connection is in sight." => "No se ve ninguna otra conexión.",
         "{count} other connection is using it:" => "{count} conexión más la está usando:",
         "{count} other connections are using it:" => "{count} conexiones más la están usando:",
@@ -171,8 +174,8 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
             "Vuelve a abrirse para todos los que pueden usarla."
         }
         "Finding out who is using it…" => "Averiguando quién la está usando…",
-        "All of them are cut off, this window's too, and what they haven't committed is undone." => {
-            "Se desconecta a todos, también a esta ventana, y se deshace lo que no hayan confirmado."
+        "All of them are cut off, this window's too and the ones that use it from another database, and what they haven't committed is undone." => {
+            "Se desconecta a todos, también a esta ventana y a quienes la usan desde otra base de datos, y se deshace lo que no hayan confirmado."
         }
         "While someone is using it the script fails at once and changes nothing." => {
             "Mientras alguien la use, el script falla de inmediato y no cambia nada."

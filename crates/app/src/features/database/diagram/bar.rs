@@ -14,6 +14,7 @@ use gpui_kit::component::{Disableable as _, Icon, Selectable as _, Sizable as _,
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use super::super::edits::line;
 use super::super::names::Names;
 use super::super::view::DatabaseView;
 use super::{Chosen, Diagram, Table};
@@ -44,12 +45,13 @@ pub(in super::super) fn bind_keys(cx: &mut App) {
 impl Diagram {
     /// The tables the search leaves, with how many columns each has.
     fn listed(&self, cx: &App) -> Vec<(Table, usize)> {
-        let typed = self.search.read(cx).value().trim().to_lowercase();
+        let written = self.search.read(cx).value();
+        let typed = written.trim().to_lowercase();
         let Some(drawing) = &self.drawing else {
             return Vec::new();
         };
         let tables = drawing.schema.objects.iter();
-        tables
+        let mut listed: Vec<_> = tables
             .filter(|object| object.kind == Kind::Table)
             .map(|object| {
                 let table = (object.schema.clone(), object.name.clone());
@@ -58,7 +60,10 @@ impl Diagram {
             .filter(|((schema, name), _)| {
                 format!("{schema}.{name}").to_lowercase().contains(&typed)
             })
-            .collect()
+            .collect();
+        // The first is what Enter shows.
+        listed.sort_by_key(|((_, name), _)| name != written.trim());
+        listed
     }
 }
 
@@ -152,6 +157,29 @@ impl DatabaseView {
             .min_h_0()
             .track_focus(&diagram.focus)
             .child(self.render_diagram_header(diagram, cx))
+            .when(
+                diagram.drawing.is_some() && self.names_are_old(&diagram.database),
+                |page| {
+                    let text =
+                        "The database couldn't be read again: this may not be how it is now.";
+                    let retry = Button::new("database-diagram-old-retry")
+                        .debug_selector(|| "database-diagram-old-retry".into())
+                        .outline()
+                        .xsmall()
+                        .label(t("Retry"))
+                        .on_click(cx.listener(|this, _, _, cx| this.ask_names_again(cx)));
+                    page.child(
+                        h_flex()
+                            .debug_selector(|| "database-diagram-old".into())
+                            .flex_none()
+                            .px_3()
+                            .pb_2()
+                            .gap_1p5()
+                            .child(line(IconName::TriangleAlert, ui::warning(), t(text).into()))
+                            .child(retry),
+                    )
+                },
+            )
             .child(body)
     }
 

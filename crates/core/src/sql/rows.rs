@@ -163,7 +163,7 @@ pub enum Misfit {
     Format,
     /// Too large or too small, or a date or time that doesn't exist.
     Range,
-    /// More decimals than the column keeps: they would be lost.
+    /// More decimals, or digits, than the column keeps: they would be lost.
     Decimals,
     /// Longer than this many characters (bytes in a `varchar`).
     TooLong(usize),
@@ -425,7 +425,8 @@ impl Editable {
             .map(|row| {
                 let text = |at| cell(row, at).unwrap_or_default().to_owned();
                 let computed = flag(row, COMPUTED);
-                let fixed = computed || flag(row, IDENTITY);
+                let version = matches!(&*text(KIND), "timestamp" | "rowversion");
+                let fixed = computed || version || flag(row, IDENTITY);
                 // What isn't written for no reason of its own is an expression.
                 let source = cell(row, COLUMN)
                     .filter(|_| table_of(row) == own)
@@ -587,6 +588,15 @@ BEGIN TRANSACTION;
 /// anything) undid nothing.
 pub const WRITTEN: &str = "All of it was written.";
 
+/// What writes the changes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Script {
+    pub sql: String,
+    /// The columns, with their types, that nobody changed here and where
+    /// someone else's change would go unnoticed.
+    pub unchecked: Vec<String>,
+}
+
 /// The whole script, to read and then run: all of the changes or none.
 ///
 /// - A session with a transaction open is refused before touching anything.
@@ -595,9 +605,10 @@ pub const WRITTEN: &str = "All of it was written.";
 ///   the whole transaction. `RAISERROR` and `RETURN` there, because `THROW`
 ///   would roll it back if the session already had `XACT_ABORT` on.
 /// - Each statement finds its row by the primary key and by what was read of
-///   the columns it overwrites; for a `DELETE`, of all of the row's that
-///   someone writes. Types whose text isn't exact (`float`, `real`), or that
-///   can't be given a value, aren't compared, and the script names them.
+///   all of its columns that someone writes, changed here or not. A column that
+///   is changed here is always compared, or there is no script. The others
+///   whose text can't be compared (`xml`, `sql_variant`, CLR types, a text that
+///   didn't come whole) aren't, and [`Script::unchecked`] names them.
 /// - `@@ROWCOUNT` is the statement's own even if the table has triggers: what
 ///   they run counts in their scope. A trigger may still send row counts and
 ///   results of its own, or an error that stops nothing: only [`WRITTEN`]
@@ -608,7 +619,7 @@ pub fn script(
     editable: &Editable,
     original: &ResultSet,
     changes: &Changes,
-) -> Result<String, Problem> {
+) -> Result<Script, Problem> {
     if changes.is_empty() {
         return Err(Problem::NoChanges);
     }
@@ -647,14 +658,15 @@ pub fn script(
         counts.deleted,
         counts.added
     );
-    if !writer.unchecked.is_empty() {
-        let unchecked = writer.unchecked.iter().map(|at| {
-            let column = &editable.columns[*at];
-            format!("{} ({})", column.quoted(), column.declared)
-        });
+    let unchecked = writer.unchecked.iter().map(|at| {
+        let column = &editable.columns[*at];
+        one_line(&format!("{} ({})", column.quoted(), column.declared))
+    });
+    let unchecked: Vec<_> = unchecked.collect();
+    if !unchecked.is_empty() {
         script.push_str(&format!(
             "-- Not checked for changes someone else made: {}.\n",
-            one_line(&unchecked.collect::<Vec<_>>().join(", "))
+            unchecked.join(", ")
         ));
     }
     script.push_str(BEGIN);
@@ -663,7 +675,10 @@ pub fn script(
         "\nCOMMIT TRANSACTION;\nPRINT {};",
         literal(WRITTEN)
     ));
-    Ok(script)
+    Ok(Script {
+        sql: script,
+        unchecked,
+    })
 }
 
 struct Writer<'a> {
@@ -710,42 +725,54 @@ impl<'a> Writer<'a> {
         })
     }
 
-    fn delete(&mut self, at: usize) -> Result<(), Problem> {
-        let mut target = self.target(at)?;
+    /// The conditions for the row to still be what was read. `cells` are the
+    /// ones it is changing.
+    fn is_as_read(
+        &mut self,
+        at: usize,
+        target: &mut Target,
+        cells: Option<&Cells>,
+    ) -> Result<(), Problem> {
         for (column, value) in target.values.iter().enumerate() {
             let shown = &self.editable.columns[column];
+            let changed = cells.is_some_and(|cells| cells.contains_key(&column));
             // The key already is there, and a calculated one can change alone.
-            if shown.source.is_none() || shown.computed || self.editable.key.contains(&column) {
+            let known = shown.computed || self.editable.key.contains(&column);
+            if !changed && (shown.source.is_none() || known) {
                 continue;
             }
             match shown.holds(value.as_deref()) {
+                // The same column shown twice, or its key.
+                Some(condition) if target.conditions.contains(&condition) => {}
                 Some(condition) => target.conditions.push(condition),
+                None if changed => {
+                    let row = Row::Shown(at);
+                    return Err(Problem::Unreadable { row, column });
+                }
                 None => {
                     self.unchecked.insert(column);
                 }
             }
         }
+        Ok(())
+    }
+
+    fn delete(&mut self, at: usize) -> Result<(), Problem> {
+        let mut target = self.target(at)?;
+        self.is_as_read(at, &mut target, None)?;
         self.change(&format!("DELETE FROM {}", self.editable.title()), &target);
         Ok(())
     }
 
     fn update(&mut self, at: usize, cells: &Cells) -> Result<(), Problem> {
-        let row = Row::Shown(at);
         let mut target = self.target(at)?;
         let mut set = Vec::new();
         for (&column, value) in cells {
-            let written = self.value(row, column, value.as_deref(), &target.name)?;
+            let written = self.value(Row::Shown(at), column, value.as_deref(), &target.name)?;
             let changed = &self.editable.columns[column];
             set.push(format!("{} = {written}", changed.quoted()));
-            match changed.holds(target.values[column].as_deref()) {
-                Some(condition) if target.conditions.contains(&condition) => {}
-                Some(condition) => target.conditions.push(condition),
-                None if changed.kind.exact() => return Err(Problem::Unreadable { row, column }),
-                None => {
-                    self.unchecked.insert(column);
-                }
-            }
         }
+        self.is_as_read(at, &mut target, Some(cells))?;
         let sql = format!(
             "UPDATE {}\nSET {}",
             self.editable.title(),
@@ -867,12 +894,7 @@ impl Column {
             return None;
         }
         let value = match self.kind {
-            Kind::Binary => {
-                let mut digits = text.strip_prefix("0x")?.bytes();
-                digits
-                    .all(|b| b.is_ascii_hexdigit())
-                    .then(|| text.to_owned())?
-            }
+            Kind::Binary => hexadecimal(text).map(|_| text.to_owned())?,
             // As `nvarchar` it would compare by other rules, and read it all.
             Kind::Text { unicode: false, .. } => self.in_code_page(text),
             kind => kind.write(text).ok()?,
@@ -887,23 +909,56 @@ impl Column {
         let Some(text) = value else {
             return Some(format!("{column} IS NULL"));
         };
-        if !self.kind.exact() || damaged(text) {
+        if damaged(text) {
             return None;
         }
-        let written = self.kind.write(text).ok()?;
-        Some(match self.kind {
-            // Byte by byte: case, accents and trailing spaces count, whatever
-            // the column's collation.
-            Kind::Text { .. } => format!(
+        // The server ignores the zeros one has past the other.
+        let bytes = |length: usize| {
+            format!(
+                "CONVERT(varbinary(max), {column}) = {text}\n    AND DATALENGTH({column}) = {length}"
+            )
+        };
+        // Byte by byte: case, accents and trailing spaces count, whatever the
+        // column's collation.
+        let units = || {
+            format!(
                 "CONVERT(varbinary(max), CONVERT(nvarchar(max), {column})) \
-                 = CONVERT(varbinary(max), {written})"
-            ),
+                 = CONVERT(varbinary(max), {})",
+                text_literal(text)
+            )
+        };
+        Some(match self.kind {
+            // By their bytes: how the server reads a number's digits, and
+            // which ones it would show, don't matter. The text is the shortest
+            // that reads back the same here.
+            Kind::Float => {
+                let number: f64 = float(text).ok()?;
+                format!(
+                    "CONVERT(varbinary(8), {column}) = 0x{:016X}",
+                    number.to_bits()
+                )
+            }
+            Kind::Real => {
+                let number: f32 = float(text).ok()?;
+                format!(
+                    "CONVERT(varbinary(4), {column}) = 0x{:08X}",
+                    number.to_bits()
+                )
+            }
+            Kind::Binary => bytes(hexadecimal(text)?),
+            Kind::Other => match &*self.declared {
+                "timestamp" | "rowversion" | "image" => bytes(hexadecimal(text)?),
+                "text" | "ntext" => units(),
+                _ => return None,
+            },
+            Kind::Text { .. } => units(),
             // Two are equal at the same instant, whatever their offset.
             Kind::DateTimeOffset(_) => {
+                let written = self.kind.write(text).ok()?;
                 let (_, minutes) = offset(text).ok()?;
                 format!("{column} = {written}\n    AND DATEPART(TZOFFSET, {column}) = {minutes}")
             }
-            _ => format!("{column} = {written}"),
+            kind => format!("{column} = {}", kind.write(text).ok()?),
         })
     }
 
@@ -931,6 +986,13 @@ impl Column {
 /// for what isn't valid UTF-16. Nor can a script carry a `NUL`.
 fn damaged(text: &str) -> bool {
     text.contains(['\u{fffd}', '\0'])
+}
+
+/// How many bytes a `0x…` has.
+fn hexadecimal(text: &str) -> Option<usize> {
+    let digits = text.strip_prefix("0x")?;
+    let whole = digits.len() % 2 == 0 && digits.bytes().all(|b| b.is_ascii_hexdigit());
+    whole.then_some(digits.len() / 2)
 }
 
 /// The server drops a `\` before a line break inside a literal, and the break
@@ -992,11 +1054,6 @@ impl Kind {
         }
     }
 
-    /// Whether a value's text is all of it, so that two can be compared.
-    fn exact(self) -> bool {
-        !matches!(self, Self::Float | Self::Real | Self::Binary | Self::Other)
-    }
-
     /// `value` as this type's literal.
     pub(super) fn write(self, value: &str) -> Result<String, Misfit> {
         const ANY_DAY: RangeInclusive<i64> = i64::MIN..=i64::MAX;
@@ -1043,19 +1100,23 @@ impl Kind {
             Self::Float => {
                 let number: f64 = float(value)?;
                 let whole = number.is_normal() || (number == 0.0 && zero(value));
-                whole.then(|| format!("{number:E}")).ok_or(Misfit::Range)
+                keeps(value, whole.then(|| format!("{number:E}")))
             }
             Self::Real => {
                 let number: f32 = float(value)?;
                 let whole = number.is_normal() || (number == 0.0 && zero(value));
-                whole.then(|| format!("{number:E}")).ok_or(Misfit::Range)
+                keeps(value, whole.then(|| format!("{number:E}")))
             }
             Self::Date => Ok(literal(&date(value, ANY_DAY)?.replace('-', ""))),
             Self::Time(scale) => Ok(literal(&time(value, scale)?)),
             Self::DateTime2(scale) => Ok(literal(&moment(value, scale, ANY_DAY)?)),
             Self::DateTime => {
                 let days = days_from_civil(1753, 1, 1)..=i64::MAX;
-                Ok(literal(&moment(value, 3, days)?))
+                let moment = moment(value, 3, days)?;
+                // It keeps thirds of a hundredth of a second, and would round
+                // the rest.
+                let whole = moment.ends_with(['0', '3', '7']);
+                whole.then(|| literal(&moment)).ok_or(Misfit::Decimals)
             }
             Self::SmallDateTime => {
                 let days = days_from_civil(1900, 1, 1)..=days_from_civil(2079, 6, 6);
@@ -1122,6 +1183,25 @@ fn float<T: std::str::FromStr>(value: &str) -> Result<T, Misfit> {
         return Err(Misfit::Format);
     }
     value.parse().map_err(|_| Misfit::Format)
+}
+
+/// What a `float` keeps of `value`, if it is every digit: it takes any number
+/// and rounds the ones it has no room for.
+fn keeps(value: &str, kept: Option<String>) -> Result<String, Misfit> {
+    let kept = kept.ok_or(Misfit::Range)?;
+    if significant(&kept) == significant(value) {
+        Ok(kept)
+    } else {
+        Err(Misfit::Decimals)
+    }
+}
+
+/// A number's digits, without its sign, its point, its exponent and the zeros
+/// at both ends.
+fn significant(number: &str) -> String {
+    let mantissa = number.split(['e', 'E']).next().unwrap_or_default();
+    let digits: String = mantissa.chars().filter(char::is_ascii_digit).collect();
+    digits.trim_matches('0').to_owned()
 }
 
 /// Whether a number that reads as 0 is one, and not just too small.
@@ -1212,6 +1292,14 @@ fn offset(text: &str) -> Result<(&str, i64), Misfit> {
 mod tests {
     use super::super::guard::findings;
     use super::*;
+
+    fn script(
+        editable: &Editable,
+        original: &ResultSet,
+        changes: &Changes,
+    ) -> Result<String, Problem> {
+        super::script(editable, original, changes).map(|script| script.sql)
+    }
 
     type Cell = Option<String>;
 
@@ -1652,7 +1740,6 @@ ORDER BY x.key_ordinal;"
         assert_eq!(
             script,
             "-- [Sa]]les].[dbo].[It's]: 2 changed, 1 deleted, 2 added. All of it or nothing.
--- Not checked for changes someone else made: [Rate] (float).
 IF @@TRANCOUNT > 0 OR (@@OPTIONS & 2) <> 0
 BEGIN
     -- Stopping halfway would undo that transaction too.
@@ -1664,7 +1751,8 @@ BEGIN TRANSACTION;
 
 DELETE FROM [Sa]]les].[dbo].[It's]
 WHERE [Id] = 3
-    AND [Na]]me] IS NULL;
+    AND [Na]]me] IS NULL
+    AND CONVERT(varbinary(8), [Rate]) = 0x7E37E43C8800759C;
 IF @@ROWCOUNT <> 1
     THROW 50000, N'[Id] = 3: someone else changed or deleted this row after it was read. Nothing was written.', 1;
 
@@ -1672,14 +1760,16 @@ UPDATE [Sa]]les].[dbo].[It's]
 SET [Na]]me] = N'''; DROP TABLE x--',
     [Rate] = 2.5E-1
 WHERE [Id] = 1
-    AND CONVERT(varbinary(max), CONVERT(nvarchar(max), [Na]]me])) = CONVERT(varbinary(max), N'O''Neil');
+    AND CONVERT(varbinary(max), CONVERT(nvarchar(max), [Na]]me])) = CONVERT(varbinary(max), N'O''Neil')
+    AND CONVERT(varbinary(8), [Rate]) = 0x3FB999999999999A;
 IF @@ROWCOUNT <> 1
     THROW 50000, N'[Id] = 1: someone else changed or deleted this row after it was read. Nothing was written.', 1;
 
 UPDATE [Sa]]les].[dbo].[It's]
 SET [Na]]me] = N'b'
 WHERE [Id] = 2
-    AND [Na]]me] IS NULL;
+    AND [Na]]me] IS NULL
+    AND [Rate] IS NULL;
 IF @@ROWCOUNT <> 1
     THROW 50000, N'[Id] = 2: someone else changed or deleted this row after it was read. Nothing was written.', 1;
 
@@ -1738,6 +1828,23 @@ PRINT N'All of it was written.';"
                 "2024-01-31 10:20:30.50 -05:30",
                 "[v] = N'2024-01-31T10:20:30.50-05:30'\n    AND DATEPART(TZOFFSET, [v]) = -330",
             ),
+            // By their bytes: the digits a number shows aren't all of it.
+            (
+                "float",
+                "0.1",
+                "CONVERT(varbinary(8), [v]) = 0x3FB999999999999A",
+            ),
+            (
+                "float",
+                "-1E+300",
+                "CONVERT(varbinary(8), [v]) = 0xFE37E43C8800759C",
+            ),
+            (
+                "float",
+                "5E-324",
+                "CONVERT(varbinary(8), [v]) = 0x0000000000000001",
+            ),
+            ("real", "0.1", "CONVERT(varbinary(4), [v]) = 0x3DCCCCCD"),
             (
                 "char(3)",
                 "a  ",
@@ -1747,28 +1854,92 @@ PRINT N'All of it was written.';"
             let (_, checked) = change(&pair(declared, &[NULLS]), Some(from), None).unwrap();
             assert_eq!(checked, format!("\n    AND {condition}"), "{declared}");
         }
-        for declared in ["float", "real"] {
-            assert_eq!(
-                change(&pair(declared, &[NULLS]), Some("0.1"), None)
-                    .unwrap()
-                    .1,
-                ""
-            );
-        }
         assert_eq!(
             change(&pair("int", &[]), None, Some("1")).unwrap().1,
             "\n    AND [v] IS NULL"
         );
-        // A damaged text can't tell whether it changed.
-        for damaged in ["a\u{fffd}", "a\0"] {
+        // A damaged text can't tell whether it changed, nor one that isn't a
+        // number's.
+        for (declared, damaged) in [
+            ("nvarchar(9)", "a\u{fffd}"),
+            ("nvarchar(9)", "a\0"),
+            ("float", "0.1…"),
+        ] {
             assert_eq!(
-                change(&pair("nvarchar(9)", &[]), Some(damaged), Some("a")),
+                change(&pair(declared, &[]), Some(damaged), Some("1")),
                 Err(Problem::Unreadable {
                     row: Row::Shown(0),
                     column: 1
                 })
             );
         }
+    }
+
+    #[test]
+    fn a_changed_row_is_all_of_it_as_it_was_read() {
+        let described = set(vec![
+            column("Id", "int", &[]),
+            column("a", "int", &[NULLS]),
+            column("f", "float", &[NULLS]),
+            column(
+                "Age",
+                "int",
+                &[(COMPUTED, Some("1")), (UPDATEABLE, Some("0"))],
+            ),
+            column("b", "varbinary(9)", &[]),
+            column("i", "image", &[]),
+            column("n", "ntext", &[]),
+            column("v", "timestamp", &[(UPDATEABLE, Some("0"))]),
+            column("x", "xml", &[]),
+            column("w", "nvarchar(9)", &[]),
+            column("g", "geography", &[NULLS]),
+        ]);
+        let editable = Editable::parse(&described, &key(&["Id"])).unwrap();
+        let names = ["Id", "a", "f", "Age", "b", "i", "n", "v", "x", "w", "g"];
+        let mut values = [
+            "1",
+            "2",
+            "0.5",
+            "3",
+            "0x00FF",
+            "0x",
+            "it's",
+            "0x00000000000007D1",
+            "<a/>",
+            "\u{fffd}",
+            "",
+        ]
+        .map(Some);
+        values[10] = None;
+        let original = result(&names, &[&values]);
+        let mut changes = Changes::default();
+        changes.set(&original, Row::Shown(0), 1, Some("9".into()));
+        let script = super::script(&editable, &original, &changes).unwrap();
+        assert!(
+            script.sql.contains(
+                "SET [a] = 9
+WHERE [Id] = 1
+    AND [a] = 2
+    AND CONVERT(varbinary(8), [f]) = 0x3FE0000000000000
+    AND CONVERT(varbinary(max), [b]) = 0x00FF
+    AND DATALENGTH([b]) = 2
+    AND CONVERT(varbinary(max), [i]) = 0x
+    AND DATALENGTH([i]) = 0
+    AND CONVERT(varbinary(max), CONVERT(nvarchar(max), [n])) = CONVERT(varbinary(max), N'it''s')
+    AND CONVERT(varbinary(max), [v]) = 0x00000000000007D1
+    AND DATALENGTH([v]) = 8
+    AND [g] IS NULL;"
+            ),
+            "{}",
+            script.sql
+        );
+        // Told: nobody changed them here, and someone else could have.
+        assert_eq!(script.unchecked, ["[x] (xml)", "[w] (nvarchar(9))"]);
+        assert!(
+            script
+                .sql
+                .contains("someone else made: [x] (xml), [w] (nvarchar(9)).\n")
+        );
     }
 
     #[test]
@@ -1939,6 +2110,10 @@ PRINT N'All of it was written.';"
             ("float", "NaN", Err(Format)),
             ("float", "inf", Err(Format)),
             ("real", "0.1", Ok("1E-1")),
+            // Digits it would round.
+            ("real", "16777217", Err(Decimals)),
+            ("float", "0.10000000000000000001", Err(Decimals)),
+            ("float", "100.00", Ok("1E2")),
             ("real", "1e39", Err(Range)),
         ] {
             assert_eq!(
@@ -1974,6 +2149,15 @@ PRINT N'All of it was written.';"
             ),
             ("datetime", "1752-12-31", Err(Range)),
             ("datetime", "2024-01-31 10:20:30.1234", Err(Decimals)),
+            // It keeps .000, .003 and .007, and rounds the rest.
+            ("datetime", "2024-01-31 12:00:00.001", Err(Decimals)),
+            ("datetime", "2024-01-31 23:59:59.999", Err(Decimals)),
+            (
+                "datetime",
+                "2024-01-31 23:59:59.997",
+                Ok("N'2024-01-31T23:59:59.997'"),
+            ),
+            ("datetime2(3)", "2024-01-31 10:20:30.0001", Err(Decimals)),
             (
                 "smalldatetime",
                 "2079-06-06 23:59",
