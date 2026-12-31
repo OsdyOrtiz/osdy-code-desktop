@@ -15,15 +15,16 @@
 //! sqlcmd need to read it right.
 
 use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::fmt;
 
-use super::catalog::{Kind, Node, Script, ScriptAs};
+use super::catalog::{Folder, Kind, Node, Script, ScriptAs, folder_of};
 use super::results::ResultSet;
 use super::table_script::{self, cell, flag, one_line, part, union};
 use super::{ident, literal, qualified};
 
 mod data;
 
-pub use data::{TableData, Unreadable, columns_query};
+pub use data::{NoData, TableData, Unreadable, columns_query};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Plan {
@@ -192,8 +193,169 @@ pub fn parse_sizes(rows: &ResultSet) -> Vec<Size> {
     rows.collect()
 }
 
+/// What a script can have of a database, for [`parse_objects`]: all of it in one
+/// query, as asking for each table's triggers would take one for each.
+pub fn objects_query(database: &str) -> String {
+    let db = &ident(database);
+    // The folder, and then the columns of its own query.
+    let listed = |folder: Folder, values: &[&str], from: String| {
+        let schema = if folder == Folder::DatabaseTriggers {
+            "NULL"
+        } else {
+            "s.name"
+        };
+        let values: Vec<_> = [schema, "o.name"].iter().chain(values).copied().collect();
+        let position = match schema {
+            "NULL" => "ROW_NUMBER() OVER (ORDER BY o.name)",
+            _ => "ROW_NUMBER() OVER (ORDER BY s.name, o.name)",
+        };
+        part(&format!("N'{folder:?}'"), "0", position, &values, from)
+    };
+    let objects = |folder, view: &str, values: &[&str], filter: &str| {
+        let from = format!(
+            "FROM {db}.sys.{view} AS o\n\
+             JOIN {db}.sys.schemas AS s ON s.schema_id = o.schema_id\n\
+             WHERE o.is_ms_shipped = 0{filter}"
+        );
+        listed(folder, values, from)
+    };
+    union(&[
+        objects(Folder::Tables, "tables", &[], ""),
+        objects(Folder::Views, "views", &[], ""),
+        objects(Folder::Procedures, "procedures", &[], ""),
+        objects(
+            Folder::Functions,
+            "objects",
+            &[],
+            " AND o.type IN ('FN', 'IF', 'TF', 'FS', 'FT')",
+        ),
+        objects(Folder::Sequences, "sequences", &[], ""),
+        objects(Folder::Synonyms, "synonyms", &["o.base_object_name"], ""),
+        listed(
+            Folder::Triggers,
+            &[
+                "CONVERT(int, o.is_disabled)",
+                "CASE p.type WHEN 'V' THEN N'Views' ELSE N'Tables' END",
+                "p.name",
+            ],
+            format!(
+                "FROM {db}.sys.triggers AS o\n\
+                 JOIN {db}.sys.objects AS p ON p.object_id = o.parent_id\n\
+                 JOIN {db}.sys.schemas AS s ON s.schema_id = p.schema_id\n\
+                 WHERE o.parent_class = 1 AND o.is_ms_shipped = 0"
+            ),
+        ),
+        listed(
+            Folder::DatabaseTriggers,
+            &["CONVERT(int, o.is_disabled)"],
+            format!(
+                "FROM {db}.sys.triggers AS o\nWHERE o.parent_class = 0 AND o.is_ms_shipped = 0"
+            ),
+        ),
+        listed(
+            Folder::Types,
+            &[
+                "NULL",
+                "b.name",
+                "0",
+                "o.max_length",
+                "o.precision",
+                "o.scale",
+                "CONVERT(int, o.is_table_type)",
+            ],
+            format!(
+                "FROM {db}.sys.types AS o\n\
+                 JOIN {db}.sys.schemas AS s ON s.schema_id = o.schema_id\n\
+                 LEFT JOIN {db}.sys.types AS b ON b.user_type_id = o.system_type_id\n\
+                 WHERE o.is_user_defined = 1"
+            ),
+        ),
+    ])
+}
+
+/// The same nodes the explorer has, from the rows of [`objects_query`].
+pub fn parse_objects(database: &str, rows: &ResultSet) -> Vec<Node> {
+    const FOLDERS: [Folder; 9] = [
+        Folder::Tables,
+        Folder::Views,
+        Folder::Procedures,
+        Folder::Functions,
+        Folder::Sequences,
+        Folder::Synonyms,
+        Folder::Triggers,
+        Folder::DatabaseTriggers,
+        Folder::Types,
+    ];
+    let folder = |row: &[Option<String>], at| {
+        let name = cell(row, at)?;
+        FOLDERS.into_iter().find(|kind| format!("{kind:?}") == name)
+    };
+    let one = |folder: Folder, parent: Option<&Node>, row: &[Option<String>]| {
+        let mut only = ResultSet::default();
+        only.push(row.to_vec());
+        folder_of(database, parent, folder).parse(&only).pop()
+    };
+    let nodes = rows.rows.iter().filter_map(|row| {
+        let kind = folder(row, 0)?;
+        let parent = if kind == Folder::Triggers {
+            let named = [row.get(1)?.clone(), row.get(5)?.clone()];
+            Some(one(folder(row, 4)?, None, &named)?)
+        } else {
+            None
+        };
+        one(kind, parent.as_ref(), row.get(1..)?)
+    });
+    nodes.collect()
+}
+
 fn is_table(node: &Node) -> bool {
     node.kind() == Kind::Table
+}
+
+/// Something the script doesn't have, or not as it is. Written as its comment
+/// says it, in English.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LeftOut {
+    /// The object, as a script names it, on one line.
+    pub name: String,
+    pub why: LeftOutWhy,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LeftOutWhy {
+    /// It has no data, and only the data was asked for.
+    OnlyData,
+    /// No script is written for this kind, as a table type.
+    Kind(Kind),
+    /// Encrypted, or the login may not see its definition.
+    Hidden,
+    /// The table is there without this part, in SQL's words:
+    /// `[FK] (FOREIGN KEY)`.
+    Part(String),
+    /// The table is there without its rows.
+    NoData(NoData),
+    /// The rows are there. Without the `UNMASK` permission, what they have in
+    /// these columns is the mask.
+    Masked(Vec<String>),
+}
+
+impl fmt::Display for LeftOut {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let name = &self.name;
+        match &self.why {
+            LeftOutWhy::OnlyData => write!(f, "{name} (only the data was asked for)"),
+            LeftOutWhy::Kind(kind) => write!(f, "{name} ({kind:?})"),
+            LeftOutWhy::Hidden => write!(
+                f,
+                "{name}: encrypted, or this login may not see its definition"
+            ),
+            LeftOutWhy::Part(part) => write!(f, "{name}: {part}"),
+            LeftOutWhy::NoData(why) => write!(f, "the data of {name}: {why}"),
+            LeftOutWhy::Masked(columns) => {
+                write!(f, "the unmasked values of {name}: {}", columns.join(", "))
+            }
+        }
+    }
 }
 
 /// The script being written.
@@ -205,7 +367,7 @@ pub struct Dump {
     jobs: VecDeque<Job>,
     /// Foreign keys and checks, for after the rows.
     constraints: Vec<String>,
-    left_out: Vec<String>,
+    left_out: Vec<LeftOut>,
     /// Tables whose `CREATE` couldn't be written.
     missing: BTreeSet<usize>,
     snapshot: bool,
@@ -284,7 +446,7 @@ impl Dump {
             let others = self.objects.iter().filter(|node| !is_table(node));
             let others: Vec<_> = others.map(Node::sql_name).collect();
             for name in others {
-                let comment = self.leave_out(&format!("{name} (only the data was asked for)"));
+                let comment = self.leave_out(&name, LeftOutWhy::OnlyData);
                 self.write(comment);
             }
             if self.plan.data {
@@ -483,10 +645,13 @@ impl Dump {
     }
 
     /// Its comment.
-    fn leave_out(&mut self, what: &str) -> String {
-        let what = one_line(what);
-        let comment = format!("-- Not scripted: {what}\n");
-        self.left_out.push(what);
+    fn leave_out(&mut self, name: &str, why: LeftOutWhy) -> String {
+        let left = LeftOut {
+            name: one_line(name),
+            why,
+        };
+        let comment = format!("-- Not scripted: {}\n", one_line(&left.to_string()));
+        self.left_out.push(left);
         comment
     }
 
@@ -513,8 +678,9 @@ impl Dump {
         }
     }
 
-    /// What isn't in the script so far, as its comments say.
-    pub fn left_out(&self) -> &[String] {
+    /// What isn't in the script so far, as its comments say, and the masked
+    /// columns of what is.
+    pub fn left_out(&self) -> &[LeftOut] {
         &self.left_out
     }
 
@@ -544,8 +710,8 @@ impl Dump {
                         self.jobs.push_front(job);
                         return Step::Query(query);
                     }
-                    let what = format!("{} ({:?})", node.sql_name(), node.kind());
-                    return Step::Write(self.leave_out(&what));
+                    let (name, kind) = (node.sql_name(), node.kind());
+                    return Step::Write(self.leave_out(&name, LeftOutWhy::Kind(kind)));
                 }
                 Job::Data(at) if self.missing.contains(&at) => {}
                 Job::Data(at) => {
@@ -571,10 +737,19 @@ impl Dump {
                 let (schema, name) = (&node.schema, &node.name);
                 let created = self.plan.structure;
                 match TableData::new(&self.plan.database, schema, name, rows, created) {
-                    Ok(data) => Job::Rows(Box::new(data)),
+                    Ok(data) => {
+                        // Its header has the comment.
+                        if !data.masked().is_empty() {
+                            self.left_out.push(LeftOut {
+                                name: one_line(&node.sql_name()),
+                                why: LeftOutWhy::Masked(data.masked().to_vec()),
+                            });
+                        }
+                        Job::Rows(Box::new(data))
+                    }
                     Err(why) => {
-                        let what = format!("the data of {}: {why}", node.sql_name());
-                        Job::Write(self.leave_out(&what))
+                        let name = node.sql_name();
+                        Job::Write(self.leave_out(&name, LeftOutWhy::NoData(why)))
                     }
                 }
             }
@@ -585,17 +760,16 @@ impl Dump {
     }
 
     fn create(&mut self, at: usize, rows: &ResultSet) -> String {
-        const HIDDEN: &str = "encrypted, or this login may not see its definition";
         let node = &self.objects[at];
         let title = node.sql_name();
         if is_table(node) {
             let Some(parts) = table_script::parts(&node.schema, &node.name, rows) else {
                 self.missing.insert(at);
-                return self.leave_out(&format!("{title}: {HIDDEN}"));
+                return self.leave_out(&title, LeftOutWhy::Hidden);
             };
             let mut text = String::new();
             for what in parts.skipped {
-                text.push_str(&self.leave_out(&format!("{title}: {what}")));
+                text.push_str(&self.leave_out(&title, LeftOutWhy::Part(one_line(&what))));
             }
             self.constraints.extend(parts.constraints);
             text.push_str(&batches([parts.table].into_iter().chain(parts.indexes)));
@@ -604,7 +778,7 @@ impl Dump {
         let text = node.finish_as(ScriptAs::Create, rows);
         let own = text.as_deref();
         let Some(own) = own.and_then(|text| text.strip_prefix(&node.in_database(""))) else {
-            return self.leave_out(&format!("{title}: {HIDDEN}"));
+            return self.leave_out(&title, LeftOutWhy::Hidden);
         };
         let mut text = format!("{own}GO\n");
         if node.detail == "disabled" {

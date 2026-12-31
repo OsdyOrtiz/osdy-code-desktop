@@ -58,6 +58,13 @@ pub fn batches<'a>(table: &'a Table, import: &'a Import) -> Result<Batches<'a>, 
     })
 }
 
+impl Batches<'_> {
+    /// The rows in the batches given so far.
+    pub fn given(&self) -> usize {
+        self.total - self.rows.len()
+    }
+}
+
 impl Iterator for Batches<'_> {
     type Item = Batch;
 

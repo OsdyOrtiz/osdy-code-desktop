@@ -1,6 +1,7 @@
 //! A table's rows: the query that reads them, and their `INSERT`s.
 
 use std::collections::BTreeMap;
+use std::fmt;
 
 use super::super::results::ResultSet;
 use super::super::table_script::{cell, flag, one_line, owner};
@@ -218,6 +219,7 @@ pub struct TableData {
     table: String,
     select: String,
     header: String,
+    masked: Vec<String>,
     columns: Vec<Column>,
     identity: bool,
     /// The `INSERT` being filled.
@@ -244,38 +246,68 @@ const MOST_ROWS: usize = 1_000;
 /// An `INSERT` ends after the row that passes it.
 pub(super) const MOST_BYTES: usize = 256 * 1024;
 
+/// Why a table's rows aren't in the script.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NoData {
+    /// The login doesn't see one of its columns.
+    HiddenColumn,
+    /// A column whose values can't be written whole, and its type; `None` for
+    /// a type of its own.
+    Type {
+        column: String,
+        kind: Option<String>,
+    },
+    /// The login doesn't see it, or every column is the server's to fill.
+    Nothing,
+}
+
+impl fmt::Display for NoData {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::HiddenColumn => f.write_str("a column isn't visible"),
+            Self::Type { column, kind } => {
+                let kind = kind.as_deref().unwrap_or("a type of its own");
+                write!(f, "{column} is {kind}, which can't be written whole")
+            }
+            Self::Nothing => f.write_str("it isn't visible, or none of its columns takes a value"),
+        }
+    }
+}
+
 impl TableData {
     /// `rows`: the answer to [`columns_query`]. `created`: the script makes the
     /// table, where a temporal table's period is two columns like any other.
-    /// The error says why it has no data, in English.
     pub fn new(
         database: &str,
         schema: &str,
         table: &str,
         rows: &ResultSet,
         created: bool,
-    ) -> Result<Self, String> {
+    ) -> Result<Self, NoData> {
         let (mut columns, mut read) = (Vec::new(), Vec::new());
         let (mut without, mut masked) = (Vec::new(), Vec::new());
         let mut key = BTreeMap::new();
         let mut identity = false;
         for row in &rows.rows {
-            let name = ident(cell(row, 0).ok_or("a column isn't visible")?);
+            let name = ident(cell(row, 0).ok_or(NoData::HiddenColumn)?);
             if let Some(at) = cell(row, 8).and_then(|at| at.parse::<u32>().ok()) {
                 key.insert(at, format!("t.{name}"));
             }
-            let kind = cell(row, 1).unwrap_or("a type of its own");
+            let kind = cell(row, 1).unwrap_or_default();
             let generated = !created && cell(row, 5).is_some_and(|kind| kind != "0");
             if flag(row, 3) || flag(row, 4) || generated || kind == "timestamp" {
                 without.push(name);
                 continue;
             }
             let Some((form, style)) = Form::of(kind) else {
-                return Err(format!("{name} is {kind}, which can't be written whole"));
+                return Err(NoData::Type {
+                    column: one_line(&name),
+                    kind: cell(row, 1).map(str::to_owned),
+                });
             };
             identity |= flag(row, 2);
             if flag(row, 6) {
-                masked.push(name.clone());
+                masked.push(one_line(&name));
             }
             read.push(format!("{} AS {name}", form.read(style, &name)));
             let code_page = matches!(kind, "char" | "varchar" | "text")
@@ -291,14 +323,14 @@ impl TableData {
             });
         }
         if columns.is_empty() {
-            return Err("it isn't visible, or none of its columns takes a value".into());
+            return Err(NoData::Nothing);
         }
         let own = qualified(schema, table);
         let mut header = format!("-- Data of {}\n", one_line(&own));
         for (names, words) in [
-            (without, "Not here, as the server fills them"),
+            (&without, "Not here, as the server fills them"),
             (
-                masked,
+                &masked,
                 "Masked: without the UNMASK permission, what is here is the mask, not the value",
             ),
         ] {
@@ -322,6 +354,7 @@ impl TableData {
                 ident(database)
             ),
             header,
+            masked,
             table: own,
             columns,
             identity,
@@ -341,6 +374,12 @@ impl TableData {
     /// when the table changes.
     pub fn select(&self) -> &str {
         &self.select
+    }
+
+    /// The columns with a mask. What is read of them is the mask, unless the
+    /// login has the `UNMASK` permission.
+    pub fn masked(&self) -> &[String] {
+        &self.masked
     }
 
     pub fn header(&self) -> &str {

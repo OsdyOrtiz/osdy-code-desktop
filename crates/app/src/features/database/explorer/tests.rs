@@ -4,7 +4,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use async_channel::Sender;
-use gentle_core::sql::catalog::{self, Children, Node};
+use gentle_core::sql::catalog::{self, Children, Kind, Node};
 use gentle_core::sql::results::ResultSet;
 use gentle_core::sql::scripts::Securable;
 // Not a glob: GPUI exports a `test` attribute that would shadow `#[test]`.
@@ -604,8 +604,8 @@ fn a_menu_opens_a_form_but_not_over_a_system_database(cx: &mut TestAppContext) {
     click(cx, "database-node-System Databases");
     dialed.answer(cx, "d.name IN", &[&["NULL", "master", "ONLINE", "1"]]);
     let asks = |cx: &mut VisualTestContext| cx.update(|window, cx| window.has_active_dialog(cx));
-    // Use, Copy name and, coming round, Use again.
-    pick(cx, "database-node-master", 3);
+    // Use, Copy name, Generate scripts and, coming round, Use again.
+    pick(cx, "database-node-master", 4);
     assert!(!asks(cx));
     pick(cx, "database-node-Databases", 1);
     assert!(asks(cx));
@@ -622,7 +622,8 @@ fn a_menu_opens_a_form_but_not_over_a_system_database(cx: &mut TestAppContext) {
     };
     assert_eq!(labels("vieja", "OFFLINE", "0", false), ["Bring online…"]);
     assert!(labels("ventas", "ONLINE", "1", false).contains(&"Take offline…"));
-    assert!(labels("master", "ONLINE", "1", true).is_empty());
+    // It only reads.
+    assert_eq!(labels("master", "ONLINE", "1", true), ["Generate scripts…"]);
     assert!(labels("vieja", "RESTORING", "0", false).is_empty());
 }
 
@@ -677,7 +678,22 @@ fn each_node_opens_its_own_forms() {
             on,
             principal: None,
         };
-        (node, vec![("Permissions…", form)])
+        let mut forms = vec![(
+            "Generate scripts…",
+            Form::Dump {
+                database: database(),
+                objects: vec![node.clone()],
+            },
+        )];
+        if node.kind() == Kind::Table {
+            let import = Form::Import {
+                database: database(),
+                table: Some(node.clone()),
+            };
+            forms.push(("Import data…", import));
+        }
+        forms.push(("Permissions…", form));
+        (node, forms)
     };
     let of = |on, principal| ("Permissions…", Form::Permissions { on, principal });
     let own = || Securable::Database(database());
@@ -706,6 +722,20 @@ fn each_node_opens_its_own_forms() {
                     "Restore…",
                     Form::Restore {
                         database: Some(database()),
+                    },
+                ),
+                (
+                    "Generate scripts…",
+                    Form::Dump {
+                        database: database(),
+                        objects: vec![],
+                    },
+                ),
+                (
+                    "Import data…",
+                    Form::Import {
+                        database: database(),
+                        table: None,
                     },
                 ),
                 (
@@ -778,6 +808,17 @@ fn each_node_opens_its_own_forms() {
     for (node, expected) in cases {
         assert_eq!(forms(&node, false), expected, "{}", node.label());
     }
-    // A system database can't be replaced or backed up from here.
-    assert_eq!(forms(ventas, true), []);
+    // A system database can't be replaced, backed up or written to from here,
+    // nor its tables.
+    let labels = |node: &Node, system| {
+        let forms = forms(node, system).into_iter();
+        forms.map(|(label, _)| label).collect::<Vec<_>>()
+    };
+    assert_eq!(labels(ventas, true), ["Generate scripts…"]);
+    for name in ["master", "model", "msdb", "tempdb"] {
+        let system = set(&[&["NULL", name, "ONLINE", "1"]]);
+        let system = databases.parse(&system).pop().unwrap();
+        let table = first(&child(&system, "Tables"));
+        assert_eq!(labels(&table, false), ["Generate scripts…", "Permissions…"]);
+    }
 }

@@ -2,7 +2,7 @@
 
 use std::io::Read as _;
 
-use encoding_rs::{UTF_16BE, UTF_16LE, WINDOWS_1252};
+use encoding_rs::{UTF_8, UTF_16BE, UTF_16LE, WINDOWS_1252};
 
 use super::{Cell, Limit, MAX_TEXT, Oddity, Refused, Rows};
 
@@ -56,8 +56,12 @@ pub(super) struct Text {
 const END: &str = "\0end";
 
 impl Text {
-    pub fn open(bytes: Vec<u8>) -> Result<Self, Refused> {
-        let (text, encoding) = decode(bytes)?;
+    /// In the `encoding` that is said, or in the one it seems to be.
+    pub fn open(bytes: Vec<u8>, encoding: Option<Encoding>) -> Result<Self, Refused> {
+        let (text, encoding) = match encoding {
+            Some(encoding) => (decode_as(&bytes, encoding)?, encoding),
+            None => decode(bytes)?,
+        };
         if text.trim().is_empty() {
             return Err(Refused::Empty);
         }
@@ -188,6 +192,30 @@ fn decode(bytes: Vec<u8>) -> Result<(String, Encoding), Refused> {
             let (text, _) = WINDOWS_1252.decode_without_bom_handling(&bytes);
             Ok((text.into_owned(), Encoding::Windows1252))
         }
+    }
+}
+
+/// What isn't valid in it is `U+FFFD`, which its reading counts.
+fn decode_as(bytes: &[u8], encoding: Encoding) -> Result<String, Refused> {
+    let (text, _) = match encoding {
+        // Its mark, if it has one, is `csv`'s to skip.
+        Encoding::Utf8 => UTF_8.decode_without_bom_handling(bytes),
+        Encoding::Windows1252 => WINDOWS_1252.decode_without_bom_handling(bytes),
+        Encoding::Utf16 => {
+            let wide = if bytes.starts_with(&[0xfe, 0xff]) {
+                UTF_16BE
+            } else {
+                without_mark(bytes).unwrap_or(UTF_16LE)
+            };
+            wide.decode_with_bom_removal(bytes)
+        }
+    };
+    if text.contains('\0') {
+        Err(Refused::Unknown)
+    } else if text.len() > MAX_TEXT {
+        Err(Refused::TooLarge(Limit::Text))
+    } else {
+        Ok(text.into_owned())
     }
 }
 

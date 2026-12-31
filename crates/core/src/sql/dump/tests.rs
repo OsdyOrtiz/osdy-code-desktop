@@ -113,6 +113,10 @@ fn in_this_order(text: &str, wanted: &[&str]) {
     }
 }
 
+fn said(dump: &Dump) -> Vec<String> {
+    dump.left_out().iter().map(LeftOut::to_string).collect()
+}
+
 const SETTINGS: &str = "\
 SET ANSI_NULLS, ANSI_PADDING, ANSI_WARNINGS, ARITHABORT, CONCAT_NULL_YIELDS_NULL, QUOTED_IDENTIFIER ON;
 SET NUMERIC_ROUNDABORT OFF;
@@ -208,7 +212,12 @@ fn what_is_written_follows_what_was_asked_for() {
     let (text, dump) = written(plan(&[&table, &view], false, true), &[], tables_answer, one);
     assert!(!text.contains("CREATE") && text.contains("INSERT INTO [dbo].[t]"));
     assert!(text.contains("-- It adds to what the tables have, and their triggers run."));
-    assert_eq!(dump.left_out(), ["[dbo].[v] (only the data was asked for)"]);
+    let left = LeftOut {
+        name: "[dbo].[v]".into(),
+        why: LeftOutWhy::OnlyData,
+    };
+    assert_eq!(dump.left_out(), [left]);
+    assert_eq!(said(&dump), ["[dbo].[v] (only the data was asked for)"]);
     assert!(text.starts_with("-- Data of [d]]b]"));
     in_this_order(
         &text,
@@ -303,7 +312,8 @@ fn a_whole_database_goes_in_an_order_that_runs() {
     );
     assert!(!text.contains("DISABLE TRIGGER [watch]"));
     assert_eq!(text.matches("CREATE f\n").count(), 1);
-    assert_eq!(dump.left_out(), ["[dbo].[tt] (Type)"]);
+    assert_eq!(said(&dump), ["[dbo].[tt] (Type)"]);
+    assert_eq!(dump.left_out()[0].why, LeftOutWhy::Kind(Kind::Type));
     assert!(dump.before().contains("SNAPSHOT") && dump.after().contains("COMMIT"));
     // Reading only the structure needs no transaction.
     let dump = Dump::new(
@@ -407,8 +417,10 @@ fn what_the_server_hides_is_said_and_its_rows_go_nowhere() {
         |_| panic!("no rows are read"),
     );
     let hidden = "encrypted, or this login may not see its definition";
+    let why: Vec<_> = dump.left_out().iter().map(|left| &left.why).collect();
+    assert_eq!(why, [&LeftOutWhy::Hidden, &LeftOutWhy::Hidden]);
     assert_eq!(
-        dump.left_out(),
+        said(&dump),
         [
             format!("[dbo].[t DROP TABLE x]: {hidden}"),
             format!("[dbo].[v]: {hidden}")
@@ -431,8 +443,15 @@ fn what_the_server_hides_is_said_and_its_rows_go_nowhere() {
         },
         |_| panic!("no rows are read"),
     );
+    let sql_variant = NoData::Type {
+        column: "[v]".into(),
+        kind: Some("sql_variant".into()),
+    };
+    let why: Vec<_> = dump.left_out().iter().map(|left| &left.why).collect();
+    let part = LeftOutWhy::Part("[XI] (XML index)".into());
+    assert_eq!(why, [&part, &LeftOutWhy::NoData(sql_variant)]);
     assert_eq!(
-        dump.left_out(),
+        said(&dump),
         [
             "[dbo].[t]: [XI] (XML index)",
             "the data of [dbo].[t]: [v] is sql_variant, which can't be written whole"
@@ -627,7 +646,9 @@ ORDER BY t.[a], t.[b];"
         ("sql_variant", "sql_variant"),
     ] {
         assert_eq!(
-            TableData::new("d", "s", "t", &set(&[&["c", kind]]), true).unwrap_err(),
+            TableData::new("d", "s", "t", &set(&[&["c", kind]]), true)
+                .unwrap_err()
+                .to_string(),
             format!("[c] is {name}, which can't be written whole")
         );
     }
@@ -880,4 +901,98 @@ fn a_null_of_the_first_row_says_the_type_the_others_may_not() {
     text.push_str(&data.footer());
     let values = "VALUES\n(CAST(NULL AS date), CAST(NULL AS xml), NULL),\n(NULL, NULL, NULL);";
     assert!(text.contains(values), "{text}");
+}
+
+#[test]
+fn everything_a_script_can_have_comes_in_one_query() {
+    let sql = objects_query("d]b");
+    assert_eq!(
+        sql.matches("sys.").count(),
+        sql.matches("[d]]b].sys.").count()
+    );
+    for view in ["tables", "views", "procedures", "sequences", "synonyms"] {
+        assert!(
+            sql.contains(&format!("FROM [d]]b].sys.{view} AS o")),
+            "{view}"
+        );
+    }
+    // Every view of objects says what came with the server.
+    let views = sql.matches("\nFROM [d]]b].sys.").count();
+    let own = sql.matches("is_ms_shipped = 0").count() + sql.matches("is_user_defined = 1").count();
+    assert_eq!((views, own), (9, 9));
+
+    let found = parse_objects(
+        "d]b",
+        &set(&[
+            &["Triggers", "dbo", "tr", "1", "Tables", "t"],
+            &["Triggers", "dbo", "tv", "0", "Views", "v"],
+            &["DatabaseTriggers", "NULL", "ddl", "1"],
+            &["Functions", "dbo", "f"],
+            &["Procedures", "dbo", "p"],
+            &["Sequences", "dbo", "q"],
+            &["Synonyms", "dbo", "y", "[other].[x]"],
+            &["Tables", "s'x", "t"],
+            &[
+                "Types", "dbo", "ids", "NULL", "NULL", "0", "-1", "0", "0", "1",
+            ],
+            &[
+                "Types", "dbo", "Code", "NULL", "varchar", "0", "20", "0", "0", "0",
+            ],
+            &["Views", "dbo", "v"],
+            &["Something", "dbo", "else"],
+            &["Tables", "dbo", "NULL"],
+        ]),
+    );
+    // The same nodes the explorer has.
+    let base = database();
+    let table = object(Folder::Tables, "dbo", "t");
+    let view = object(Folder::Views, "dbo", "v");
+    let expected = [
+        item(&table, Folder::Triggers, &["dbo", "tr", "1"]),
+        item(&view, Folder::Triggers, &["dbo", "tv", "0"]),
+        item(&base, Folder::DatabaseTriggers, &["NULL", "ddl", "1"]),
+        object(Folder::Functions, "dbo", "f"),
+        object(Folder::Procedures, "dbo", "p"),
+        object(Folder::Sequences, "dbo", "q"),
+        item(&base, Folder::Synonyms, &["dbo", "y", "[other].[x]"]),
+        object(Folder::Tables, "s'x", "t"),
+        item(
+            &base,
+            Folder::Types,
+            &["dbo", "ids", "NULL", "NULL", "0", "-1", "0", "0", "1"],
+        ),
+        item(
+            &base,
+            Folder::Types,
+            &["dbo", "Code", "NULL", "varchar", "0", "20", "0", "0", "0"],
+        ),
+        view,
+    ];
+    assert_eq!(found, expected);
+}
+
+/// Its rows are there, but maybe not what they held: a loss like the others.
+#[test]
+fn masked_columns_are_told_with_what_is_left_out() {
+    let table = object(Folder::Tables, "dbo", "t");
+    let masked: &[&str] = &["na\nme", "varchar", "0", "0", "0", "0", "1", "1252", "NULL"];
+    let answers = |sql: &str| {
+        if sql.contains("generated_always_type") {
+            set(&[ID_DATA, masked])
+        } else {
+            set(&[ID])
+        }
+    };
+    let row = |_: &str| vec![vec![Some("1".into()), Some("0x7800".into())]];
+    let (text, dump) = written(plan(&[&table], false, true), &[], answers, row);
+    let left = LeftOut {
+        name: "[dbo].[t]".into(),
+        why: LeftOutWhy::Masked(vec!["[na me]".into()]),
+    };
+    assert_eq!(dump.left_out(), [left]);
+    // The table's own comment says it there, once.
+    assert_eq!(text.matches("[na me]").count(), 1, "{text}");
+    assert!(text.contains("INSERT") && !text.contains("-- Not scripted: "));
+    let (_, dump) = written(plan(&[&table], false, true), &[], tables_answer, one);
+    assert_eq!(dump.left_out(), []);
 }

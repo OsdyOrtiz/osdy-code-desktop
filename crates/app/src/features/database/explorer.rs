@@ -426,7 +426,19 @@ fn forms(node: &Node, system: bool) -> Vec<(&'static str, Form)> {
         database: database.to_owned(),
         offline,
     };
+    let scripts = |database: &str, objects| {
+        let database = database.to_owned();
+        ("Generate scripts…", Form::Dump { database, objects })
+    };
+    let import = |database: &str, table| {
+        let database = database.to_owned();
+        ("Import data…", Form::Import { database, table })
+    };
     match (node.kind(), node.database.clone()) {
+        // Reading one is as good as any other.
+        (Kind::Database, Some(database)) if system && node.use_script().is_some() => {
+            vec![scripts(&database, Vec::new())]
+        }
         (Kind::Database, Some(database)) if !system && node.detail == "OFFLINE" => {
             vec![("Bring online…", state(&database, false))]
         }
@@ -449,6 +461,8 @@ fn forms(node: &Node, system: bool) -> Vec<(&'static str, Form)> {
                         database: Some(of()),
                     },
                 ),
+                scripts(&database, Vec::new()),
+                import(&database, None),
                 ("New user…", Form::CreateUser { database: of() }),
                 permissions(Securable::Database(of()), None),
                 ("Take offline…", state(&database, true)),
@@ -473,12 +487,19 @@ fn forms(node: &Node, system: bool) -> Vec<(&'static str, Form)> {
             vec![permissions(Securable::Schema { database, name }, None)]
         }
         (Kind::Table | Kind::View | Kind::Procedure | Kind::Function, Some(database)) => {
+            let mut forms = vec![scripts(&database, vec![node.clone()])];
+            // The server's own databases aren't to write to.
+            let own = ["master", "model", "msdb", "tempdb"].contains(&database.as_str());
+            if node.kind() == Kind::Table && !own {
+                forms.push(import(&database, Some(node.clone())));
+            }
             let on = Securable::Object {
                 database,
                 schema: node.schema.clone(),
                 name: name(),
             };
-            vec![permissions(on, None)]
+            forms.push(permissions(on, None));
+            forms
         }
         _ => vec![],
     }
