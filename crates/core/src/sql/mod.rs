@@ -6,6 +6,7 @@
 pub mod agent;
 pub mod batches;
 pub mod catalog;
+pub mod chart;
 pub mod complete;
 pub mod connection;
 pub mod design;
@@ -16,6 +17,7 @@ pub mod format;
 pub mod guard;
 pub mod import;
 pub mod library;
+pub mod plan;
 pub mod results;
 pub mod rows;
 pub mod schema;
