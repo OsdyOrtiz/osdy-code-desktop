@@ -192,7 +192,7 @@ fn a_server_without_anything_to_keep_is_let_go(cx: &mut TestAppContext) {
     assert!(!shown.read_with(cx, |view, _| view.picking));
     for place in [
         "database-server-environment: Production",
-        "database-tab-environment: Production",
+        "database-bar-environment: Production",
     ] {
         assert!(cx.debug_bounds(place).is_some(), "{place}");
     }

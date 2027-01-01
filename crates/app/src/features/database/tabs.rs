@@ -22,8 +22,11 @@ use crate::shared::ui;
 /// Under this width, in px at 100 %, the tabs don't name their database.
 const TIGHT: f32 = 620.;
 /// Under these, the buttons of the toolbar and of the results are only icons.
-const TIGHT_TOOLBAR: f32 = 700.;
+const TIGHT_TOOLBAR: f32 = 780.;
 const TIGHT_RESULTS: f32 = 780.;
+
+/// Under this the two of the plan are one, with a menu.
+const TIGHT_PLANS: f32 = 980.;
 
 /// The kit draws the line numbers on a band of its own color. Placed after
 /// `editor`, this gives the band the surface's color before it is painted: a
@@ -131,9 +134,17 @@ impl DatabaseView {
         self.width - self.column_width() < TIGHT_TOOLBAR
     }
 
+    pub(super) fn is_plan_menu(&self) -> bool {
+        self.width - self.column_width() < TIGHT_PLANS
+    }
+
     /// What the toolbar's buttons leave to the database's name, in px at 100 %.
     pub(super) fn picker_width(&self) -> f32 {
-        let buttons = if self.is_toolbar_tight() { 375. } else { 572. };
+        let buttons = match (self.is_toolbar_tight(), self.is_plan_menu()) {
+            (true, _) => 430.,
+            (false, true) => 660.,
+            (false, false) => 860.,
+        };
         (self.width - self.column_width() - buttons).clamp(48., 200.)
     }
 
@@ -380,13 +391,6 @@ impl DatabaseView {
                         .child(database),
                 )
             })
-            // They are all of one server: without room, the shown one says it.
-            .when(active || !self.is_tight(), |tab| {
-                let connection = self.shown_connection();
-                tab.children(
-                    connection.and_then(|c| environment::chip(c, "database-tab-environment")),
-                )
-            })
             .when(query.script.unsaved, |tab| {
                 let selector = move || format!("database-unsaved-{at}");
                 tab.child(unsaved_dot().debug_selector(selector))
@@ -489,6 +493,7 @@ impl DatabaseView {
                     .on_click(cx.listener(|this, _, _, cx| this.stop_script(cx))),
             )
             .child(self.render_database_picker(cx))
+            .children(self.render_plan_buttons(cx))
             .child(self.render_tools(cx))
             .child(div().flex_1())
             .child(

@@ -151,6 +151,10 @@ fn read(view: &Entity<DatabaseView>, shares: &Shares, seen: &mut Option<Seen>, c
     let now = Seen::new(place, view, cx);
     screen.database = query.database.clone();
     screen.run = last_run(place, query, shares);
+    screen.plan = query.plan.shown().map(|shown| agent::Plan {
+        actual: shown.plan.actual(),
+        shared: (shares.read_plan(place, query)).map(|share| share.text.clone()),
+    });
     screen.others = (view.queries.iter())
         .filter(|other| other.id != query.id)
         .map(Query::name)

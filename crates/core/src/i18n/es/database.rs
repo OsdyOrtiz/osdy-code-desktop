@@ -679,6 +679,330 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
             "Ya hay una base de datos con ese nombre en el servidor."
         }
         "Type another name to attach it as." => "Escribe otro nombre para adjuntarla.",
+        // Execution plans: what the buttons and the tab say.
+        "Plan" => "Plan",
+        "Execution plan" => "Plan de ejecución",
+        "Estimated plan" => "Plan estimado",
+        "Run with its plan" => "Ejecutar con plan",
+        "Work out the steps without running anything ({shortcut})" => {
+            "Calcula los pasos sin ejecutar nada ({shortcut})"
+        }
+        "Run the script for real and measure each step ({shortcut})" => {
+            "Ejecuta el script de verdad y mide cada paso ({shortcut})"
+        }
+        "It runs nothing" => "No ejecuta nada",
+        "It runs the script for real" => "Ejecuta el script de verdad",
+        "Cost {cost}" => "Costo {cost}",
+        "Explain with the assistant" => "Explicar con el asistente",
+        "This plan carries no values of the script." => "Este plan no lleva valores del script.",
+        "Values this plan carries" => "Valores que lleva este plan",
+        "Send this plan to the assistant?" => "¿Enviar este plan al asistente?",
+        "It goes to your model's provider: the steps, their costs and rows, the names of tables and columns, and the values written in the script." => {
+            "Va al proveedor de tu modelo: los pasos, sus costos y filas, los nombres de tablas y columnas, y los valores escritos en el script."
+        }
+        "It carries no rows of your tables. The assistant runs nothing." => {
+            "No lleva filas de tus tablas. El asistente no ejecuta nada."
+        }
+        "Send and explain" => "Enviar y explicar",
+        "Explain this plan and tell me what I can improve." => {
+            "Explica este plan y dime qué puedo mejorar."
+        }
+        "It can read this plan." => "Puede leer este plan.",
+        "Running with its plan…" => "Ejecutando con plan…",
+        "The script is running for real. The plan shows when it ends; if you stop it, there is no plan." => {
+            "El script se está ejecutando de verdad. El plan aparece cuando termina; si lo detienes, no hay plan."
+        }
+        "Working out the plan…" => "Calculando el plan…",
+        "The script isn't running." => "El script no se está ejecutando.",
+        "Your login can't see plans in {database}" => {
+            "Tu inicio de sesión no puede ver planes en {database}"
+        }
+        "{login} lacks the SHOWPLAN permission, which the server asks for both plans. Nothing ran. Run, without a plan, works as always." => {
+            "A {login} le falta el permiso SHOWPLAN, y el servidor lo pide para los dos planes. No se ejecutó nada. Ejecutar, sin plan, funciona igual que siempre."
+        }
+        "What who manages the server can run" => {
+            "Lo que puede ejecutar quien administra el servidor"
+        }
+        "Copy script" => "Copiar script",
+        "No plan yet" => "Sin plan todavía",
+        "The plan shows how SQL Server solves the query, step by step, and where the cost is." => {
+            "El plan muestra cómo resuelve SQL Server la consulta, paso por paso, y dónde está el costo."
+        }
+        "Works out the steps and their cost. It runs nothing." => {
+            "Calcula los pasos y su costo. No ejecuta nada."
+        }
+        "Runs the script for real and measures the rows and the time of each step." => {
+            "Ejecuta el script de verdad y mide las filas y el tiempo de cada paso."
+        }
+        "None of the script's statements has a plan." => {
+            "Ninguna instrucción del script tiene plan."
+        }
+        "The plan is too large to show." => "El plan es demasiado grande para mostrarlo.",
+        "The plan the server sent can't be read." => {
+            "No se puede leer el plan que envió el servidor."
+        }
+        "The server didn't answer with a plan, so nothing of the script was sent." => {
+            "El servidor no respondió con un plan, así que no se envió nada del script."
+        }
+        "The app closed it: the server went on answering with plans, or with nothing, instead of with rows." => {
+            "La cerró la app: el servidor seguía respondiendo con planes, o con nada, en lugar de filas."
+        }
+        "Statement {at} of {count}" => "Instrucción {at} de {count}",
+        "{share} of the script" => "{share} del script",
+        "Previous statement" => "Instrucción anterior",
+        "Next statement" => "Instrucción siguiente",
+        "The script had more plans than what is kept." => {
+            "El script tenía más planes de los que se guardan."
+        }
+        "The estimate failed." => "La previsión falló.",
+        "Update statistics…" => "Actualizar estadísticas…",
+        "Take UPDATE STATISTICS to a new query. It runs nothing." => {
+            "Lleva UPDATE STATISTICS a una consulta nueva. No ejecuta nada."
+        }
+        "It is in a new query. Nothing ran." => "Está en una consulta nueva. No se ejecutó nada.",
+        "Costliest path" => "Ruta más costosa",
+        "Thicker, more rows" => "Más gruesa, más filas",
+        "← It is read from right to left" => "← Se lee de derecha a izquierda",
+        "Zoom to 100 % (⇧0)" => "Zoom al 100 % (⇧0)",
+        "Fit it in view (⇧1)" => "Ajustar a la vista (⇧1)",
+        "The costliest" => "Lo más costoso",
+        "expected" => "previstas",
+        "{count} expected" => "previstas {count}",
+        "Close the details" => "Cerrar los detalles",
+        "Suggested index" => "Índice sugerido",
+        "{share} less cost, by SQL Server's estimate" => "{share} menos de costo, según SQL Server",
+        "See script" => "Ver script",
+        "Hide script" => "Ocultar script",
+        "Take it to the editor" => "Llevar al editor",
+        "It takes up space, and each write to the table takes a little longer." => {
+            "Ocupa espacio, y cada escritura en la tabla tarda algo más."
+        }
+        "Creating it can block the table while it lasts." => {
+            "Crearlo puede bloquear la tabla mientras dura."
+        }
+        "Expected" => "Previsto",
+        "Actual" => "Real",
+        "Estimated · nothing ran" => "Estimado · no se ejecutó nada",
+        "Rows out" => "Filas que salen",
+        "Rows expected" => "Filas previstas",
+        "Rows it read" => "Filas que leyó",
+        "Rows it would read" => "Filas que leería",
+        "Own time" => "Tiempo propio",
+        "Own cost" => "Costo propio",
+        "Disk + processor" => "Disco + procesador",
+        "Times it was expected to run" => "Veces que se previó ejecutarlo",
+        "Accumulated cost" => "Costo acumulado",
+        "Index" => "Índice",
+        // Its sentences.
+        "{share} of the cost is in {step}" => "El {share} del costo está en {step}",
+        "reading the whole of {table}" => "recorrer {table} entera",
+        "seeking in {table}" => "buscar en {table}",
+        "fetching the rest of each row of {table}" => "traer el resto de cada fila de {table}",
+        "writing in {table}" => "escribir en {table}",
+        "joining rows" => "unir filas",
+        "grouping rows" => "agrupar filas",
+        "sorting rows" => "ordenar filas",
+        "the step “{step}”" => "el paso “{step}”",
+        "It wrote {kept} rows." => "Escribió {kept} filas.",
+        "It writes about {kept} rows." => "Escribe unas {kept} filas.",
+        "It read its {read} rows to keep {kept}." => {
+            "Leyó sus {read} filas para quedarse con {kept}."
+        }
+        "It reads its {read} rows to keep about {kept}." => {
+            "Lee sus {read} filas para quedarse con unas {kept}."
+        }
+        "{kept} rows came out of it." => "Salieron {kept} filas.",
+        "About {kept} rows come out of it." => "Salen unas {kept} filas.",
+        "It took {own} of the {all}." => "Tardó {own} de los {all}.",
+        "There is no index by {columns}." => "No hay un índice por {columns}.",
+        "In “{step}”, {expected} rows were expected and {rows} came." => {
+            "En “{step}” se esperaban {expected} filas y llegaron {rows}."
+        }
+        "“{step}” ran out of memory and wrote to tempdb." => {
+            "“{step}” se quedó sin memoria y escribió en tempdb."
+        }
+        "It ran out of memory and wrote to tempdb." => "Se quedó sin memoria y escribió en tempdb.",
+        "It wrote {size} KB." => "Escribió {size} KB.",
+        "It had {size} KB of memory." => "Tenía {size} KB de memoria.",
+        "It joins every row of one side with every row of the other: no condition relates them." => {
+            "Une cada fila de un lado con todas las del otro: ninguna condición los relaciona."
+        }
+        "It converts a type, and so it can't seek in an index: {expression}" => {
+            "Convierte un tipo, y por eso no puede buscar en un índice: {expression}"
+        }
+        "It converts a type, which spoils the estimates: {expression}" => {
+            "Convierte un tipo, y eso estropea las previsiones: {expression}"
+        }
+        "There are no statistics of {columns}: its rows are a guess." => {
+            "No hay estadísticas de {columns}: sus filas son una suposición."
+        }
+        "It was given {granted} KB of memory and used {used} KB." => {
+            "Se le dieron {granted} KB de memoria y usó {used} KB."
+        }
+        "SQL Server warns: {name}" => "SQL Server avisa: {name}",
+        "{count} times more rows came than expected." => {
+            "Llegaron {count} veces más filas de las previstas."
+        }
+        "The statistics of {table} are from {date}." => {
+            "Las estadísticas de {table} son del {date}."
+        }
+        // What an operator does with its rows.
+        "Columns out" => "Columnas que salen",
+        "Seeks by" => "Busca por",
+        "Filters after reading" => "Filtra después de leer",
+        "Keeps only" => "Se queda solo con",
+        "Joins on" => "Une por",
+        "Also compares" => "También compara",
+        "Groups by" => "Agrupa por",
+        "Sorts by" => "Ordena por",
+        "Sets" => "Cambia",
+        // The operators, and what each does.
+        "Reads it whole, row by row, and drops the rows that don't match." => {
+            "Lo lee entero, fila por fila, y descarta las filas que no cumplen."
+        }
+        "Reads it whole. All of its rows are needed here." => {
+            "Lo lee entero. Aquí hacen falta todas sus filas."
+        }
+        "Result" => "Resultado",
+        "Hands the rows to the query." => "Entrega las filas a la consulta.",
+        "Says how many rows changed." => "Informa cuántas filas cambiaron.",
+        "Builds a table in memory with one side and looks up in it each row of the other." => {
+            "Arma una tabla en memoria con un lado y busca en ella cada fila del otro."
+        }
+        "For each row of one side, looks for its matches on the other." => {
+            "Por cada fila de un lado, busca las que le corresponden en el otro."
+        }
+        "Goes through both sides at once: they come in the same order." => {
+            "Recorre los dos lados a la vez: vienen en el mismo orden."
+        }
+        "Lets each row through when the other side has at least one match." => {
+            "Deja pasar cada fila que tenga al menos una correspondencia en el otro lado."
+        }
+        "Lets each row through when the other side has no match." => {
+            "Deja pasar cada fila que no tenga ninguna correspondencia en el otro lado."
+        }
+        "Scan the clustered index" => "Recorrer el índice agrupado",
+        "Scan the index" => "Recorrer el índice",
+        "Scan the columnstore index" => "Recorrer el índice por columnas",
+        "Scan the table" => "Recorrer la tabla",
+        "Seek in the clustered index" => "Buscar en el índice agrupado",
+        "Seek in the index" => "Buscar en el índice",
+        "Goes straight to the rows it needs, without reading the others." => {
+            "Va directo a las filas que necesita, sin leer las demás."
+        }
+        "Look up the rest of the row" => "Buscar el resto de la fila",
+        "The index lacks some column: fetches it from the table, row by row." => {
+            "Al índice le falta alguna columna: la trae de la tabla, fila por fila."
+        }
+        "Group with a hash table" => "Agrupar con tabla hash",
+        "Gathers each group's rows in memory and works out its totals." => {
+            "Junta en memoria las filas de cada grupo y calcula sus totales."
+        }
+        "Group a part with a hash table" => "Agrupar una parte con tabla hash",
+        "Each thread gathers its own rows; another step joins the totals." => {
+            "Cada hilo junta sus propias filas; otro paso une los totales."
+        }
+        "Check that it exists" => "Comprobar que exista",
+        "Check that it doesn't exist" => "Comprobar que no exista",
+        "Remove duplicates" => "Quitar duplicados",
+        "Keeps in memory the rows already seen and drops the repeated ones." => {
+            "Guarda en memoria las filas ya vistas y descarta las repetidas."
+        }
+        "Join with a hash table" => "Unir con tabla hash",
+        "Join row by row" => "Unir fila por fila",
+        "Join two sorted sides" => "Unir dos lados ordenados",
+        "Join, choosing how as it runs" => "Unir, eligiendo cómo sobre la marcha",
+        "Picks a hash table or row by row once it sees how many rows come." => {
+            "Elige entre tabla hash y fila por fila cuando ve cuántas filas llegan."
+        }
+        "Group rows already sorted" => "Agrupar filas ya ordenadas",
+        "Works out each group's totals as its rows go by." => {
+            "Calcula los totales de cada grupo a medida que pasan sus filas."
+        }
+        "Work out a window function" => "Calcular una función de ventana",
+        "Works out totals or positions over each group without joining its rows." => {
+            "Calcula totales o posiciones en cada grupo sin juntar sus filas."
+        }
+        "Sort and keep the first ones" => "Ordenar y quedarse con las primeras",
+        "Sorts the rows and keeps only the first ones." => {
+            "Ordena las filas y se queda solo con las primeras."
+        }
+        "Sort and remove duplicates" => "Ordenar y quitar duplicados",
+        "Sorts the rows and keeps one of each." => "Ordena las filas y se queda con una de cada.",
+        "Sort the rows" => "Ordenar las filas",
+        "Waits for every row and sorts them in memory." => {
+            "Espera todas las filas y las ordena en memoria."
+        }
+        "Keep the first ones" => "Quedarse con las primeras",
+        "Stops once it has the rows that were asked for." => {
+            "Se detiene cuando tiene las filas que se pidieron."
+        }
+        "Filter the rows" => "Filtrar las filas",
+        "Drops the rows that don't match." => "Descarta las filas que no cumplen.",
+        "Work out a value" => "Calcular un valor",
+        "Adds to each row a value worked out from its columns." => {
+            "Agrega a cada fila un valor calculado con sus columnas."
+        }
+        "Put the rows together" => "Juntar las filas",
+        "Hands over the rows of each side, one after the other." => {
+            "Entrega las filas de cada lado, una tras otra."
+        }
+        "Values of the script itself" => "Valores del propio script",
+        "Makes rows without reading any table." => "Crea filas sin leer ninguna tabla.",
+        "Split into groups" => "Separar en grupos",
+        "Marks where each group of rows begins." => "Marca dónde empieza cada grupo de filas.",
+        "Number the rows" => "Numerar las filas",
+        "Gives each row its number or position." => "Le da a cada fila su número o posición.",
+        "Gather the threads" => "Reunir los hilos",
+        "Puts together the rows of several threads." => "Junta las filas de varios hilos.",
+        "Hand out to the threads" => "Repartir entre los hilos",
+        "Hands out the rows among several threads." => "Reparte las filas entre varios hilos.",
+        "Hand out again among the threads" => "Volver a repartir entre los hilos",
+        "Moves each row to the thread that has to work on it." => {
+            "Lleva cada fila al hilo que tiene que trabajarla."
+        }
+        "Filter in advance" => "Filtrar por adelantado",
+        "Notes which values have a match, to drop the others sooner." => {
+            "Anota qué valores tienen correspondencia, para descartar antes los demás."
+        }
+        "Keep a copy for later" => "Guardar una copia para después",
+        "Keeps the rows in tempdb to use them again." => {
+            "Guarda las filas en tempdb para volver a usarlas."
+        }
+        "Build a temporary index" => "Armar un índice temporal",
+        "Keeps the rows in tempdb with an index, only for this query." => {
+            "Guarda las filas en tempdb con un índice, solo para esta consulta."
+        }
+        "Keep how many there are" => "Guardar cuántas hay",
+        "Remembers how many rows there were, not the rows." => {
+            "Recuerda cuántas filas hubo, no las filas."
+        }
+        "Read a function" => "Leer una función",
+        "Takes the rows a function returns." => "Toma las filas que devuelve una función.",
+        "Ask another server" => "Consultar a otro servidor",
+        "Runs a part of the query on a linked server." => {
+            "Ejecuta una parte de la consulta en un servidor vinculado."
+        }
+        "Insert into the clustered index" => "Insertar en el índice agrupado",
+        "Insert into the index" => "Insertar en el índice",
+        "Insert into the table" => "Insertar en la tabla",
+        "Writes each new row." => "Escribe cada fila nueva.",
+        "Writes each new row in the index." => "Escribe cada fila nueva en el índice.",
+        "Update the clustered index" => "Actualizar el índice agrupado",
+        "Update the index" => "Actualizar el índice",
+        "Update the table" => "Actualizar la tabla",
+        "Writes the new values in each row." => "Escribe los valores nuevos en cada fila.",
+        "Writes the new values in the index." => "Escribe los valores nuevos en el índice.",
+        "Delete from the clustered index" => "Eliminar del índice agrupado",
+        "Delete from the index" => "Eliminar del índice",
+        "Delete from the table" => "Eliminar de la tabla",
+        "Deletes each row." => "Elimina cada fila.",
+        "Deletes each row from the index." => "Elimina cada fila del índice.",
+        "Merge into the clustered index" => "Combinar en el índice agrupado",
+        "Merge into the table" => "Combinar en la tabla",
+        "Inserts, updates or deletes each row as it matches." => {
+            "Inserta, actualiza o elimina cada fila según corresponda."
+        }
         _ => return None,
     })
 }

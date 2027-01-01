@@ -4,6 +4,7 @@ use std::collections::HashSet;
 use std::fmt::Write;
 
 use super::{Detail, Operator, Statement, Warning, cut, is_comparison, one_line};
+use crate::sql::library::masked;
 use crate::sql::tokens::{Kind, Token, tokens};
 
 /// The steps that are written, the costliest ones.
@@ -39,7 +40,8 @@ impl Writer {
     /// Anything that comes from the script goes through here, so the list
     /// can't lack a value the text has.
     fn sql(&mut self, sql: &str, most: usize) {
-        let sql = cut(sql, most);
+        // Before it is cut, which could leave out what announces one.
+        let sql = cut(&masked(sql).0, most);
         let found = literals(&sql);
         let fresh: Vec<_> = found
             .into_iter()
@@ -158,7 +160,7 @@ impl Statement {
             self.cost,
             self.share * 100.0
         ));
-        out.sql(&one_line(&cut(&self.text, MAX_STATEMENT)), MAX_STATEMENT);
+        out.sql(&one_line(&self.text), MAX_STATEMENT);
         out.plain(format_args!("\n"));
         for parameter in &self.parameters {
             for (value, when) in [

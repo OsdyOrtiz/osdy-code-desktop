@@ -79,6 +79,9 @@ impl DatabaseView {
         let connecting = query.link.is_some() || matches!(self.link, Link::Connecting { .. });
         let (icon, color, state) = match &query.run {
             Some(run) if run.stopping => (IconName::Square, ui::warning(), "Stopping…"),
+            Some(run) if run.is_estimate() => {
+                (IconName::Workflow, ui::info(), "Working out the plan…")
+            }
             Some(_) => (IconName::Play, ui::info(), "Running…"),
             None if session.is_some() => (IconName::Plug, ui::success(), "Connected"),
             None if connecting => (IconName::Plug, ui::warning(), "Connecting…"),

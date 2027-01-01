@@ -515,6 +515,8 @@ impl<F: Page> Runner<F> {
             Event::Message(message) if is_proof::<F>(&message) => self.written = true,
             Event::Message(message) => self.said.push(Entry::Said(message)),
             Event::Finished(finished) => self.finished(finished, window, cx),
+            // A form asks for none.
+            Event::Plan(_) | Event::PlansCut | Event::NoPlans(_) => {}
         }
         cx.notify();
     }

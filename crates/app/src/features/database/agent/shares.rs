@@ -4,6 +4,8 @@
 
 use std::sync::{Arc, Weak};
 
+use gentle_core::sql::plan::Plan;
+
 use gentle_core::sql::agent::{Sample, share_messages};
 use gentle_core::sql::results::ResultSet;
 use gpui_kit::{App, EntityId, Subscription};
@@ -36,6 +38,8 @@ enum Of {
     },
     /// The run they are of, by [`Query::ended`], and how many they were.
     Messages { run: usize, count: usize },
+    /// A statement of a plan.
+    Plan { plan: Weak<Plan>, statement: usize },
 }
 
 impl Of {
@@ -51,6 +55,9 @@ impl Of {
             Self::Messages { run, count } => {
                 has_messages(query) && query.ended == *run && results.messages.len() == *count
             }
+            Self::Plan { plan, statement } => query.plan.shown().is_some_and(|shown| {
+                Arc::as_ptr(&shown.plan) == plan.as_ptr() && shown.statement == *statement
+            }),
         }
     }
 }
@@ -78,7 +85,7 @@ impl Share {
     pub(super) fn count(&self) -> usize {
         match self.of {
             Of::Rows { count, .. } => count,
-            Of::Messages { .. } => 0,
+            Of::Messages { .. } | Of::Plan { .. } => 0,
         }
     }
 }
@@ -134,14 +141,38 @@ impl Shares {
         });
     }
 
+    /// The plan that `query` shows, in the words the person was asked about.
+    pub(super) fn share_plan(
+        &mut self,
+        place: Place,
+        query: &Query,
+        text: Arc<str>,
+        watch: Subscription,
+    ) {
+        let Some(shown) = query.plan.shown() else {
+            return;
+        };
+        self.0
+            .retain(|share| share.query != place || !matches!(share.of, Of::Plan { .. }));
+        self.0.push(Share {
+            query: place,
+            of: Of::Plan {
+                plan: Arc::downgrade(&shown.plan),
+                statement: shown.statement,
+            },
+            text,
+            _watch: watch,
+        });
+    }
+
     pub(super) fn stop_result(&mut self, place: Place) {
         self.0
-            .retain(|share| share.query != place || matches!(share.of, Of::Messages { .. }));
+            .retain(|share| share.query != place || !matches!(share.of, Of::Rows { .. }));
     }
 
     pub(super) fn stop_messages(&mut self, place: Place) {
         self.0
-            .retain(|share| share.query != place || matches!(share.of, Of::Rows { .. }));
+            .retain(|share| share.query != place || !matches!(share.of, Of::Messages { .. }));
     }
 
     /// Of the query. What the assistant already read stays in its conversation.
@@ -163,14 +194,19 @@ impl Shares {
     /// What the assistant can read of `query`: the rows of the result it shows,
     /// and its last run's messages.
     pub(super) fn read(&self, place: Place, query: &Query) -> [Option<&Share>; 2] {
-        let find = |rows| {
-            let mut shares = self.0.iter();
-            shares.find(|share| {
-                share.query == place
-                    && matches!(share.of, Of::Rows { .. }) == rows
-                    && share.of.is_shown(query)
-            })
-        };
-        [find(true), find(false)]
+        [
+            self.find(place, query, |of| matches!(of, Of::Rows { .. })),
+            self.find(place, query, |of| matches!(of, Of::Messages { .. })),
+        ]
+    }
+
+    /// The same of the plan it shows.
+    pub(super) fn read_plan(&self, place: Place, query: &Query) -> Option<&Share> {
+        self.find(place, query, |of| matches!(of, Of::Plan { .. }))
+    }
+
+    fn find(&self, place: Place, query: &Query, what: fn(&Of) -> bool) -> Option<&Share> {
+        let mut shares = self.0.iter();
+        shares.find(|share| share.query == place && what(&share.of) && share.of.is_shown(query))
     }
 }

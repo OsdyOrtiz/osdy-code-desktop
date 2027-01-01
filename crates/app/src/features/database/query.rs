@@ -13,8 +13,9 @@ use gpui_kit::component::WindowExt as _;
 use gpui_kit::component::button::ButtonVariant;
 use gpui_kit::*;
 
-use super::driver::{Driver, Event, OnError, Session};
+use super::driver::{Driver, Event, OnError, Plans, Session};
 use super::library::{self, Sent};
+use super::plan::{Marked, Planning};
 use super::results::{Entry, Results, Tab};
 use super::script::{Encoding, Script};
 use super::view::{DatabaseView, Trouble, ViewEvent};
@@ -40,11 +41,18 @@ pub(super) struct Run {
     /// The editor's line its text started at.
     pub(super) first: usize,
     pub(super) stopping: bool,
+    /// The plans it was asked for. The estimated ones run nothing, and leave
+    /// what the last script answered: `sent` is `None`.
+    pub(super) plans: Option<Plans>,
 }
 
 impl Run {
+    pub(super) fn is_estimate(&self) -> bool {
+        self.plans == Some(Plans::Estimated)
+    }
+
     pub(super) fn is_switching(&self) -> bool {
-        self.sent.is_none()
+        self.sent.is_none() && !self.is_estimate()
     }
 }
 
@@ -66,6 +74,9 @@ pub(super) struct Query {
     number: usize,
     pub(super) script: Script,
     pub(super) results: Results,
+    pub(super) plan: Planning,
+    /// What of it the editor has marked.
+    pub(super) marked: Marked,
     pub(super) run: Option<Run>,
     /// How many of its runs ended: tells the last one from those before.
     pub(super) ended: usize,
@@ -93,6 +104,8 @@ impl Query {
             number,
             script: Script::new(id, String::new(), None, Encoding::default(), window, cx),
             results: Results::new(),
+            plan: Planning::default(),
+            marked: Marked::default(),
             run: None,
             ended: 0,
             link: None,
@@ -111,10 +124,10 @@ impl Query {
         }
     }
 
-    /// Whether a script runs in it: stopping a change of database loses
-    /// nothing.
+    /// Whether a script runs in it: stopping a change of database, or a plan
+    /// that runs nothing, loses nothing.
     pub(super) fn is_running(&self) -> bool {
-        self.run.as_ref().is_some_and(|run| !run.is_switching())
+        self.run.as_ref().is_some_and(|run| run.sent.is_some())
     }
 
     /// Its driver, once connected.
@@ -134,6 +147,7 @@ impl Query {
 
     pub(super) fn disconnect(&mut self) {
         self.link = None;
+        self.plan.interrupted();
         self.run = None;
         self.errand = None;
         self.open_transaction = false;
@@ -183,7 +197,7 @@ impl DatabaseView {
         let same = *query.script.editor.read(cx).text() == *sql;
         query.errand = same.then_some(Errand::Edit);
         if same {
-            self.send(id, sql, 0, cx);
+            self.send(id, sql, 0, None, cx);
         }
     }
 
@@ -408,6 +422,7 @@ impl DatabaseView {
             sent: None,
             first: 0,
             stopping: false,
+            plans: None,
         });
         cx.notify();
     }
@@ -437,7 +452,14 @@ impl DatabaseView {
                     run => Some(run.as_ref().map_or(0, |run| run.first)),
                 };
                 message.line = first.and_then(|first| Some(first + message.line?));
+                query.plan.heard(&message);
                 query.results.say(Entry::Said(message));
+            }
+            Event::Plan(text) => query.plan.arrived(text),
+            Event::PlansCut => query.plan.cut(),
+            Event::NoPlans(why) => {
+                query.plan.refused(&why);
+                query.results.say(Entry::Said(why));
             }
             Event::Finished(finished) => {
                 if !finished.database.is_empty() {
@@ -445,7 +467,9 @@ impl DatabaseView {
                 }
                 query.open_transaction = finished.open_transaction;
                 let run = query.run.take();
-                if run.as_ref().is_some_and(Run::is_switching) {
+                if run.as_ref().is_some_and(Run::is_estimate) {
+                    self.plan_ended(id, &finished, window, cx);
+                } else if run.as_ref().is_some_and(Run::is_switching) {
                     if finished.failed {
                         query.results.tab = Tab::Messages;
                         query.errand = None;
@@ -457,9 +481,14 @@ impl DatabaseView {
                     let rows = (!results.sets.is_empty()).then(|| results.rows());
                     let outcome = library::outcome(&finished, &results.messages, rows);
                     let elapsed = finished.elapsed;
-                    query.results.finish(finished);
+                    query.results.finish(finished.clone());
                     query.ended += 1;
-                    if let Some(sent) = run.and_then(|run| run.sent) {
+                    // Without the plans it was asked for, nothing was sent.
+                    let ran = !query.plan.is_refused();
+                    if run.as_ref().is_some_and(|run| run.plans.is_some()) {
+                        self.plan_ended(id, &finished, window, cx);
+                    }
+                    if let Some(sent) = run.and_then(|run| run.sent).filter(|_| ran) {
                         if guard::defines(&sent.sql) {
                             self.refresh_names(cx);
                         }

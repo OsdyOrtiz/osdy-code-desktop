@@ -9,7 +9,8 @@
 //! and its queries (`query`): each with a connection of its own, its `script`
 //! with what edits it (`editing`) and completes it (`completion`, from the
 //! `names` its database holds), its `results`, the `filter` over them, what
-//! shares them (`export`), the `status` bar under them, the changes to its rows (`edits`) and its current
+//! shares them (`export`), the `status` bar under them, the execution
+//! `plan` beside them, the changes to its rows (`edits`) and its current
 //! database (`databases`). `tabs` draws the queries' tabs and toolbar, `diagram`
 //! a database's tables and `design` one table's columns, each in one of those
 //! tabs, and `library` keeps the scripts
@@ -33,6 +34,7 @@ mod forms;
 mod intro;
 mod library;
 mod names;
+mod plan;
 mod query;
 mod results;
 mod screen;

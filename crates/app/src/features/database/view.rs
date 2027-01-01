@@ -3,6 +3,7 @@
 
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use async_channel::Receiver;
 use gentle_core::sql::connection::{Auth, Connection};
@@ -19,7 +20,7 @@ use super::connections::{Connections, Secret};
 use super::databases::{self, Databases};
 use super::design::{self, LOST_DESIGN, TableDesign};
 use super::diagram::{self, Diagram};
-use super::driver::{Driver, Event, Problem, ProblemKind, Session};
+use super::driver::{Driver, Event, Plans, Problem, ProblemKind, Session};
 use super::explorer::{self, Explorer};
 use super::library::{self, Library};
 use super::names::AllNames;
@@ -38,6 +39,10 @@ actions!(
         /// Run the selection, or the whole script.
         RunScript,
         SaveScript,
+        /// How the server would do it, without running it.
+        EstimatePlan,
+        /// Run it, and how the server did it.
+        RunWithPlan,
         /// Copy the grid's selected cell.
         CopyCell
     ]
@@ -56,11 +61,15 @@ pub fn bind_keys(cx: &mut App) {
         }
     };
     let run = key("cmd-enter", "ctrl-enter");
+    let with_plan = key("cmd-shift-enter", "ctrl-shift-enter");
     cx.bind_keys([
         KeyBinding::new(run, RunScript, Some(CONTEXT)),
         // The editor's own meaning for it, a new line, gives way.
         KeyBinding::new(run, RunScript, Some("GentleDatabase > Input")),
         KeyBinding::new("f5", RunScript, Some(CONTEXT)),
+        KeyBinding::new(key("cmd-l", "ctrl-l"), EstimatePlan, Some(CONTEXT)),
+        KeyBinding::new(with_plan, RunWithPlan, Some(CONTEXT)),
+        KeyBinding::new(with_plan, RunWithPlan, Some("GentleDatabase > Input")),
         KeyBinding::new(key("cmd-s", "ctrl-s"), SaveScript, Some(CONTEXT)),
         KeyBinding::new(key("cmd-c", "ctrl-c"), CopyCell, Some(GRID)),
     ]);
@@ -88,6 +97,9 @@ pub(super) enum ViewEvent {
     Agent,
     /// Let the assistant read what is shown, or no longer.
     Share(Shared),
+    /// Let it read the plan shown, as the person saw what it takes, and ask it
+    /// to explain it.
+    Explain(Arc<str>),
     /// Move the screen to a window of its own.
     OwnWindow,
 }
@@ -785,6 +797,7 @@ impl Render for DatabaseView {
         self.library.sync_language(window, cx);
         self.search.sync_language(window, cx);
         self.draw_diagrams(window, cx);
+        self.prepare_plan(window, cx);
         if let Some(filter) = self.query_mut().results.filter() {
             filter.sync_language(window, cx);
         }
@@ -799,6 +812,12 @@ impl Render for DatabaseView {
             .key_context(CONTEXT)
             .track_focus(&self.focus)
             .on_action(cx.listener(Self::run_script))
+            .on_action(cx.listener(|this, _: &EstimatePlan, window, cx| {
+                this.start_script(Some(Plans::Estimated), window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &RunWithPlan, window, cx| {
+                this.start_script(Some(Plans::Actual), window, cx);
+            }))
             .on_action(cx.listener(Self::save_script))
             .relative()
             .size_full()

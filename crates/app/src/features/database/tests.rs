@@ -216,6 +216,7 @@ pub(crate) fn put_to_work(
             sent: Some(library::Sent::default()),
             first: 0,
             stopping: false,
+            plans: None,
         });
         view.picking = false;
         let query = view.query_mut();

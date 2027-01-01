@@ -23,7 +23,7 @@ An ordinary agent doesn't fit. It has a shell and file tools, so it could reach 
 
 There is no request for running anything. A new query goes to the database the assistant was last told. What it writes in the shown query is refused while that query runs, if its script or its database changed since the assistant read it, and, for a replacement, if it holds a password. Text with characters that aren't seen, or that change the order the rest is seen in, is always refused.
 
-### Structure and script always; rows and messages only when shared
+### Structure and script always; rows, messages and plans only when shared
 
 What a tool returns goes to the model's provider.
 
@@ -35,8 +35,10 @@ What a tool returns goes to the model's provider.
 | How the last run ended: time, error number, count of messages, and each result's row count and column names | Always |
 | Rows of the result shown, as the grid has them when **Share** is pressed (its filter, its order and changes not written yet, included): the first 50 at most | After **Share** |
 | The server's messages, which can quote values | After **Share** |
+| That an execution plan is shown, and whether its script ran | Always |
+| The statement of the plan shown: its steps with their costs, rows and conditions, its parameters' values and the indexes the server suggests. No rows, and passwords as asterisks where they are announced | After **Explain with the assistant** and a yes to a question that lists every value of the script the plan carries |
 
-A share is for one result, or one run's messages. The rows' ends when its filter or its sorting changes or another result shows. Both end with another run, when the query closes or with **Stop sharing**. The card and what is sent are answered from the same place, and the card says how many rows were sent. What the assistant already read stays in its conversation, on disk too.
+A share is for one result, or one run's messages. The rows' ends when its filter or its sorting changes or another result shows. A plan's is of one statement: it ends when another one, or another plan, shows, and what is sent is the text the question was about. All of them end with another run, when the query closes or with **Stop sharing**. The card and what is sent are answered from the same place, and the card says how many rows were sent. What the assistant already read stays in its conversation, on disk too.
 
 "Script" means everything in the editor. A value written in a `WHERE`, or a script with data sent to the editor, is read without Share; the form that generates it says so. Passwords go as asterisks where the script announces them. One that nothing announces can't be told from any other text.
 

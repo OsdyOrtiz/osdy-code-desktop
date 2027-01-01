@@ -333,45 +333,38 @@ fn marked<'a>(
 fn each_environment_goes_with_its_word(cx: &mut TestAppContext) {
     let temp = Temp::new();
     let (view, cx) = marked(cx, &temp, None);
-    let words: [(Option<Environment>, [&'static str; 2]); 4] = [
+    let words = [
         (
             Some(Environment::Production),
-            [
-                "database-tab-environment: Production",
-                "database-bar-environment: Production",
-            ],
+            "database-bar-environment: Production",
         ),
         (
             Some(Environment::Testing),
-            [
-                "database-tab-environment: Testing",
-                "database-bar-environment: Testing",
-            ],
+            "database-bar-environment: Testing",
         ),
         (
             Some(Environment::Development),
-            [
-                "database-tab-environment: Development",
-                "database-bar-environment: Development",
-            ],
+            "database-bar-environment: Development",
         ),
-        (None, [""; 2]),
+        (None, ""),
     ];
+    let tab = |cx: &mut VisualTestContext| cx.debug_bounds("database-query-0").unwrap();
+    let plain = tab(cx);
     for (environment, own) in words {
         view.update(cx, |view, cx| {
             view.link_connection_for_test()
                 .mark(environment, Tone::None);
             cx.notify();
         });
-        for (_, others) in words {
-            for selector in others {
-                assert_eq!(
-                    !selector.is_empty() && shows(cx, selector),
-                    own.contains(&selector) && !selector.is_empty(),
-                    "{selector} with {environment:?}"
-                );
-            }
+        for (_, selector) in words.into_iter().filter(|(_, word)| !word.is_empty()) {
+            assert_eq!(
+                shows(cx, selector),
+                own == selector,
+                "{selector} with {environment:?}"
+            );
         }
+        // The tabs of a strip are all of one server: nothing of it is there.
+        assert_eq!(tab(cx), plain, "{environment:?}");
     }
 }
 

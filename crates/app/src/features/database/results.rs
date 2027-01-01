@@ -39,9 +39,10 @@ mod sort;
 pub(super) enum Tab {
     Results,
     Messages,
+    Plan,
 }
 
-const TABS: [Tab; 2] = [Tab::Results, Tab::Messages];
+const TABS: [Tab; 3] = [Tab::Results, Tab::Messages, Tab::Plan];
 
 /// The script of a run, and the server it ran on.
 #[derive(Clone)]
@@ -972,7 +973,10 @@ impl DatabaseView {
         let source = query.results.batch.clone();
         query.results.sources.push(source);
         if query.results.sets.len() == 1 {
-            query.results.tab = Tab::Results;
+            // It is the plan that was asked for.
+            if query.run.as_ref().is_none_or(|run| run.plans.is_none()) {
+                query.results.tab = Tab::Results;
+            }
             self.show_result(id, 0, window, cx);
         }
     }
@@ -1047,7 +1051,7 @@ impl DatabaseView {
         let view = cx.weak_entity();
         let tabs = ui::segmented(
             "database-results-tabs",
-            &[t("Results"), t("Messages")],
+            &[t("Results"), t("Messages"), t("Plan")],
             TABS.iter().position(|tab| *tab == results.tab),
             move |at, _, cx| {
                 let _ = view.update(cx, |this, cx| {
@@ -1107,6 +1111,7 @@ impl DatabaseView {
             )
             .size_full()
             .into_any_element(),
+            Tab::Plan => self.render_plan(cx),
         };
         v_flex()
             .size_full()
@@ -1126,12 +1131,18 @@ impl DatabaseView {
                     .when(results.tab == Tab::Results, |d| {
                         d.children(self.render_picker(cx))
                     })
+                    .when(results.tab == Tab::Plan, |d| {
+                        d.children(self.render_plan_kind())
+                    })
                     .child(div().flex_1())
                     .when(results.tab == Tab::Results, |d| {
                         d.children(self.render_filter(cx))
                     })
                     .children(self.render_status(cx))
                     .children(self.render_share_with_assistant(cx))
+                    .when(results.tab == Tab::Plan, |d| {
+                        d.children(self.render_plan_actions(cx))
+                    })
                     .when(results.tab == Tab::Results, |d| {
                         d.child(self.render_edit_toggle(cx))
                             .child(self.render_share(cx))
@@ -1140,8 +1151,10 @@ impl DatabaseView {
             .when(results.tab == Tab::Results, |d| {
                 d.children(self.render_edit_bar(cx))
             })
-            .child(
-                div().flex_1().min_h_0().px_3().pb_2().child(
+            .child(match results.tab {
+                // Only its diagram is in a well.
+                Tab::Plan => div().flex_1().min_h_0().child(body),
+                _ => div().flex_1().min_h_0().px_3().pb_2().child(
                     div()
                         .size_full()
                         .rounded_lg()
@@ -1149,7 +1162,7 @@ impl DatabaseView {
                         .bg(ui::well())
                         .child(body),
                 ),
-            )
+            })
     }
 
     /// Which result of several, and what of it is missing.
@@ -1252,6 +1265,8 @@ impl DatabaseView {
         let (what, shared) = match query.results.tab {
             Tab::Results => (Shared::Result, rows?),
             Tab::Messages => (Shared::Messages, said?),
+            // It has its own button, which asks first.
+            Tab::Plan => return None,
         };
         let tip = t(match (what, shared) {
             (_, true) => "The assistant can read this. Click to stop sharing it.",
@@ -1377,7 +1392,9 @@ fn outcome(finished: &Finished, results: &Results, cx: &App) -> Option<String> {
     } else if finished.failed {
         Some(t("Finished with errors"))
     } else {
-        results.sets.is_empty().then(|| t("Finished"))
+        // The plan's own says it.
+        let quiet = results.tab == Tab::Plan || !results.sets.is_empty();
+        (!quiet).then(|| t("Finished"))
     };
     let parts: Vec<_> = [ended.map(str::to_owned), left]
         .into_iter()

@@ -100,7 +100,7 @@ export default function gentleDatabase(pi: ExtensionAPI) {
 		label: "Read the screen",
 		description:
 			"Read the Database screen: server and version, whether it is production, current database, the shown query's script with its line numbers, the selection or cursor, the other queries' names, and how the last run ended with its results' column names. " +
-			"Rows and the server's messages come only for what the person shared. The script's passwords come as asterisks.",
+			"Rows, the server's messages and an execution plan come only for what the person shared. The script's passwords come as asterisks.",
 		parameters: Type.Object({}, { additionalProperties: false }),
 		execute: (_id, params, signal) => ask("db_screen", params, signal),
 	});

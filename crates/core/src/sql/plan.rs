@@ -22,7 +22,7 @@ pub use share::{Literal, Share};
 pub use words::{Kind, phrases};
 
 /// The most XML that is read, in all: past it a plan can't be looked at.
-const MAX_BYTES: usize = 32 * 1024 * 1024;
+pub const MAX_BYTES: usize = 32 * 1024 * 1024;
 const MAX_NODES: u32 = 1_000_000;
 /// The longest condition that is kept: a list of thousands of values isn't read.
 const MAX_TEXT: usize = 2_000;
@@ -169,7 +169,7 @@ impl Detail {
             Self::Residual => "Also compares",
             Self::Group => "Groups by",
             Self::Sort => "Sorts by",
-            Self::Set => "Changes",
+            Self::Set => "Sets",
         }
     }
 }

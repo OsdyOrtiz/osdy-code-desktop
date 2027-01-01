@@ -12,9 +12,10 @@ use gpui_kit::component::WindowExt as _;
 use gpui_kit::{Entity, TestAppContext, VisualTestContext, px, size};
 use serde_json::{Value, json};
 
-use super::{DatabaseAgent, MAILBOX_ENV, POLL, extension, install, own, sessions};
-use crate::features::database::driver::{Driver, Event};
+use super::{DatabaseAgent, EXPLAIN, MAILBOX_ENV, POLL, extension, install, own, sessions};
+use crate::features::database::driver::{Driver, Event, Plans};
 use crate::features::database::names::tests::tell_names;
+use crate::features::database::plan::tests::several;
 use crate::features::database::query::tests::{Dialed, ended};
 use crate::features::database::screen::DatabaseScreen;
 use crate::features::database::tests::{
@@ -769,6 +770,95 @@ fn sharing_from_the_results_is_only_offered_while_it_is_open(cx: &mut TestAppCon
     assert!(cx.debug_bounds("database-agent-card").is_none() && !shares(cx));
     click(cx, "database-assistant");
     assert!(cx.debug_bounds("database-agent-card").is_some() && shares(cx));
+}
+
+/// A plan goes as rows do: only after the yes, in the words the question
+/// listed, and until something else shows.
+#[gpui_kit::test]
+fn a_plan_is_shared_only_after_the_question_and_while_it_shows(cx: &mut TestAppContext) {
+    let temp = Temp::new();
+    let (desk, cx) = Desk::open(cx, &temp);
+    write(&desk.view, cx, "SELECT 1");
+    desk.view.update_in(cx, |view, window, cx| {
+        view.start_script(Some(Plans::Estimated), window, cx);
+    });
+    let plan = [Event::Plan(several()), ended("ventas", false)];
+    desk.server.answer(cx, plan);
+    let told = desk.screen(cx);
+    assert!(told.contains("An estimated execution plan is shown, not shared."));
+    assert!(!told.contains("Facturas"), "{told}");
+
+    let value = "database-plan-value: f.Vence < '2026-12-01'";
+    click(cx, "database-plan-explain");
+    assert!(cx.debug_bounds(value).is_some());
+    assert!(!desk.screen(cx).contains("Facturas"), "not answered yet");
+    click(cx, "database-plan-ask-no");
+    assert!(cx.debug_bounds("database-plan-question").is_none());
+    assert!(!desk.screen(cx).contains("Facturas"));
+    // Another statement isn't the one that was being read.
+    click(cx, "database-plan-explain");
+    desk.view.update_in(cx, |view, window, cx| {
+        view.turn_statement_for_test(1, window, cx);
+        view.turn_statement_for_test(0, window, cx);
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("database-plan-question").is_none());
+
+    let shares = |cx: &mut VisualTestContext| {
+        click(cx, "database-plan-explain");
+        click(cx, "database-plan-ask-yes");
+    };
+    shares(cx);
+    let told = desk.screen(cx);
+    assert!(told.contains("Execution plan, estimated, shared by the person:\n| "));
+    assert!(told.contains("f.Vence < '2026-12-01'") && told.contains("dbo"));
+    // The chat hasn't started: what would be asked waits in it.
+    desk.agent.read_with(cx, |agent, cx| {
+        let chat = agent.chat.as_ref().unwrap();
+        let composer = chat.floating.session.read(cx).composer();
+        assert!(chat.floating.shown && !composer.read(cx).value().is_empty());
+    });
+    click(cx, "database-agent-stop-sharing");
+    assert!(desk.screen(cx).contains("not shared"));
+    assert!(cx.debug_bounds("database-agent-stop-sharing").is_none());
+
+    // It ends with the statement, and doesn't come back with it.
+    shares(cx);
+    for statement in [1, 0] {
+        desk.view.update_in(cx, |view, window, cx| {
+            view.turn_statement_for_test(statement, window, cx);
+        });
+        cx.run_until_parked();
+        assert!(!desk.screen(cx).contains("Facturas"));
+    }
+    // And with a run.
+    shares(cx);
+    run(&desk.view, cx);
+    let told = desk.screen(cx);
+    assert!(!told.contains("Facturas") && !told.contains("execution plan"));
+}
+
+#[gpui_kit::test]
+fn explaining_a_plan_opens_the_chat_and_asks_there(cx: &mut TestAppContext) {
+    let temp = Temp::new();
+    let (desk, cx) = Desk::open(cx, &temp);
+    click(cx, "database-agent-close");
+    desk.agent
+        .read_with(cx, |agent, _| assert!(agent.chat.is_none()));
+    write(&desk.view, cx, "SELECT 1");
+    desk.view.update_in(cx, |view, window, cx| {
+        view.start_script(Some(Plans::Estimated), window, cx);
+    });
+    let plan = [Event::Plan(several()), ended("ventas", false)];
+    desk.server.answer(cx, plan);
+    click(cx, "database-plan-explain");
+    click(cx, "database-plan-ask-yes");
+    desk.agent.read_with(cx, |agent, cx| {
+        let session = agent.session_for_test().unwrap();
+        assert_eq!(session.read(cx).startup_prompt(), Some(EXPLAIN));
+    });
+    assert!(cx.debug_bounds("database-agent-stop-sharing").is_some());
+    assert!(desk.screen(cx).contains("shared by the person"));
 }
 
 #[gpui_kit::test]

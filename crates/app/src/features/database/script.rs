@@ -16,11 +16,12 @@ use gpui_kit::component::{WindowExt as _, h_flex, v_flex};
 use gpui_kit::*;
 
 use super::completion;
-use super::driver::OnError;
+use super::driver::{OnError, Plans};
 use super::forms::confirm;
 use super::library::Sent;
+use super::plan::Planning;
 use super::query::{LOST_CHANGES, Run};
-use super::results::Ran;
+use super::results::{Ran, Tab};
 use super::view::{DatabaseView, Link, RunScript, SaveScript, ViewEvent, warn};
 use crate::features::files::atomic_write;
 use crate::shared::i18n::{Message, t};
@@ -197,6 +198,17 @@ impl DatabaseView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.start_script(None, window, cx);
+    }
+
+    /// Run the script, and with `plans` see how the server does it. The
+    /// estimated ones run nothing, so there is nothing to ask.
+    pub(super) fn start_script(
+        &mut self,
+        plans: Option<Plans>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let query = self.query();
         // Behind a diagram nobody would see what runs.
         if query.run.is_some() || self.shown_page.is_some() {
@@ -211,11 +223,14 @@ impl DatabaseView {
         if split(&sql).is_empty() {
             return;
         }
+        if plans == Some(Plans::Estimated) {
+            return self.send(id, sql, first, plans, cx);
+        }
         let findings = guard::findings(&sql);
         let writes = connection.production && guard::writes(&sql);
         let loses = query.results.changes(cx) > 0;
         if findings.is_empty() && !writes && !loses {
-            self.send(id, sql, first, cx);
+            self.send(id, sql, first, plans, cx);
         } else {
             let mut lines = Vec::new();
             if loses {
@@ -227,11 +242,18 @@ impl DatabaseView {
                         .to_owned(),
                 );
             }
-            self.ask_to_run(id, (sql, first), &findings, lines, window, cx);
+            self.ask_to_run(id, (sql, first, plans), &findings, lines, window, cx);
         }
     }
 
-    pub(super) fn send(&mut self, id: usize, sql: String, first: usize, cx: &mut Context<Self>) {
+    pub(super) fn send(
+        &mut self,
+        id: usize,
+        sql: String,
+        first: usize,
+        plans: Option<Plans>,
+        cx: &mut Context<Self>,
+    ) {
         let Link::On { connection, .. } = &self.link else {
             return;
         };
@@ -241,16 +263,29 @@ impl DatabaseView {
         let Some(driver) = query.driver().filter(|_| query.run.is_none()) else {
             return;
         };
-        driver.run(split(&sql), OnError::Continue);
-        let script = Ran::new(&sql, connection);
+        match plans {
+            Some(plans) => driver.run_with_plans(split(&sql), plans),
+            None => driver.run(split(&sql), OnError::Continue),
+        }
+        match plans {
+            Some(_) => query.plan.start(&sql, first, query.database.as_deref()),
+            None => query.plan = Planning::default(),
+        }
+        let estimate = plans == Some(Plans::Estimated);
+        if !estimate {
+            query.results.start(Ran::new(&sql, connection));
+        }
+        if plans.is_some() {
+            query.results.tab = Tab::Plan;
+        }
         let sent = Sent::now(sql, connection, query.database.as_deref());
         query.run = Some(Run {
             started: Instant::now(),
-            sent: Some(sent),
+            sent: (!estimate).then_some(sent),
             first,
             stopping: false,
+            plans,
         });
-        query.results.start(script);
         cx.emit(ViewEvent::Changed);
         cx.notify();
     }
@@ -325,7 +360,7 @@ impl DatabaseView {
     fn ask_to_run(
         &mut self,
         id: usize,
-        (sql, first): (String, usize),
+        (sql, first, plans): (String, usize, Option<Plans>),
         findings: &[Finding],
         mut lines: Vec<String>,
         window: &mut Window,
@@ -348,7 +383,7 @@ impl DatabaseView {
                 // The yes was for the place the question named.
                 let now = this.place(id);
                 if now.is_some_and(|(place, on)| place == asked && Rc::ptr_eq(&on, &session)) {
-                    this.send(id, sql.clone(), first, cx);
+                    this.send(id, sql.clone(), first, plans, cx);
                 } else {
                     let text = "The script didn't run: its query changed database or lost its connection while the question was open. Run it again.";
                     warn(t(text).into(), window, cx);
