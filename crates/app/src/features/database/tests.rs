@@ -13,8 +13,8 @@ use gentle_core::sql::results::ResultSet;
 // Not a glob: GPUI exports a `test` attribute that would shadow `#[test]`.
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::{
-    App, AppContext as _, Entity, Focusable as _, Modifiers, MouseButton, Task, TestAppContext,
-    VisualTestContext, Window,
+    App, AppContext as _, Entity, Focusable as _, Modifiers, MouseButton, ScrollDelta, ScrollEvent,
+    Task, TestAppContext, VisualTestContext, Window, point, px, size,
 };
 
 use super::driver::{Driver, Event, Finished, Message, Problem, ProblemKind, Sent, Session};
@@ -26,6 +26,7 @@ use super::script::{Encoding, decode, encode};
 use super::store;
 use super::view::{DatabaseView, Link, RunScript, SaveScript, Trouble};
 use crate::features::workspaces::{SavedDatabase, SavedQuery, SavedServer};
+use crate::shared::banner::{BannerConfig, intro::Intro};
 
 /// A temporary folder, removed when dropped.
 pub(super) struct Temp(PathBuf);
@@ -787,6 +788,172 @@ fn saving_keeps_what_another_window_saved_and_never_a_damaged_file(cx: &mut Test
     let kept = std::fs::read_to_string(temp.connections()).unwrap();
     assert_eq!(kept, "[{\"id\":");
     assert!(view.read_with(cx, |view, _| view.connections.broken.is_some()));
+}
+
+/// The opening over the connections, by its name.
+fn intro(cx: &mut VisualTestContext) -> Option<&'static str> {
+    let drawn = |name: &&'static str| cx.debug_bounds(name).is_some();
+    let mut names = [
+        "database-intro-query",
+        "database-intro-cylinder",
+        "database-intro-join",
+    ]
+    .into_iter();
+    names.find(drawn)
+}
+
+/// The whole opening, whatever the user's `banner.json` says.
+fn with_banner(view: &Entity<DatabaseView>, cx: &mut VisualTestContext) {
+    view.update(cx, |view, cx| {
+        view.banner = BannerConfig::default();
+        cx.notify();
+    });
+    cx.run_until_parked();
+}
+
+#[gpui_kit::test]
+fn the_openings_take_turns_each_time_the_list_opens(cx: &mut TestAppContext) {
+    let temp = Temp::new();
+    store::update(&temp.connections(), |list| list.push(connection(false))).unwrap();
+    store::keep_intro(&temp.connections(), "query").unwrap();
+    let (view, cx) = open(cx, &temp);
+    with_banner(&view, cx);
+    assert_eq!(intro(cx), Some("database-intro-cylinder"));
+
+    // Drawing again, another size and the form are the same showing.
+    cx.simulate_resize(size(px(500.), px(900.)));
+    cx.run_until_parked();
+    assert_eq!(intro(cx), Some("database-intro-cylinder"));
+    view.update_in(cx, |view, window, cx| {
+        view.edit_connection(Some(&connection(false)), window, cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(intro(cx), None, "the form takes the room");
+    view.update(cx, |view, cx| {
+        view.connections.form = None;
+        cx.notify();
+    });
+    cx.run_until_parked();
+    assert_eq!(intro(cx), Some("database-intro-cylinder"));
+
+    for next in ["database-intro-join", "database-intro-query"] {
+        let _server = Server::connect(&view, cx, false);
+        assert_eq!(intro(cx), None);
+        view.update_in(cx, |view, window, cx| view.disconnect(window, cx));
+        cx.run_until_parked();
+        assert_eq!(intro(cx), Some(next));
+    }
+    let list = store::load(&temp.connections()).unwrap();
+    assert_eq!(list, [connection(false)]);
+    assert_eq!(
+        store::last_intro(&temp.connections()).as_deref(),
+        Some("query")
+    );
+}
+
+#[gpui_kit::test]
+fn the_opening_goes_on_in_the_view_of_the_connection_edited(cx: &mut TestAppContext) {
+    let temp = Temp::new();
+    let other = Connection {
+        id: "2".into(),
+        ..connection(false)
+    };
+    store::update(&temp.connections(), |list| {
+        list.extend([connection(false), other.clone()]);
+    })
+    .unwrap();
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.set_reduce_motion(true);
+    });
+    let mut made = None;
+    let saved = SavedDatabase {
+        servers: vec![SavedServer {
+            connection: "1".into(),
+            ..SavedServer::default()
+        }],
+        ..SavedDatabase::default()
+    };
+    let (_, cx) = cx.add_window_view(|window, cx| {
+        let screen = screen(&temp.0, &saved, window, cx);
+        made = Some(screen.clone());
+        gpui_kit::base::Root::new(screen, window, cx)
+    });
+    let screen = made.unwrap();
+    let shown = |cx: &mut VisualTestContext| screen.read_with(cx, |screen, _| screen.view());
+    let first = shown(cx);
+    with_banner(&first, cx);
+    assert_eq!(intro(cx), Some("database-intro-query"));
+    screen.update_in(cx, |screen, window, cx| {
+        screen.edit(Some(other), window, cx);
+    });
+    let second = shown(cx);
+    assert!(first != second);
+    second.update(cx, |view, _| view.connections.form = None);
+    with_banner(&second, cx);
+    assert_eq!(intro(cx), Some("database-intro-query"));
+}
+
+#[gpui_kit::test]
+fn the_opening_leaves_the_list_in_reach_and_goes_with_the_banner(cx: &mut TestAppContext) {
+    let temp = Temp::new();
+    let (view, cx) = open(cx, &temp);
+    with_banner(&view, cx);
+    let bounds = cx.debug_bounds("database-intro-query").unwrap();
+    let width = view.read_with(cx, |view, _| view.width);
+    assert!((f32::from(bounds.size.width) - width).abs() <= 1.);
+    let height = Intro::Query.size(BannerConfig::default(), width).1 + 96.;
+    assert!((f32::from(bounds.size.height) - height).abs() <= 1.);
+    let new = |cx: &mut VisualTestContext| cx.debug_bounds("database-new").unwrap().top();
+    assert!(new(cx) > bounds.bottom());
+
+    let before = std::fs::read_to_string(temp.connections()).unwrap();
+    view.update(cx, |view, cx| {
+        view.banner = BannerConfig {
+            show_rose: false,
+            show_text_logo: false,
+        };
+        cx.notify();
+    });
+    cx.run_until_parked();
+    assert_eq!(intro(cx), None);
+    assert!(new(cx) < px(40.), "the list is at the top, as without it");
+    let after = std::fs::read_to_string(temp.connections()).unwrap();
+    assert_eq!(after, before);
+}
+
+#[gpui_kit::test]
+fn the_opening_asks_for_frames_only_while_it_moves_in_sight(cx: &mut TestAppContext) {
+    let temp = Temp::new();
+    let (view, cx) = open(cx, &temp);
+    with_banner(&view, cx);
+    let frames = |cx: &mut VisualTestContext| {
+        view.update(cx, |_, cx| cx.notify());
+        cx.run_until_parked();
+        cx.update(|window, cx| window.simulate_next_frame(cx))
+    };
+    assert_eq!(frames(cx), 0, "reduced motion");
+    cx.update(|_, cx| cx.set_reduce_motion(false));
+    assert!(frames(cx) > 0);
+    view.update_in(cx, |view, window, cx| {
+        view.edit_connection(None, window, cx);
+    });
+    frames(cx);
+    assert_eq!(frames(cx), 0, "the form is in its place");
+    view.update(cx, |view, _| view.connections.form = None);
+    assert!(frames(cx) > 0);
+
+    // The wheel over it scrolls the list, and it with the list.
+    cx.simulate_resize(size(px(800.), px(150.)));
+    cx.run_until_parked();
+    cx.simulate_event(ScrollEvent {
+        position: point(px(400.), px(75.)),
+        delta: ScrollDelta::Pixels(point(px(0.), px(-1000.))),
+        ..Default::default()
+    });
+    frames(cx);
+    assert!(cx.debug_bounds("database-new").unwrap().top() < px(150.));
+    assert_eq!(frames(cx), 0, "out of sight");
 }
 
 #[gpui_kit::test]

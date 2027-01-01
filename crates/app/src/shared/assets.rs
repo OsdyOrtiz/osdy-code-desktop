@@ -366,6 +366,10 @@ const BRAND: &[(&str, &[u8])] = &[
         include_bytes!("../../assets/brand/badge/eyes-wink-line.svg"),
     ),
     (
+        "brand/badge/head.svg",
+        include_bytes!("../../assets/brand/badge/head.svg"),
+    ),
+    (
         "brand/wordmark-osdy.svg",
         include_bytes!("../../assets/brand/wordmark-osdy.svg"),
     ),
@@ -404,6 +408,46 @@ const BRAND: &[(&str, &[u8])] = &[
     (
         "brand/glyphs/code-e.svg",
         include_bytes!("../../assets/brand/glyphs/code-e.svg"),
+    ),
+    (
+        "brand/glyphs/management-a.svg",
+        include_bytes!("../../assets/brand/glyphs/management-a.svg"),
+    ),
+    (
+        "brand/glyphs/management-cap-m.svg",
+        include_bytes!("../../assets/brand/glyphs/management-cap-m.svg"),
+    ),
+    (
+        "brand/glyphs/management-e.svg",
+        include_bytes!("../../assets/brand/glyphs/management-e.svg"),
+    ),
+    (
+        "brand/glyphs/management-g.svg",
+        include_bytes!("../../assets/brand/glyphs/management-g.svg"),
+    ),
+    (
+        "brand/glyphs/management-m.svg",
+        include_bytes!("../../assets/brand/glyphs/management-m.svg"),
+    ),
+    (
+        "brand/glyphs/management-n.svg",
+        include_bytes!("../../assets/brand/glyphs/management-n.svg"),
+    ),
+    (
+        "brand/glyphs/management-t.svg",
+        include_bytes!("../../assets/brand/glyphs/management-t.svg"),
+    ),
+    (
+        "brand/glyphs/sql-l.svg",
+        include_bytes!("../../assets/brand/glyphs/sql-l.svg"),
+    ),
+    (
+        "brand/glyphs/sql-q.svg",
+        include_bytes!("../../assets/brand/glyphs/sql-q.svg"),
+    ),
+    (
+        "brand/glyphs/sql-s.svg",
+        include_bytes!("../../assets/brand/glyphs/sql-s.svg"),
     ),
     (
         "brand/cursor.svg",

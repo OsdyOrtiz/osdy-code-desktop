@@ -28,6 +28,7 @@ use super::search::{self, CodeSearch};
 use super::servers::ServerPicker;
 use super::{completion, editing, edits, filter};
 use crate::features::workspaces::{SavedQuery, SavedServer};
+use crate::shared::banner::{self, BannerConfig};
 use crate::shared::i18n::t;
 use crate::shared::{floating, ui};
 
@@ -254,6 +255,8 @@ pub struct DatabaseView {
     pub(super) width: f32,
     /// The screen is in a window of its own.
     pub(super) detached: bool,
+    /// What of the opening over the connections shows.
+    pub(super) banner: BannerConfig,
     _focused: Subscription,
 }
 
@@ -299,6 +302,7 @@ impl DatabaseView {
             agent: None,
             width: f32::MAX,
             detached: false,
+            banner: banner::read_config(&pi_rpc::resolve_homes().config),
             _focused: Self::follow_focus(&focus, window, cx),
             focus,
         }
@@ -779,7 +783,9 @@ impl Render for DatabaseView {
             filter.sync_language(window, cx);
         }
         let page = if self.picking {
-            panel().size_full().child(self.render_connections(cx))
+            panel()
+                .size_full()
+                .child(self.render_connections(window, cx))
         } else {
             self.beside_explorer(self.render_query(cx), cx)
         };

@@ -4,7 +4,7 @@
 //! passwords only live in the system's credential store.
 //!
 //! `screen` holds a `view` per server, switched in `servers`. A server has its
-//! saved list and form (`connections`), its objects (`explorer`), its `forms`
+//! saved list and form (`connections`), with an opening over it (`intro`), its objects (`explorer`), its `forms`
 //! and its queries (`query`): each with a connection of its own, its `script`
 //! with what edits it (`editing`) and completes it (`completion`, from the
 //! `names` its database holds), its `results`, the `filter` over them, what
@@ -28,6 +28,7 @@ mod explorer;
 mod export;
 mod filter;
 mod forms;
+mod intro;
 mod library;
 mod names;
 mod query;

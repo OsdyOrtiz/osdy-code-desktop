@@ -28,7 +28,7 @@ pub(super) enum Secret {
 
 pub(super) struct Connections {
     /// The file they are saved in, or why there is none.
-    file: Result<PathBuf, String>,
+    pub(super) file: Result<PathBuf, String>,
     pub(super) list: Vec<Connection>,
     /// The file can't be read: nothing is saved over it.
     pub(super) broken: Option<String>,
@@ -442,7 +442,7 @@ impl DatabaseView {
         cx.notify();
     }
 
-    pub(super) fn render_connections(&self, cx: &mut Context<Self>) -> Div {
+    pub(super) fn render_connections(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let connecting = match &self.link {
             Link::Connecting { connection, .. } => Some(connection),
             _ => None,
@@ -534,6 +534,7 @@ impl DatabaseView {
                 .id("database-connections")
                 .size_full()
                 .overflow_y_scroll()
+                .children(self.render_intro(window, cx))
                 .child(content),
         )
     }

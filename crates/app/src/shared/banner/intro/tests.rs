@@ -4,7 +4,14 @@ use std::prelude::v1::test;
 
 const BOTH: BannerConfig = config(true, true);
 const NONE: BannerConfig = config(false, false);
-const INTROS: [Intro; 2] = [Intro::Orbit, Intro::Terminal];
+const DATABASE: [Intro; 3] = [Intro::Query, Intro::Cylinder, Intro::Join];
+const INTROS: [Intro; 5] = [
+    Intro::Orbit,
+    Intro::Terminal,
+    Intro::Query,
+    Intro::Cylinder,
+    Intro::Join,
+];
 
 const fn config(show_rose: bool, show_text_logo: bool) -> BannerConfig {
     BannerConfig {
@@ -28,6 +35,10 @@ fn sizes_follow_the_prototypes() {
     ] {
         let (w, h) = intro.size(config, width);
         assert!(near(w, expected.0) && near(h, expected.1), "{w} x {h}");
+    }
+    for intro in DATABASE {
+        let (w, h) = intro.size(BOTH, 1000.);
+        assert!(w <= 960. && h > 0., "{intro:?}");
     }
     let (width, _) = Intro::Terminal.size(BOTH, 320.);
     assert!(
@@ -128,6 +139,82 @@ fn letters_fly_from_the_orbit_to_the_wordmark() {
         assert!(near(turn, 0.) && near(scale, header.glyph));
     }
     assert_eq!(letters().count(), LETTER_MIDS.len());
+}
+
+/// The numbers of the prototypes' `lockup(W, 'stack')`.
+#[test]
+fn the_database_name_is_laid_out_as_in_the_prototypes() {
+    for (width, size, first, last, cursor) in [
+        (
+            320.,
+            [280., 75.235],
+            [102.759, 134.666, 36.84, 6.408],
+            [272.027, 283.801, 67.154, 47.237],
+            [285.826, 65.61, 14.174, 2.517],
+        ),
+        (
+            700.,
+            [576.082, 154.791],
+            [232.229, 297.877, 75.795, 13.183],
+            [580.489, 604.712, 138.164, 97.187],
+            [608.878, 134.988, 29.163, 5.178],
+        ),
+    ] {
+        let lockup = Lockup::new(BOTH, width);
+        let ink = |i: usize| {
+            let letter = lockup.letters[i];
+            [letter.left, letter.right, letter.base, letter.top]
+        };
+        let all = [lockup.width, lockup.height].into_iter().zip(size);
+        let all = all.chain(ink(0).into_iter().zip(first));
+        let all = all.chain(ink(16).into_iter().zip(last));
+        for (got, expected) in all.chain(lockup.cursor.into_iter().zip(cursor)) {
+            assert!(near(got, expected), "{width}: {got}, expected {expected}");
+        }
+    }
+    let lockup = Lockup::new(BOTH, 700.);
+    assert!(near(lockup.badge_at[0], 139.354) && near(lockup.badge_scale, 0.619));
+}
+
+#[test]
+fn the_database_name_fits_its_pane_with_its_letters_in_order() {
+    for width in [320., 360., 640., 700., 1268.] {
+        for config in [BOTH, config(true, false), config(false, true)] {
+            let lockup = Lockup::new(config, width);
+            let left = (width - lockup.width) / 2.;
+            let inside = |from: f32, to: f32| from >= left - 0.01 && to <= width - left + 0.01;
+            assert!(left >= 20. - 0.01);
+            if config.show_rose {
+                // The head's ink, from the center of its canvas.
+                let reach = 116. * lockup.badge_scale;
+                let [x, _] = lockup.badge_at;
+                assert!(inside(x - reach, x + reach));
+                assert!(config.show_text_logo || near(x, width / 2.));
+            }
+            if !config.show_text_logo {
+                continue;
+            }
+            let [x, y, w, h] = lockup.cursor;
+            assert!(inside(x, x + w) && y + h <= lockup.height);
+            assert!(lockup.letters[16].right < x);
+            for letter in &lockup.letters {
+                assert!(inside(letter.left, letter.right), "{width}: {letter:?}");
+                assert!(letter.top >= 0. && letter.bottom <= lockup.height);
+            }
+            let (above, below) = lockup.letters.split_at(7);
+            for line in [above, below] {
+                for pair in line.windows(2) {
+                    // Italics lean over the next one's foot, by 14 units.
+                    let lean = if pair[0].word == pair[1].word {
+                        14.
+                    } else {
+                        0.
+                    };
+                    assert!(pair[1].left >= pair[0].right - lean * pair[0].scale);
+                }
+            }
+        }
+    }
 }
 
 struct Stage {

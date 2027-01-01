@@ -1,11 +1,13 @@
-//! The two openings: an empty agent's pair of comets that assemble the
+//! The openings: an empty agent's pair of comets that assemble the
 //! raccoon ([`Intro::Orbit`]) and a new terminal pane's chase inside a
 //! terminal window ([`Intro::Terminal`]). Both end as the plain header: badge on the left,
-//! wordmark on the right, the orbit turning and the cursor pulsing.
+//! wordmark on the right, the orbit turning and the cursor pulsing. The
+//! Database screen's three end as its own name (`name`).
 //!
 //! Every frame is a pure function of the elapsed seconds, so the caller owns
 //! the clock. Approved prototypes: `design/agent-intro/03-eclipse-orbital.html`
-//! and `design/agent-intro/06-travesura-en-la-terminal.html`.
+//! and `design/agent-intro/06-travesura-en-la-terminal.html`, and those of
+//! `design/database-intro/`.
 
 use std::f32::consts::{PI, TAU};
 
@@ -19,19 +21,28 @@ use super::{
 use crate::shared::kisses::noise;
 use crate::shared::ui;
 
+mod cylinder;
+mod join;
+mod name;
 mod pen;
+mod query;
 mod ring;
 mod terminal;
 
+use name::Lockup;
 use pen::{Lids, Pen, moved};
 use ring::{Ring, Spot, spot};
 use terminal::Terminal;
 
-/// How a pane opens: an agent with `Orbit`, a terminal with `Terminal`.
+/// How a pane opens: an agent with `Orbit`, a terminal with `Terminal`, and
+/// the Database screen's connections with one of the others.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Intro {
     Orbit,
     Terminal,
+    Query,
+    Cylinder,
+    Join,
 }
 
 impl Intro {
@@ -50,6 +61,9 @@ impl Intro {
                 let terminal = Terminal::new(config, width);
                 (terminal.width, terminal.bottom())
             }
+            Self::Query => query::size(config, width),
+            Self::Cylinder => cylinder::size(config, width),
+            Self::Join => join::size(config, width),
         }
     }
 
@@ -69,6 +83,9 @@ impl Intro {
         match self {
             Self::Orbit => 2.8,
             Self::Terminal => 3.3,
+            Self::Query => query::DURATION,
+            Self::Cylinder => cylinder::DURATION,
+            Self::Join => join::DURATION,
         }
     }
 }
@@ -103,6 +120,9 @@ impl RenderOnce for Scene {
                 match intro {
                     Intro::Orbit => paint_orbit(&mut pen, config, width, now),
                     Intro::Terminal => terminal::paint(&mut pen, config, width, now),
+                    Intro::Query => query::paint(&mut pen, config, width, now),
+                    Intro::Cylinder => cylinder::paint(&mut pen, config, width, now),
+                    Intro::Join => join::paint(&mut pen, config, width, now),
                 }
             },
         )
