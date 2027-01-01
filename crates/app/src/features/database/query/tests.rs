@@ -905,6 +905,48 @@ fn a_moved_column_takes_its_values_everywhere(cx: &mut TestAppContext) {
     assert_eq!(copied(cx, "database-copy"), own);
 }
 
+/// The events of a click, or of the second one of a double click.
+pub(in crate::features::database) fn press(
+    at: gpui_kit::Point<gpui_kit::Pixels>,
+    button: gpui_kit::MouseButton,
+    click_count: usize,
+) -> [gpui_kit::PlatformInput; 2] {
+    use gpui_kit::{MouseDownEvent, MouseUpEvent, PlatformInput};
+    [
+        PlatformInput::MouseDown(MouseDownEvent {
+            button,
+            position: at,
+            click_count,
+            ..Default::default()
+        }),
+        PlatformInput::MouseUp(MouseUpEvent {
+            button,
+            position: at,
+            click_count,
+            ..Default::default()
+        }),
+    ]
+}
+
+#[gpui_kit::test]
+fn a_header_painted_for_another_result_sorts_nothing(cx: &mut TestAppContext) {
+    let temp = Temp::new();
+    let (view, cx, server, _dialed) = start(cx, &temp);
+    answered(&view, cx, &server);
+    let at = cx.debug_bounds("database-header-2").unwrap().center();
+    // The other result only has one column.
+    cx.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            view.show_result(view.query().id, 1, window, cx);
+        });
+        for event in press(at, gpui_kit::MouseButton::Left, 1) {
+            window.dispatch_event(event, cx);
+        }
+    });
+    cx.run_until_parked();
+    assert_eq!(copied(cx, "database-copy"), "name\nAna\nEva");
+}
+
 #[gpui_kit::test]
 fn a_header_is_still_resized_by_its_edge(cx: &mut TestAppContext) {
     let temp = Temp::new();

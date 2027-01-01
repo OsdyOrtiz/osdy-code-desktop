@@ -1,21 +1,22 @@
 //! The order of a result's grid: its rows sorted by a click on a header, off
 //! the window's thread as in the filter, and its columns once moved.
 
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
+use gentle_core::sql::results::ResultSet;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::table::TableState;
 use gpui_kit::component::{Icon, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use super::super::filter::rearrange;
+use super::super::filter::{Left, rearrange};
 use super::super::view::DatabaseView;
-use super::Grid;
+use super::{Drawn, Grid};
 use crate::shared::i18n::t;
 use crate::shared::ui;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub(super) struct Sort {
     /// The result's.
     column: usize,
@@ -34,6 +35,48 @@ impl Sort {
     }
 }
 
+/// What a grid's rows are filtered and sorted by.
+#[derive(Clone, PartialEq)]
+pub(in super::super) struct Arrangement {
+    text: String,
+    sort: Option<Sort>,
+}
+
+/// What an [`Arrangement`] makes of a result.
+pub(in super::super) struct Arranged {
+    left: Option<Left>,
+    sorted: Option<Arc<Vec<usize>>>,
+}
+
+impl Arrangement {
+    /// Not on the window's thread: it reads all the rows.
+    pub(in super::super) fn of(self, set: &ResultSet) -> Arranged {
+        let Self { text, sort } = self;
+        Arranged {
+            left: (!text.is_empty()).then(|| Left {
+                rows: Arc::new(set.matching(&text)),
+                text,
+            }),
+            sorted: sort.map(|sort| Arc::new(set.sorted(sort.column, sort.descending))),
+        }
+    }
+}
+
+impl Drawn {
+    pub(in super::super) fn arrangement(&self, cx: &App) -> Arrangement {
+        Arrangement {
+            text: self.filter.text(cx),
+            sort: self.grid.read(cx).delegate().sort,
+        }
+    }
+
+    /// Ignore what is being found out of the rows it has.
+    pub(in super::super) fn stop_arranging(&mut self) {
+        self.filter.stop_looking();
+        self.sorting = None;
+    }
+}
+
 impl Grid {
     /// Find out again which rows are seen, and in what order.
     pub(super) fn arrange(&mut self) {
@@ -48,10 +91,11 @@ impl Grid {
         };
     }
 
-    /// Other rows took the place of the result's.
-    pub(in super::super) fn forget_places(&mut self) {
-        self.sorted = None;
-        self.leave(None);
+    /// Put other rows in the place of the result's, already arranged.
+    pub(in super::super) fn replace(&mut self, set: Arc<ResultSet>, arranged: Arranged) {
+        self.set = set;
+        self.sorted = arranged.sorted;
+        self.leave(arranged.left);
     }
 
     /// The header of the result's `column` sorts by it, and says how it is
@@ -64,7 +108,7 @@ impl Grid {
         name: &str,
     ) -> Stateful<Div> {
         const GROUP: &str = "database-column";
-        let view = self.view.clone();
+        let (view, set) = (self.view.clone(), Arc::downgrade(&self.set));
         let sort = self.sort.filter(|sort| sort.column == column);
         let (icon, tone, state) = match sort {
             None => (IconName::ChevronsUpDown, ui::faint(), None),
@@ -91,7 +135,7 @@ impl Grid {
             .aria_label(t("Sort by {column}").replace("{column}", name))
             .when_some(state, |header, state| header.aria_description(state))
             .on_click(move |_, window, cx| {
-                let _ = view.update(cx, |view, cx| view.turn_sort(column, window, cx));
+                let _ = view.update(cx, |view, cx| view.turn_sort(&set, column, window, cx));
             })
     }
 }
@@ -116,8 +160,18 @@ pub(super) fn follow_column(grid: &Entity<TableState<Grid>>, from: usize, to: us
 }
 
 impl DatabaseView {
-    /// A click on the header of the shown result's `column`.
-    fn turn_sort(&mut self, column: usize, window: &mut Window, cx: &mut Context<Self>) {
+    /// A click on the header of the `column` of `set`, if it is the one shown.
+    fn turn_sort(
+        &mut self,
+        set: &Weak<ResultSet>,
+        column: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let grid = self.query().results.grid();
+        if !grid.is_some_and(|grid| grid.read(cx).delegate().is_of(set)) {
+            return;
+        }
         self.leave_cell(true, window, cx);
         let query = self.query();
         let (id, at) = (query.id, query.results.shown);

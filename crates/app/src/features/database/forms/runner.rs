@@ -537,15 +537,19 @@ impl<F: Page> Runner<F> {
             .as_ref()
             .and_then(|reopen| Some(driver?.query(reopen.sql.clone())));
         cx.spawn_in(window, async move |this, cx| {
-            if let Some(reopen) = after_cancel
-                && !left_done(answer, &origin, reopen.sql.clone()).await
-            {
+            if let Some(reopen) = after_cancel {
+                let open = left_done(answer, &origin, reopen.sql.clone()).await;
                 let told = this.update(cx, |this, cx| {
-                    this.closed = Some(reopen.clone());
+                    if !open {
+                        this.closed = Some(reopen.clone());
+                    } else if (this.closed.as_ref()).is_some_and(|left| left.sql == reopen.sql) {
+                        // What an earlier run left closed is that same one.
+                        this.closed = None;
+                    }
                     cx.notify();
                 });
                 // The dialog was closed meanwhile.
-                if told.is_err() {
+                if told.is_err() && !open {
                     warn_closed(&view, &reopen, cx);
                 }
             }
@@ -573,7 +577,8 @@ impl<F: Page> Runner<F> {
             let how = how::<F>(self.written, Some(&finished), &self.said);
             ended(how, finished.elapsed, window, cx);
         }
-        if leaves_closed::<F>(&finished) {
+        let reopens = leaves_closed::<F>(&finished);
+        if reopens {
             self.reopen(
                 self.driver.as_ref(),
                 run.after_cancel,
@@ -588,8 +593,8 @@ impl<F: Page> Runner<F> {
         } else {
             self.left = Some(run.if_stopped);
         }
-        // Failed or stopped, it may have done a part.
-        if !F::SAYS_WRITTEN {
+        // Failed or stopped, it may have done a part. `reopen` tells it itself.
+        if !F::SAYS_WRITTEN && !reopens {
             let _ = (self.view).update(cx, |view, cx| view.explorer_changed(cx));
         }
         self.changed(window, cx);

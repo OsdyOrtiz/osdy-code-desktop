@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use gentle_core::sql::agent::{self, Sample};
 use gentle_core::sql::batches::split;
@@ -20,6 +20,7 @@ use gpui_kit::component::{Disableable as _, Icon, Selectable as _, Sizable as _,
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+pub(super) use self::sort::Arranged;
 use self::sort::{Sort, follow_column};
 use super::agent::Shared;
 use super::driver::{self, Finished};
@@ -111,6 +112,8 @@ pub(super) struct Drawn {
     pub(super) filter: Filter,
     /// Its rows are being sorted. Dropping it ignores the answer.
     sorting: Option<Task<()>>,
+    /// Other rows are about to take the place of its own.
+    pub(super) replacing: Option<Task<()>>,
     pub(super) mode: Mode,
     /// The cell being typed in.
     pub(super) typing: Option<Typing>,
@@ -310,6 +313,16 @@ pub(super) struct Grid {
     view: WeakEntity<DatabaseView>,
 }
 
+/// A row of a result, or a cell of it, as it was painted: what a press there
+/// is for, whatever the grid has in that place by then.
+#[derive(Clone)]
+struct Painted {
+    set: Weak<ResultSet>,
+    row: Row,
+    /// The result's; `None` is the row's number.
+    column: Option<usize>,
+}
+
 /// What a cell shows.
 enum Shown<'a> {
     Value(Option<&'a str>),
@@ -388,6 +401,30 @@ impl Grid {
     /// Where the grid has the result's `column`.
     pub(super) fn view_column(&self, column: usize) -> Option<usize> {
         Some(self.order.iter().position(|at| *at == column)? + 1)
+    }
+
+    fn painted(&self, row: Row, column: Option<usize>) -> Painted {
+        Painted {
+            set: Arc::downgrade(&self.set),
+            row,
+            column,
+        }
+    }
+
+    fn is_of(&self, set: &Weak<ResultSet>) -> bool {
+        Arc::as_ptr(&self.set) == set.as_ptr()
+    }
+
+    /// Where the grid has now what was painted, if it still does.
+    fn place(&self, painted: &Painted) -> Option<(usize, usize)> {
+        if !self.is_of(&painted.set) {
+            return None;
+        }
+        let column = match painted.column {
+            Some(column) => self.view_column(column)?,
+            None => 0,
+        };
+        Some((self.find(painted.row)?, column))
     }
 
     /// The result's rows that are shown.
@@ -480,10 +517,10 @@ impl Grid {
     }
 
     /// A row as text to paste, while the grid has it.
-    fn line(&self, row: Row) -> Option<String> {
-        self.find(row)?;
+    fn line(&self, painted: &Painted) -> Option<String> {
+        self.place(painted)?;
         let mut line = ResultSet::default();
-        let value = |at: &usize| self.current(row, *at).map(str::to_owned);
+        let value = |at: &usize| self.current(painted.row, *at).map(str::to_owned);
         line.push(self.order.iter().map(value).collect());
         Some(line.tsv(0..1, false))
     }
@@ -512,8 +549,9 @@ impl Grid {
         let _ = (self.view).update(cx, |view, cx| view.export(part, format, window, cx));
     }
 
-    fn copy(&self, row: Row, column: usize, cx: &mut App) {
-        if let Some(value) = self.text(row, column) {
+    fn copy(&self, painted: &Painted, cx: &mut App) {
+        let here = self.place(painted).and(painted.column);
+        if let Some(value) = here.and_then(|column| self.text(painted.row, column)) {
             cx.write_to_clipboard(ClipboardItem::new_string(value.to_owned()));
         }
     }
@@ -605,10 +643,18 @@ impl TableDelegate for Grid {
             return div().into_any_element();
         };
         let state = cx.weak_entity();
-        let select = cx.listener(move |table, _: &MouseDownEvent, _, cx| {
-            table.set_selected_cell(row, column, cx);
+        let from = self.data_column(column);
+        let painted = self.painted(at, from);
+        let select = cx.listener({
+            let painted = painted.clone();
+            move |table, _: &MouseDownEvent, _, cx| {
+                if let Some((row, column)) = table.delegate().place(&painted) {
+                    table.set_selected_cell(row, column, cx);
+                }
+            }
         });
-        let Some(from) = self.data_column(column) else {
+        let click = clicked(state.clone(), painted.clone());
+        let Some(from) = from else {
             let mark = self.edits.as_ref().and_then(|edits| mark(edits, at));
             let number = match at {
                 Row::Shown(place) => (place + 1).to_string(),
@@ -617,18 +663,19 @@ impl TableDelegate for Grid {
             let cell = self
                 .cell(column)
                 .text_color(ui::muted())
+                .id(("database-row", row))
                 .debug_selector(move || format!("database-row-{row}"))
                 .map(|cell| match mark {
                     Some((icon, tone)) => cell.child(Icon::new(icon).xsmall().text_color(tone)),
                     None => cell.child(number),
-                });
+                })
+                .on_click(click);
             if self.edits.is_none() {
                 return cell.into_any_element();
             }
             return cell
-                .id(("database-row", row))
                 .on_mouse_down(MouseButton::Right, select)
-                .context_menu(move |menu, _, cx| row_menu(menu, &state, row, None, cx))
+                .context_menu(move |menu, _, cx| row_menu(menu, &state, &painted, cx))
                 .into_any_element();
         };
         if let Some((_, _, input)) = (self.edits.as_ref())
@@ -687,10 +734,11 @@ impl TableDelegate for Grid {
             })
             .when(wrong, |cell| cell.border_1().border_color(ui::danger()))
             .child(div().truncate().child(text))
+            .on_click(click)
             .on_mouse_down(MouseButton::Right, select)
             .context_menu(move |menu, _, cx| {
-                let menu = cell_menu(menu, state.clone(), at, from);
-                row_menu(menu, &state, row, Some(from), cx)
+                let menu = cell_menu(menu, state.clone(), &painted);
+                row_menu(menu, &state, &painted, cx)
             })
             .into_any_element()
     }
@@ -744,11 +792,33 @@ impl TableDelegate for Grid {
 
 type Menu = gpui_kit::component::menu::PopupMenu;
 
-/// Of a row, whatever place it has when something is chosen, and the result's
-/// column.
-fn cell_menu(menu: Menu, state: WeakEntity<TableState<Grid>>, row: Row, column: usize) -> Menu {
-    let item = |label: &'static str, act: fn(&Grid, Row, usize, &mut Window, &mut App)| {
-        let state = state.clone();
+/// A click selects the cell, and another on the same one opens it. In place of
+/// the kit's own, which go by the place.
+fn clicked(
+    state: WeakEntity<TableState<Grid>>,
+    painted: Painted,
+) -> impl Fn(&ClickEvent, &mut Window, &mut App) {
+    move |event, window, cx| {
+        cx.stop_propagation();
+        let opens = state.update(cx, |table, cx| {
+            let place = table.delegate().place(&painted)?;
+            let again = event.click_count() == 2 && table.selected_cell() == Some(place);
+            table.set_selected_cell(place.0, place.1, cx);
+            again.then(|| table.delegate().view.clone())
+        });
+        if let (Ok(Some(view)), Some(column)) = (opens, painted.column) {
+            let _ = view.update(cx, |view, cx| {
+                if view.has(&painted, cx) {
+                    view.open_cell(painted.row, column, None, window, cx);
+                }
+            });
+        }
+    }
+}
+
+fn cell_menu(menu: Menu, state: WeakEntity<TableState<Grid>>, painted: &Painted) -> Menu {
+    let item = |label: &'static str, act: fn(&Grid, &Painted, &mut Window, &mut App)| {
+        let (state, painted) = (state.clone(), painted.clone());
         PopupMenuItem::new(t(label)).on_click(move |_, window, cx| {
             if let Some(state) = state.upgrade() {
                 // The entity can't be read while `act` changes the app.
@@ -765,53 +835,52 @@ fn cell_menu(menu: Menu, state: WeakEntity<TableState<Grid>>, row: Row, column: 
                     edits: grid.edits.clone(),
                     view: grid.view.clone(),
                 };
-                act(&grid, row, column, window, cx);
+                act(&grid, &painted, window, cx);
             }
         })
     };
-    menu.item(item("Copy value", |grid, row, column, _, cx| {
-        grid.copy(row, column, cx)
+    menu.item(item("Copy value", |grid, painted, _, cx| {
+        grid.copy(painted, cx)
     }))
-    .item(item("Copy row", |grid, row, _, _, cx| {
-        if let Some(text) = grid.line(row) {
+    .item(item("Copy row", |grid, painted, _, cx| {
+        if let Some(text) = grid.line(painted) {
             cx.write_to_clipboard(ClipboardItem::new_string(text));
         }
     }))
-    .item(item("Copy all with headers", |grid, _, _, _, cx| {
+    .item(item("Copy all with headers", |grid, _, _, cx| {
         let part = grid.seen();
         let _ = grid.view.update(cx, |view, cx| view.copy_all(part, cx));
     }))
     .separator()
-    .item(item("Export CSV…", |grid, _, _, window, cx| {
+    .item(item("Export CSV…", |grid, _, window, cx| {
         grid.export(Format::Csv, window, cx);
     }))
-    .item(item("Export Excel…", |grid, _, _, window, cx| {
+    .item(item("Export Excel…", |grid, _, window, cx| {
         grid.export(Format::Excel, window, cx);
     }))
 }
 
 /// What a menu adds while the rows can be changed, for a cell or only for its
 /// row.
-fn row_menu(
-    menu: Menu,
-    state: &WeakEntity<TableState<Grid>>,
-    at: usize,
-    column: Option<usize>,
-    cx: &App,
-) -> Menu {
+fn row_menu(menu: Menu, state: &WeakEntity<TableState<Grid>>, painted: &Painted, cx: &App) -> Menu {
     type Act = Box<dyn Fn(&mut DatabaseView, &mut Window, &mut Context<DatabaseView>)>;
     let Some(state) = state.upgrade() else {
         return menu;
     };
     let grid = state.read(cx).delegate();
-    let (Some(edits), Some(row)) = (&grid.edits, grid.row(at)) else {
+    let (Some(edits), Some(_)) = (&grid.edits, grid.place(painted)) else {
         return menu;
     };
+    let (row, column) = (painted.row, painted.column);
     let view = &grid.view;
     let item = |label: &'static str, act: Act| {
-        let view = view.clone();
+        let (view, painted) = (view.clone(), painted.clone());
         PopupMenuItem::new(t(label)).on_click(move |_, window, cx| {
-            let _ = view.update(cx, |view, cx| act(view, window, cx));
+            let _ = view.update(cx, |view, cx| {
+                if view.has(&painted, cx) {
+                    act(view, window, cx);
+                }
+            });
         })
     };
     let deleted = edits.changes.is_deleted(row);
@@ -934,28 +1003,28 @@ impl DatabaseView {
                     .col_selectable(false)
             });
             let filter = Filter::new(id, at, window, cx);
-            let events =
-                cx.subscribe_in(&grid, window, |this, grid, event, window, cx| match event {
-                    TableEvent::DoubleClickedCell(at, column) => {
-                        let grid = grid.read(cx).delegate();
-                        let cell = (grid.row(*at), grid.data_column(*column));
-                        if let (Some(row), Some(column)) = cell {
-                            this.open_cell(row, column, None, window, cx);
-                        }
-                    }
-                    TableEvent::MoveColumn(from, to) => follow_column(grid, *from, *to, cx),
-                    _ => {}
-                });
+            let events = cx.subscribe(&grid, |_, grid, event, cx| {
+                if let TableEvent::MoveColumn(from, to) = event {
+                    follow_column(&grid, *from, *to, cx);
+                }
+            });
             Drawn {
                 grid,
                 filter,
                 sorting: None,
+                replacing: None,
                 mode: Mode::Off,
                 typing: None,
                 _events: events,
             }
         });
         cx.notify();
+    }
+
+    /// Whether the shown grid still has what was painted.
+    fn has(&self, painted: &Painted, cx: &App) -> bool {
+        let grid = self.query().results.grid();
+        grid.is_some_and(|grid| grid.read(cx).delegate().place(painted).is_some())
     }
 
     fn copy_cell(&mut self, _: &CopyCell, _: &mut Window, cx: &mut Context<Self>) {
@@ -967,8 +1036,8 @@ impl DatabaseView {
                 return;
             };
             let grid = grid.delegate();
-            if let (Some(row), Some(column)) = (grid.row(row), grid.data_column(column)) {
-                grid.copy(row, column, cx);
+            if let Some(row) = grid.row(row) {
+                grid.copy(&grid.painted(row, grid.data_column(column)), cx);
             }
         });
     }

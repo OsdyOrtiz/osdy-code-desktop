@@ -349,7 +349,7 @@ BEGIN CATCH
     THROW;
 END CATCH;",
                 ident(database),
-                reopen_script(database, "    ")
+                reopen_script(database, CLOSED, "    ")
             )
         } else if self.offline {
             detach
@@ -368,7 +368,8 @@ END CATCH;",
     /// What to run if it didn't end well: a cancel skips the script's `CATCH`,
     /// and what that one does may have failed.
     pub fn after_cancel(&self) -> Option<String> {
-        self.closes().then(|| reopen_script(&self.database, ""))
+        self.closes()
+            .then(|| reopen_script(&self.database, CLOSED, ""))
     }
 }
 
@@ -939,7 +940,7 @@ ALTER DATABASE {target} SET SINGLE_USER WITH ROLLBACK IMMEDIATE;
 {restore}
 -- Restored or not. No TRY/CATCH: it would keep only the last error, not the cause.
 {}",
-                reopen_script(&self.target, "")
+                reopen_script(&self.target, "", "")
             ),
         ))
     }
@@ -947,14 +948,19 @@ ALTER DATABASE {target} SET SINGLE_USER WITH ROLLBACK IMMEDIATE;
     /// What to run after cancelling a restore that closed the connections: the
     /// cancel also skipped the script's own last statement.
     pub fn after_cancel(&self) -> Option<String> {
-        (self.replace && self.close_connections).then(|| reopen_script(&self.target, ""))
+        (self.replace && self.close_connections).then(|| reopen_script(&self.target, "", ""))
     }
 }
 
-/// Each of its lines after `indent`: a name may have lines of its own.
-fn reopen_script(database: &str, indent: &str) -> String {
+/// One that only some logins may enter, or already open again, isn't what a
+/// detach left closed.
+const CLOSED: &str = " AND user_access_desc = N'SINGLE_USER'";
+
+/// Only while the database is `also` so. Each of its lines after `indent`: a
+/// name may have lines of its own.
+fn reopen_script(database: &str, also: &str, indent: &str) -> String {
     format!(
-        "{indent}IF EXISTS (SELECT 1 FROM sys.databases WHERE name = {} AND state_desc = N'ONLINE')
+        "{indent}IF EXISTS (SELECT 1 FROM sys.databases WHERE name = {} AND state_desc = N'ONLINE'{also})
 {indent}    ALTER DATABASE {} SET MULTI_USER;",
         literal(database),
         ident(database)
@@ -2280,7 +2286,7 @@ BEGIN TRY
 END TRY
 BEGIN CATCH
     -- A failed detach leaves it closed to everyone else: open it again, and tell why it failed.
-    IF EXISTS (SELECT 1 FROM sys.databases WHERE name = N'It''s]\nGO' AND state_desc = N'ONLINE')
+    IF EXISTS (SELECT 1 FROM sys.databases WHERE name = N'It''s]\nGO' AND state_desc = N'ONLINE' AND user_access_desc = N'SINGLE_USER')
         ALTER DATABASE [It's]]\nGO] SET MULTI_USER;
     THROW;
 END CATCH;"
@@ -2288,7 +2294,7 @@ END CATCH;"
         // A cancel skips the CATCH.
         assert_eq!(
             closing.after_cancel().unwrap(),
-            "IF EXISTS (SELECT 1 FROM sys.databases WHERE name = N'It''s]\nGO' AND state_desc = N'ONLINE')
+            "IF EXISTS (SELECT 1 FROM sys.databases WHERE name = N'It''s]\nGO' AND state_desc = N'ONLINE' AND user_access_desc = N'SINGLE_USER')
     ALTER DATABASE [It's]]\nGO] SET MULTI_USER;"
         );
         // Whatever it was asked: there is nobody to cut off.

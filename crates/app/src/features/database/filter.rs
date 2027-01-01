@@ -75,6 +75,16 @@ impl Filter {
         }
     }
 
+    /// What it looks for.
+    pub(super) fn text(&self, cx: &App) -> String {
+        self.field.read(cx).value().trim().to_owned()
+    }
+
+    /// Ignore what it is finding.
+    pub(super) fn stop_looking(&mut self) {
+        self.looking = None;
+    }
+
     pub(super) fn sync_language(&mut self, window: &mut Window, cx: &mut App) {
         let seen = &mut self.hint_language;
         sync_placeholder(&self.field, HINT, seen, window, cx);
@@ -102,11 +112,11 @@ impl DatabaseView {
             return;
         };
         let (grid, filter) = (drawn.grid.clone(), &mut drawn.filter);
-        let text = filter.field.read(cx).value().trim().to_owned();
+        let text = filter.text(cx);
         filter.changes += 1;
         cx.notify();
         if text.is_empty() {
-            filter.looking = None;
+            filter.stop_looking();
             return rearrange(&grid, cx, |grid| grid.leave(None));
         }
         let set = grid.read(cx).delegate().part().set;

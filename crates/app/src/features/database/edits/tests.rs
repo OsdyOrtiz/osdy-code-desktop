@@ -7,10 +7,15 @@ use gentle_core::sql::results::ResultSet;
 use gentle_core::sql::rows::WRITTEN;
 use gpui_kit::component::WindowExt as _;
 // Not a glob: GPUI exports a `test` attribute that would shadow `#[test]`.
-use gpui_kit::{Entity, Modifiers, MouseButton, TestAppContext, VisualTestContext};
+use gpui_kit::{
+    Entity, Modifiers, MouseButton, MouseMoveEvent, Pixels, PlatformInput, Point, TestAppContext,
+    VisualTestContext, point, px,
+};
 
 use crate::features::database::driver::{Asked, Event, Message, OnError, Session};
-use crate::features::database::query::tests::{Dialed, drag_header, ended, key, lost, start};
+use crate::features::database::query::tests::{
+    Dialed, drag_header, ended, key, lost, press as click_events, start,
+};
 use crate::features::database::tests::{
     Server, Temp, asks, click, disconnect, error, finished, run, session, write,
 };
@@ -765,6 +770,253 @@ fn what_is_typed_goes_to_its_column_once_moved_and_sorted(cx: &mut TestAppContex
     ];
     reply(&mut own, cx, "SELECT", Ok(result(new)));
     assert_eq!(names(cx), ["Nora", "Eva", "Aarón"]);
+}
+
+/// What lands after the grid is painted and before the press.
+#[derive(Clone, Copy, Debug)]
+enum Lands {
+    Sort,
+    Filter,
+    Move,
+}
+
+/// The center of something drawn.
+fn center(cx: &mut VisualTestContext, selector: &'static str) -> Point<Pixels> {
+    cx.debug_bounds(selector).unwrap().center()
+}
+
+/// Press `over` as it is painted, once `lands` already changed what the grid
+/// has there, in one go: nothing is painted in between.
+fn press_late(
+    view: &Entity<DatabaseView>,
+    cx: &mut VisualTestContext,
+    lands: Lands,
+    over: &'static str,
+    button: MouseButton,
+    clicks: usize,
+) {
+    let at = center(cx, over);
+    let (name, last) = (
+        center(cx, "database-header-2"),
+        center(cx, "database-header-4"),
+    );
+    cx.update(|window, cx| {
+        let mut send = |event| {
+            window.dispatch_event(event, cx);
+        };
+        match lands {
+            // The third click: the result's own order, at once.
+            Lands::Sort => click_events(name, MouseButton::Left, 1)
+                .into_iter()
+                .for_each(&mut send),
+            Lands::Move => {
+                let [down, _] = click_events(name, MouseButton::Left, 1);
+                let end = last + point(px(6.), px(0.));
+                let [_, up] = click_events(end, MouseButton::Left, 1);
+                let to = |position| {
+                    PlatformInput::MouseMove(MouseMoveEvent {
+                        position,
+                        pressed_button: Some(MouseButton::Left),
+                        ..Default::default()
+                    })
+                };
+                let near = name + point(px(6.), px(0.));
+                for event in [down, to(near), to(end), to(end), up] {
+                    send(event);
+                }
+            }
+            Lands::Filter => view.update(cx, |view, cx| {
+                let results = &view.query().results;
+                let (id, at) = (view.query().id, results.shown);
+                let field = results.filter_field().unwrap();
+                field.update(cx, |field, cx| field.set_value("", window, cx));
+                view.look_for_rows(id, at, cx);
+            }),
+        }
+        for count in 1..=clicks {
+            for event in click_events(at, button, count) {
+                window.dispatch_event(event, cx);
+            }
+        }
+    });
+    cx.run_until_parked();
+}
+
+/// What is pressed is the row and the column that were painted there.
+#[gpui_kit::test]
+fn a_press_is_for_what_was_painted_whatever_the_grid_has_by_then(cx: &mut TestAppContext) {
+    use MouseButton::{Left, Right};
+    let temp = Temp::new();
+    let (view, cx, mut server, dialed) = start(cx, &temp);
+    let set_null = "down down down down down down down enter";
+    let cell = "database-cell-0-2";
+    let row = "database-row-0";
+    let luis = "WHERE [id] = 3";
+    let (sort, filter, moved) = (Lands::Sort, Lands::Filter, Lands::Move);
+    // The pressed row is Luis's, painted first; Ana's has its place by then.
+    let cases = [
+        (sort, cell, Right, 1, set_null, "", "= NULL WHERE [id] = 3"),
+        (sort, cell, Right, 1, "up enter", "", "DELETE"),
+        (sort, row, Right, 1, "down enter", "", "DELETE"),
+        (sort, cell, Left, 1, "", "Zoe", "= N'Zoe' WHERE [id] = 3"),
+        (sort, cell, Left, 2, "", " X", "= N'Luis X' WHERE [id] = 3"),
+        (sort, row, Left, 1, "delete", "", "DELETE"),
+        (filter, cell, Right, 1, set_null, "", "= NULL WHERE"),
+        (filter, row, Right, 1, "down enter", "", "DELETE"),
+        (filter, cell, Left, 2, "", " X", "= N'Luis X' WHERE"),
+        (
+            moved,
+            cell,
+            Left,
+            2,
+            "",
+            " X",
+            "SET [nombre] = N'Luis X' WHERE",
+        ),
+        (
+            moved,
+            cell,
+            Right,
+            1,
+            set_null,
+            "",
+            "SET [nombre] = NULL WHERE",
+        ),
+    ];
+    for (lands, over, button, clicks, keys, text, expected) in cases {
+        let case = format!("{lands:?} {over} {button:?} {clicks} {keys}{text}");
+        ran(&view, cx, &mut server, SELECT);
+        editing(&view, cx, &dialed);
+        match lands {
+            Lands::Filter => {
+                click(cx, "database-filter");
+                cx.simulate_input("luis");
+                cx.executor()
+                    .advance_clock(std::time::Duration::from_millis(500));
+                cx.run_until_parked();
+            }
+            // By name, down: Luis, Ana, NULL.
+            Lands::Sort | Lands::Move => {
+                click(cx, "database-header-2");
+                click(cx, "database-header-2");
+            }
+        }
+        assert_eq!(grid(&view, cx)[0][1], "Luis", "{case}");
+        press_late(&view, cx, lands, over, button, clicks);
+        if !keys.is_empty() {
+            press(cx, keys);
+        }
+        if !text.is_empty() {
+            cx.simulate_input(text);
+            press(cx, "enter");
+        }
+        assert_eq!(pending(&view, cx), 1, "{case}");
+        let mut own = review(cx, &dialed);
+        click(cx, "database-form-run");
+        let script = sent(&mut own);
+        let flat = script.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(flat.contains(expected), "{case}: {script}");
+        assert!(
+            flat.contains(luis) || expected == "DELETE",
+            "{case}: {script}"
+        );
+        assert!(flat.contains("[id] = 3"), "{case}: {script}");
+        for other in ["[id] = 1", "[id] = 2"] {
+            assert!(!flat.contains(other), "{case}: {script}");
+        }
+        own.answer(cx, [Event::Message(error(0)), finished(true)]);
+        click(cx, "database-form-close");
+        click(cx, "database-edit-discard");
+    }
+
+    // Undoing a cell, and a row.
+    for (over, keys) in [(cell, "up up up enter"), (row, "down down enter")] {
+        ran(&view, cx, &mut server, SELECT);
+        editing(&view, cx, &dialed);
+        type_over(cx, "database-cell-0-2", "Eva");
+        type_over(cx, "database-cell-2-2", "Leo");
+        click(cx, "database-header-2");
+        click(cx, "database-header-2");
+        press_late(&view, cx, Lands::Sort, over, Right, 1);
+        press(cx, keys);
+        let names: Vec<_> = grid(&view, cx).iter().map(|row| row[1].clone()).collect();
+        assert_eq!(names, ["Eva", "NULL", "Luis"], "{over}");
+        click(cx, "database-edit-discard");
+    }
+}
+
+/// A menu opened on a row that isn't there any more, as other rows took their
+/// place.
+#[gpui_kit::test]
+fn a_menu_of_rows_read_before_does_nothing_to_the_new_ones(cx: &mut TestAppContext) {
+    let temp = Temp::new();
+    let (view, cx, mut server, dialed) = start(cx, &temp);
+    for (over, keys) in [
+        ("database-cell-0-2", "up enter"),
+        ("database-cell-0-2", "down enter"),
+        ("database-row-0", "down enter"),
+    ] {
+        ran(&view, cx, &mut server, SELECT);
+        editing(&view, cx, &dialed);
+        type_over(cx, "database-cell-0-2", "Eva");
+        let mut own = review(cx, &dialed);
+        click(cx, "database-form-run");
+        sent(&mut own);
+        own.answer(cx, [Event::Affected(1), written(), finished(false)]);
+        reply(&mut own, cx, "SELECT", Err(error(0)));
+        cx.executor()
+            .advance_clock(std::time::Duration::from_secs(1));
+        cx.run_until_parked();
+        if asks(cx) {
+            click(cx, "database-form-close");
+        }
+        click(cx, "database-edit-refresh");
+        let (_, mut own) = opened(&dialed);
+        cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string("before".into()));
+        let at = center(cx, over);
+        cx.simulate_mouse_down(at, MouseButton::Right, Modifiers::none());
+        cx.simulate_mouse_up(at, MouseButton::Right, Modifiers::none());
+        cx.run_until_parked();
+        own.answer(cx, [on("ventas")]);
+        let new: Values = &[&[Some("9"), Some("Otra"), Some("0"), Some("1")]];
+        reply(&mut own, cx, SELECT, Ok(result(new)));
+        press(cx, keys);
+        assert_eq!(pending(&view, cx), 0, "{over} {keys}");
+        assert_eq!(grid(&view, cx), [["9", "Otra", "0", "1"]]);
+        let copied = cx.read_from_clipboard().and_then(|item| item.text());
+        assert_eq!(copied.as_deref(), Some("before"));
+    }
+}
+
+#[gpui_kit::test]
+fn rows_read_again_come_filtered_and_sorted_at_once(cx: &mut TestAppContext) {
+    let temp = Temp::new();
+    let (view, cx, mut server, dialed) = start(cx, &temp);
+    ran(&view, cx, &mut server, SELECT);
+    editing(&view, cx, &dialed);
+    type_over(cx, "database-cell-0-2", "Eva");
+    click(cx, "database-header-1");
+    click(cx, "database-header-1");
+    click(cx, "database-filter");
+    cx.simulate_input("a");
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(500));
+    cx.run_until_parked();
+    let mut own = review(cx, &dialed);
+    click(cx, "database-form-run");
+    sent(&mut own);
+    own.answer(cx, [Event::Affected(1), written(), finished(false)]);
+    let new: Values = &[
+        &[Some("1"), Some("Eva"), Some("0"), Some("10")],
+        &[Some("2"), Some("Luis"), Some("0"), Some("20")],
+        &[Some("3"), Some("Ana"), Some("0"), Some("30")],
+    ];
+    reply(&mut own, cx, "SELECT", Ok(result(new)));
+    // No time went by.
+    assert_eq!(
+        grid(&view, cx),
+        [["3", "Ana", "0", "30"], ["1", "Eva", "0", "10"]]
+    );
 }
 
 #[gpui_kit::test]

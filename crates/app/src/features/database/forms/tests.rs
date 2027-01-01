@@ -640,6 +640,36 @@ fn a_detach_that_fails_gives_the_database_back_and_a_good_one_does_not(cx: &mut 
 }
 
 #[gpui_kit::test]
+fn a_database_given_back_later_is_not_told_as_closed(cx: &mut TestAppContext) {
+    let temp = Temp::new();
+    let (view, (_server, mut explorer), opened, cx) = pane(cx, &temp, false);
+    let mut asked = |cx: &mut VisualTestContext| {
+        cx.run_until_parked();
+        std::iter::from_fn(|| explorer.sent.next()).count()
+    };
+    let mut form = detaching_closed(&view, &opened, cx);
+    form.say(cx, finished(true));
+    let Some(Asked::Query(_, reply)) = form.sent.next() else {
+        panic!("nobody gave it back");
+    };
+    let denied = super::super::tests::error(0);
+    reply.try_send(Err(denied)).unwrap();
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("database-form-closed").is_some());
+    asked(cx);
+
+    // Fails again, and now it can be given back.
+    click(cx, "database-form-run");
+    assert!(form.ran().is_some());
+    form.say(cx, finished(true));
+    assert_eq!(asked(cx), 0, "read before the database was given back");
+    assert!(cx.debug_bounds("database-form-closed").is_some());
+    reopens(&mut form);
+    assert!(asked(cx) > 0);
+    assert!(cx.debug_bounds("database-form-closed").is_none());
+}
+
+#[gpui_kit::test]
 fn a_closed_forms_detach_that_fails_gives_the_database_back_too(cx: &mut TestAppContext) {
     let temp = Temp::new();
     let (view, _open, opened, cx) = pane(cx, &temp, false);
