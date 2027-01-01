@@ -174,7 +174,9 @@ pub(super) fn is_weak(kind: Kind, text: &str) -> bool {
         Kind::Person => {
             let words = name_words(text);
             let last = words.iter().filter(|word| is_known(word)).count();
-            last >= 2 || words.first().is_some_and(|word| KNOWN_FIRST.contains(word))
+            last >= 2
+                || words.first().is_some_and(|word| KNOWN_FIRST.contains(word))
+                || names_someone(text)
         }
         Kind::Address => {
             let plain = plain(text);
@@ -208,6 +210,41 @@ pub(super) fn is_weak(kind: Kind, text: &str) -> bool {
         }
         Kind::Identity => digits(text).is_some_and(|digits| (9..=14).contains(&digits.len())),
         _ => false,
+    }
+}
+
+/// A given name and another name after it, anywhere in a text.
+fn names_someone(text: &str) -> bool {
+    let plain = plain(text);
+    let words = plain.split(|c: char| !c.is_alphabetic());
+    let words: Vec<_> = words.filter(|word| !word.is_empty()).collect();
+    let pairs = words.windows(2);
+    pairs
+        .into_iter()
+        .any(|pair| KNOWN_FIRST.contains(pair[0]) && is_known(pair[1]))
+}
+
+/// Letters that aren't Latin: no name in them is in the lists.
+pub(super) fn is_other_script(text: &str) -> bool {
+    let latin = |c: char| {
+        matches!(c, '\0'..='\u{2ff}' | '\u{1e00}'..='\u{1eff}' | '\u{2c60}'..='\u{2c7f}'
+            | '\u{a720}'..='\u{a7ff}' | '\u{fb00}'..='\u{fb06}' | '\u{ff21}'..='\u{ff5a}')
+            || "µμªºⁿΩÅ".contains(c)
+    };
+    text.chars().any(|c| c.is_alphabetic() && !latin(c))
+}
+
+/// How many of the dates could be of a person's birth, when most of them are
+/// old and of several years; 0 when they don't look like it.
+pub(super) fn births(dates: &[&str], year: u32) -> usize {
+    let years = dates.iter().filter_map(|date| date.get(..4)?.parse().ok());
+    let aged = |of: &u32| (15..=110).contains(&year.saturating_sub(*of)) && *of != 1900;
+    let years: Vec<u32> = years.filter(aged).collect();
+    let different: HashSet<_> = years.iter().collect();
+    if different.len() >= 3 && years.len() * 10 >= dates.len() * 8 {
+        years.len()
+    } else {
+        0
     }
 }
 

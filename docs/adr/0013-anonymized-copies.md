@@ -40,12 +40,14 @@ The equivalences (real value → invented value) live in `osdy_anon`, so they ho
 2. **Classify** with a sample. The person decides every column.
 3. **Prepare**: build the equivalences, then look for everything that would fail or leak. Nothing of the new database exists yet, so a finding costs nothing: its column goes back to "Sin decidir" with its reason.
 4. **Review**: what is changed, what isn't copied, the findings, the space, the script.
-5. **Create** the new database, closed to others and marked as unfinished.
+5. Read the structure again: if it isn't the one that was decided, stop. **Create** the new database, closed to others and marked, and see that it has nothing: it starts as a copy of `model`.
 6. Schemas, types, sequences, the functions that tables use, and the tables, each with its clustered index only.
 7. **Fill**: one `INSERT … SELECT` per table.
 8. Other keys and indexes, then checks and foreign keys, then views, procedures, functions and triggers.
 9. **Check** in the new database.
-10. Drop the temporary ones, after proving which they are. Open the new one to everyone and remove its mark.
+10. Drop the temporary ones, after proving which they are, and see that they are gone. Only then open the new one to everyone and remove its mark.
+
+The types keep this order (`script::{Ready, Copy, Checked}`): each is only given by the step before, with what all of its batches answered. Only the creation of a module may fail without stopping the run.
 
 Step 8 comes after the data so triggers don't fire, no order of the tables has to satisfy the foreign keys, and the indexes are built once.
 
@@ -58,7 +60,7 @@ Step 8 comes after the data so triggers don't fire, no order of the tables has t
 - `table_script::Parts` gives the clustered key or index apart from the other keys and indexes. Today `PRIMARY KEY` and `UNIQUE` go inside `CREATE TABLE`.
 - `dump::structure` takes `Dump`'s order and its scripts, and gives batches and data instead of a file: what goes before the rows, each table with its columns, and what goes after.
 
-What uses something that isn't copied goes the same way: before the rows it is absent and listed (a table whose default calls a function that isn't there), and after them it is tried and listed. A trigger of the database is created off and turned on at the very end, or it would run with what comes after it.
+What uses something that isn't copied goes the same way: before the rows it is absent and listed (a table whose default calls a function that isn't there), and after them it is tried and listed. Triggers, of tables and of the database, come over **off and stay so**: what they do is for the original, and the person turns on the ones they want.
 
 | Rejected | Why |
 | --- | --- |
@@ -72,14 +74,16 @@ What uses something that isn't copied goes the same way: before the rows it is a
 
 | Thing | In the new database |
 | --- | --- |
-| Identity | Values kept with `IDENTITY_INSERT`, then `DBCC CHECKIDENT (…, RESEED, last_value)` when `sys.identity_columns.last_value` isn't `NULL` [E13] |
+| Identity | Values kept with `IDENTITY_INSERT`, then `DBCC CHECKIDENT (…, RESEED, …)` from the last one **written**: the source's own says how many were deleted |
+| Tables with nothing to insert (only `rowversion` or computed) | As many rows, written by the server (`MERGE … INSERT DEFAULT VALUES`) |
 | `rowversion` | Made again by the server. A `binary(8)` elsewhere that saved one no longer matches: listed |
 | Computed columns | Never inserted. The server computes them from the changed values |
 | Sequences | From their current value, as the generator writes them today |
 | Alias types | Copied |
 | Table types | The generator doesn't write them. They and the modules that use them: listed |
-| Synonyms, and modules naming another database or server | Copied and listed: on this server they may point to a database that exists |
-| Checks, defaults, filters of indexes, computed definitions, modules | Copied as they are. Their string literals are compared with the real values (section 4) |
+| What reaches out: synonyms, names of 3 or 4 parts, `OPENROWSET`, `OPENQUERY`, `OPENDATASOURCE`, `BULK INSERT`, `EXEC` of a text, `sp_executesql`, `xp_…` | **Left out and listed**; the person can include each. They may read or write the original. What the tables use and is left out takes its tables with it, also listed |
+| Triggers | Copied, off, and listed |
+| Checks, defaults, filters of indexes, computed definitions, modules | Copied as they are. Their texts, long numbers and comments are compared with the real values (section 4) |
 | Sparse, compression, filegroups, partitions, `NOT FOR REPLICATION` | The table is copied plain and whole. Listed. A table with a column set or over 1,024 columns can't be created: see "Not supported" |
 | Columnstore, XML, spatial, full-text and hash indexes, indexes of views | Not created, listed |
 | Temporal | The current table, as an ordinary one, its period as two `datetime2`. The history table isn't copied: it repeats personal data. Listed |
@@ -172,9 +176,10 @@ Money is converted with style 2. `CONVERT` cuts without a word, so a column whos
 | --- | --- |
 | `NULL`, empty, only spaces | Stay as they are. They aren't a person's, and `NULL` has a meaning |
 | Trailing spaces, `char(20)` and `varchar(20)` | The same: `=` ignores them, `BIN2` included [E3] |
-| `0801-1985-02341` and `0801198502341` | The same number: `canon` has only letters and digits. Each keeps its own separators |
+| `0801-1985-02341` and `0801198502341` | The same number: `canon` is what is left without the signs of ASCII. Each keeps its own separators |
 | varchar `'001'` and int `1` | The same number: leading zeros go out of `canon` and are put back. The first digit drawn is never 0. So `'001'` → `'007'` and `1` → `7`, and a join by either still works |
 | `ana@x.hn` and `ANA@X.HN` | The same where the collation says so |
+| `Á-1` and `A-1`, where the collation says so | The same, numbers and phones too: a foreign key takes them for one |
 | Two collations in one kind | `canon` uses the least sensitive of its columns' (`COLLATIONPROPERTY(…, 'ComparisonStyle')`). Columns tied by a foreign key always have the same one [K] |
 | A unique column that tells `ABC` from `abc` | Letters keep their case, so numbers stay unique. For the other kinds the uniqueness check below finds it |
 
@@ -189,20 +194,20 @@ There is **one list per kind for the whole database**, not per table. So columns
 1. `canon`, `zeros` and `pattern`, by characters.
 2. Per pattern, the space is `S = 9 · 10^(d−1)` if all are digits, and `26^letters · 10^digits` otherwise, or what fits under `cap`. `u` is how many different ones there are.
 3. **If `4u ≤ S`**, draw. Each round draws for those that lack one and throws away those that equal a real number, another drawn one, or pass `cap`. At least half of the draws are good, so 60 rounds are more than enough. If any is left, the run stops here, before the new database.
-4. **If `4u > S`** there aren't enough numbers, as with codes of 3 digits. The same codes are **dealt**: in a random order, each takes the next one's, among the ones with the same `cap`. One alone has nobody to change with, and the run stops here. They stay unique and in format, and none keeps its own. But they are codes that exist, so for these the app **can't** say that no original is left. The detail and Review say how many.
+4. **If `4u > S`** there aren't enough numbers, as with codes of 3 digits. The same codes are **dealt**: in a random order, each takes the next one's, among the ones with the same `cap`. One alone has nobody to change with, and the run stops here. They stay unique and in format, and none keeps its own. But they are codes that exist, so for these the app **can't** say that no original is left. How many were dealt, how many stay and how many can be repeated is counted for each column before creating, and the person accepts it.
 5. Put back zeros, separators and the case of letters.
 
 An `int` of 10 digits can't pass 2,147,483,647: for a capped number as long as its cap, the first digit is drawn from 1 to the cap's first.
 
 - Any integer, `decimal`, `money` or text column can take it. In an amount the sign, the point and the count of digits stay, so the **order of magnitude stays**: a salary of 31,750 is still of five figures. Said in the detail. `float` and `real` don't take it.
-- Letters outside A–Z (`Ñ`) stay. Only zeros and signs (`000`, `-`) are nobody's and stay. Another value with nothing to change, or with control characters, returns its column to undecided: `draw` ends with an error if any value has no invented one or kept its own.
+- A letter of any alphabet changes for one of A to Z: `Ñ-123` could tell who it is. So does any other character that isn't a sign of ASCII. Only zeros and signs (`000`, `-`) are nobody's and stay: `draw` ends with an error if any value has no invented one or kept its own.
 - **Check digits aren't valid** (cards, IBAN, national documents with one), nor are the year or the town inside an identity number. An application that validates them will refuse them. The person asked for the format, not the algorithm. In exchange nearly none is someone's real number.
 
 ### Rule: phone with the same format
 
 As numbers, in its own list, with three differences:
 
-- A known country code after `+` (`502` to `507`, `1`, `52`, `34`) stays and isn't in `canon`, so `+504 9987-1204` and `9987-1204` are the same phone. So is `(504) 9987-1204`, when what follows is a whole number of that country: with fewer digits, what is in parentheses may be a city's. Without the `+` or the parentheses, `504 9987-1204` is another number.
+- A known country code after `+` (`502` to `507`, `1`, `52`, `34`) stays and isn't in `canon`, so `+504 9987-1204` and `9987-1204` are the same phone. So is `(504) 9987-1204`, when what follows has exactly the digits of a number of that country: with fewer, what is in parentheses may be a city's, and with more it is part of the number. Without the `+` or the parentheses, `504 9987-1204` is another number.
 - The first digit of the rest becomes `0` (`1` if some column of the kind is numeric, which would lose the zero). An invented phone can be a stranger's, and a test application sends messages. No national number in the region starts with 0. The cost: an application that checks the first digit refuses it. Under 7 digits it is an extension or an emergency's, and is drawn as a number.
 - The zeros before it stay in `canon`: with them put back, an invented `0123-4567` could equal a real one.
 
@@ -226,7 +231,7 @@ w.text + N'.' + CONVERT(nvarchar(20), 1000 + r) + N'@correo.invalid'
 
 ### Rule: invented address
 
-`Col. Los Almendros, 7.ª calle, 12 avenida, casa 4410`: 80 invented places, street 1 to 30, avenue 1 to 25, house 1 to 9999. In rounds, so it never equals a real one of the database. In less than 53 characters, `Col. Los Almendros, casa 4410`; in less than 29, not offered. It **doesn't keep the city**: another column may still have the real one, as the limits say.
+`Col. Los Almendros, 7.ª calle, 12 avenida, casa 4410`: 80 invented places, street 1 to 30, avenue 1 to 25, house 1 to 9999. In rounds, in both forms, so it never equals a real one of the database nor repeats; without enough of them the run stops. In less than 53 characters, `Col. Los Almendros, casa 4410`; in less than 29, not offered. It **doesn't keep the city**: another column may still have the real one, as the limits say.
 
 ### Rule: shifted date
 
@@ -291,7 +296,9 @@ SELECT COUNT_BIG(*) FROM (<projection>) AS p WHERE NOT (<definition>);
 - Composite unique indexes need nothing else: numbers, phones, emails, whole names and addresses give different results to different values, so a repeated pair can only come from dates, short forms, collations, or something emptied. This query finds them, and the column goes back to undecided: "se repetiría en 12 filas de `UQ_…`".
 - A filter that compares a changed column with a literal covers other rows afterwards, and the literal may be a real value: it is listed.
 - **A check the invented values break doesn't block:** it is created `WITH NOCHECK`, as the generator does with untrusted ones, and listed with its count of rows. Blocking would leave the person without a rule to choose, and nothing leaks. Later changes to those rows will fail.
-- Longest values: measured in the same pass.
+- Longest values: measured in the same pass, in UTF-16 (`LEN` counts an emoji once in some collations).
+- A new value, or the fixed text, with letters that the column's code page lacks: the server would write others without a word. Found before, and it stops.
+- The fixed text is compared with the real values, and with the column's own.
 
 ---
 
@@ -330,9 +337,12 @@ Pure, in `core`, from names and a sample. `TABLESAMPLE (5000 ROWS)` with `TOP (1
 | Yes | its rule doesn't fit in the type, or would repeat in a unique column | Undecided |
 | No | strong, `f ≥ 0.8` | Proposed rule |
 | No | strong, any value under that, also inside a text | Undecided: mixed |
+| No | in a text, one name with its surname, phone, email or identity, even inside | Undecided |
 | No | weak, `f ≥ 0.3` | Undecided |
+| No | dates, 8 of 10 from 15 to 110 years ago and of 3 years or more | Undecided: they look like births |
+| Any | letters that aren't Latin | Undecided: no name in them is in the lists |
 | No | text, fewer than 20 values and more rows than the sample | Undecided: too few |
-| No | none | Stays as is |
+| No | none | Proposed to stay as is |
 
 For a person, `f` counts what could be a name, and three of each ten have to have a known name or surname: `Silla ejecutiva` could be one, and isn't.
 
@@ -346,6 +356,7 @@ Reviewable with thousands of columns:
 - A choice is offered to the others with the same name and kind, as drawn.
 - Undecided ones can be given a rule in bulk, but not confirmed in bulk without one.
 - "Quedan igual" shows texts first, then whole numbers of 7 to 14 digits, then the rest: what could be wrong is on top.
+- What is proposed to stay is confirmed too, all at once: amounts, GUIDs and the other dates are there.
 - **Nothing starts** with an undecided column or a group without confirmation. `core` refuses to write the script; it isn't only a disabled button.
 
 ---
@@ -359,19 +370,22 @@ Reviewable with thousands of columns:
 1. **The whole cell** equals a real value from the lists (phones, emails, whole names, and numbers of 6 characters or more). Hash join, all rows.
 2. **Something with the shape of an email** inside, all rows: `LIKE N'%_@_%._%'`.
 3. **Real names inside a text:** the first 400 characters split in words, and each pair of adjacent words (3 letters or more) compared with the pairs of the real names, and of the given name and surname that a table has in two columns. All rows up to 1 million per table, a sample of 1 million above. [E12]
-4. **Phones and numbers inside a text** of several words: 8 digits or more once `-` and spaces are out. Same limit.
+4. **Phones and numbers inside a text:** 8 digits or more once `-` and spaces are out. Same limit.
+5. **A real value among the words of a text**, of 6 characters or more: `OSDY-0801-X`, or a company of one word. Same limit.
 
 Anything found returns the column to undecided with its count: "12 filas tienen el nombre o el correo de un cliente". The person can still leave it: false alarms exist (`San José`).
 
 [D] Asked and confirmed: it goes before creating, when deciding otherwise still costs nothing, and the check at the end is another one.
 
-The literals of modules, defaults, checks, filters and computed definitions, taken with `tokens.rs`, are compared with the lists too. Those found are listed with the module's name, not changed.
+The code that is copied (modules, defaults, checks, filters, computed columns), taken apart with `tokens.rs`, is looked at in the same four ways: each text, each comment, and each number of 6 digits or more. What is found is listed with its name, not changed. A value made of pieces (`'An' + 'a'`) isn't found.
 
 ### At the end, in the new database
 
 | Check | How | Cost |
 | --- | --- | --- |
 | Rows | `COUNT_BIG(*)` of each table on both sides | One scan each |
+| Row by row | What was expected, from the source and the lists, `EXCEPT` what is there, and the other way round, with every difference of case and accents. Without what the server writes and what was emptied | Each table read twice more, and sorted |
+| Triggers | None is on | |
 | Nothing lost | `COUNT_BIG(column)` of each changed column on both sides, except emptied ones | The same scan |
 | No original left | Each changed column joined with the originals of its kind where `how = 0`: must be 0 rows. All rows | One hash join per column |
 | Only invented | Each value that isn't empty is in `fresh` of its kind. All rows, also for given names, dealt codes and dates | The same |
@@ -387,7 +401,7 @@ If one fails, the new database **isn't ready**: it stays closed to others, the s
 | Every table has all of its rows, and every key points to something | That nobody can be recognized by amounts, dates, city or how many invoices they have |
 | In the columns left as is, whole values and emails weren't found | Names written in another way, nicknames, initials, what is inside images, and texts beyond what was looked at |
 
-Words for the result: "En las 92 columnas cambiadas no se encontró ningún valor original." For the rest: "Se buscaron nombres, correos, teléfonos y números conocidos en las 2.394 que quedaron igual", with what was sampled. Never "no hay datos reales", nor "anónima" as a legal guarantee: for the law it is likely **pseudonymized** data.
+Words for the result: "sin coincidencias en lo revisado" (`script::NO_MATCHES`). "En las 92 columnas cambiadas no se encontró ningún valor original." For the rest: "Se buscaron nombres, correos, teléfonos y números conocidos en las 2.394 que quedaron igual", with what was sampled. Never "no hay datos reales", nor "anónima" as a legal guarantee: for the law it is likely **pseudonymized** data.
 
 ### Real data elsewhere
 
@@ -399,7 +413,7 @@ Words for the result: "En las 92 columnas cambiadas no se encontró ningún valo
 | Log of the new one | Never had a real value, but for the columns left as is | |
 | `msdb` | Nothing | The restore's history: names and paths, no data |
 | The `.bak` | Reminded with its path, as drawn | It still has everything |
-| Error messages | 2627, 2628 and 245 quote values, 547 doesn't [E8]; 2601 and 8114 do too [K]. Any other that isn't known to name only objects is treated as if it did (`script::quotes_values`): the server's words are only on the screen. The app's log and the report get number, table and step | |
+| Error messages | Many quote values: 2627, 2628, 245 [E8], 2601, 8114 [K]. So the server's words are only on the screen, for all of them. The app's log and the report get `script::Failure`: number, step and place. No `Debug` of a batch, a decision, a sample or an object shows its text | |
 | App: history, library, assistant, phones | The wizard writes nothing in them and isn't on the phones. "Abrir en el editor" sends the script, which has no data but the fixed texts; the assistant can read it, as any script | |
 | The server's audits, Extended Events, replicas | Nothing | What the server's administrator has on |
 
@@ -418,24 +432,27 @@ BEGIN
 END;
 RESTORE DATABASE [ventas_datos_reales_7f3a91c2] FROM DISK = N'…'
 WITH FILE = 1, MOVE …, RESTRICTED_USER, STATS = 5;
+IF @@ERROR <> 0 RETURN;
+-- READ_WRITE if it came read-only, its triggers off, the mark, and which one it is.
 ```
 
-Between both somebody else could still make one, but not by chance with those 8 random digits. The new database needs nothing else: `CREATE DATABASE` fails if the name exists (1801), or its files do (5170) [K]. The app only considers its own a database whose creation it saw succeed. The Restore form gets the same check when it isn't replacing.
+Between both somebody else could still make one, but not by chance with those 8 random digits. The new one is made the same way: `DB_ID` first, since only the server knows if two names are the same one, then `CREATE DATABASE`, closed and marked in the same batch. Every file of the backup must have a new place of its own, or there is no script. The app only considers its own a database whose creation it saw succeed. The Restore form gets the same check when it isn't replacing.
 
 `RESTRICTED_USER` goes in the restore itself: there is no moment when it's open. It lets in `sysadmin`, `dbcreator` **and the copy's own `db_owner` members**, who may have a login with the same SID here [K]. So the screen says "administradores y dueños de la base", not "solo administradores".
 
-**Right after**, in this order: `READ_WRITE` if it came read-only, `RECOVERY SIMPLE`, the server's compatibility level, `DISABLE TRIGGER ALL ON DATABASE` (production's triggers fire with what we create, and `DISABLE` itself doesn't fire them [E5]), security policies off, the mark:
+In the same batch as the restore: `READ_WRITE` if it came read-only, `DISABLE TRIGGER ALL ON DATABASE` (production's triggers fire with what we create, and `DISABLE` itself doesn't fire them [E5]), and the mark, over the one that a backup of another run would bring:
 
 ```sql
-EXEC [ventas_datos_reales_7f3a91c2].sys.sp_addextendedproperty
-     @name = N'osdy.anonymize', @value = N'<run>';
+EXEC sys.sp_addextendedproperty @name = N'osdy.anonymize', @value = N'<run>';
 ```
+
+Then, already with the proof below: `RECOVERY SIMPLE`, the server's compatibility level, and security policies off.
 
 The app reads back `database_id` and `create_date` and saves them.
 
 **The local record**, one file in the app's data folder written **before** the restore: run, server and login, both names, step, `create_date` once known. No column nor value. It goes when nothing is left.
 
-**Proof before every `DROP`.** In the same batch as the `DROP`, by the server:
+**Proof before every write, change of options and `DROP`**, in the temporary and in the new one. In the same batch, by the server (here, a `DROP`; what has to be alone in its batch goes in an `EXEC`):
 
 ```sql
 USE [master];
@@ -446,20 +463,21 @@ IF DATABASEPROPERTYEX(N'ventas_datos_reales_7f3a91c2', N'Status') = N'ONLINE'
            WHERE class = 0 AND name = N''osdy.anonymize''',
          N'@found nvarchar(36) OUTPUT', @found OUTPUT;
 IF @found IS NULL OR @found <> N'<run>' OR NOT EXISTS (
-    SELECT 1 FROM sys.databases WHERE name = N'ventas_datos_reales_7f3a91c2'
+    SELECT 1 FROM sys.databases WHERE name = N'ventas_datos_reales_7f3a91c2' AND database_id = 7
       AND CONVERT(nvarchar(30), create_date, 126) = N'<created>')
 BEGIN
-    RAISERROR(N'This is not the database this run made: nothing was dropped.', 16, 1);
+    RAISERROR(N'This is not the database this run made: nothing was done.', 16, 1);
     RETURN;
 END;
 ALTER DATABASE [ventas_datos_reales_7f3a91c2] SET SINGLE_USER WITH ROLLBACK IMMEDIATE;
 DROP DATABASE [ventas_datos_reales_7f3a91c2];
+SELECT COUNT_BIG(*) FROM sys.databases WHERE name = N'ventas_datos_reales_7f3a91c2';
 ```
 
-- The random mark is the proof. Name and date are a second one. `database_guid` and the recovery fork were rejected: they come from the backup, or change for reasons of their own, and prove nothing that the mark doesn't. A wrong mark was refused, and so was a copy that had been restored over [E4].
+- The random mark is the proof. Name, number and date are a second one. `database_guid` and the recovery fork were rejected: they come from the backup, or change for reasons of their own, and prove nothing that the mark doesn't. A wrong mark was refused, and so was a copy that had been restored over [E4].
 - A snapshot can't have a mark, nor `RESTRICTED_USER` (5093) [E14]: whoever can read the source can read it, which is no more than before. Its proof: `source_database_id` is the source's, plus name and date. Dropping it never touches the source [K].
 - Without proof (left `RESTORING`, without mark, or from another computer) the app **doesn't drop by itself**: it shows name, date and size, and asks to type the name, as Restore does.
-- After it, `DB_ID` must be `NULL`. If not, the end isn't "Lista": "la copia con los datos reales sigue en el servidor", in red, with **Borrar**.
+- After it, the name must be gone: the batch itself counts it. If not, the end isn't "Lista": "la copia con los datos reales sigue en el servidor", in red, with **Borrar**.
 - It is dropped online: dropping an offline database leaves its files [K].
 
 **Space.** Asked before each step, with `sys.dm_os_volume_stats`:
@@ -624,7 +642,8 @@ The first three equal (kept ones included) and the last three 0.
 - **A column the person leaves as is by mistake** is the likeliest leak. Classifying, searching and confirming make it less likely; nothing makes it impossible.
 - **Recognizing someone by the rest**: the largest debt, the only customer in a town, how many invoices. The invented name doesn't hide it.
 - **The temporary copy** has everything for as long as the person decides, with other administrators able to read it, and outlives a crash of the app.
-- **Names inside texts** are found by pairs of words: one surname alone isn't.
+- **Names inside texts** are found by pairs of words: one surname alone isn't. Nor what is past the first 398 characters, in tables beyond 1 million rows out of the sample, or written in pieces.
+- **What the person includes** of what reaches out can read or write the original.
 - **Time and space** on large databases, not measured.
 - **Permissions** of a login that isn't `sysadmin`, not tried.
 - **A birth date under another name** (`Fecha1`) stays: its values look like any other date's. So does a name in under a third of a column's rows, which the search before creating is for.

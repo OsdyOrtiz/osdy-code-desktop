@@ -1,13 +1,14 @@
 //! Looking for the real values of the changed columns in what stays as it is,
 //! before the new database exists: copying them is what would leak them.
 
-use super::{BINARY, Batch, DataType, Filled, List, Phase, Problem, Script, Trouble, Way, shapes};
+use super::{
+    BINARY, Batch, ColumnId, DataType, Filled, Kind, LOOSE, List, Phase, Problem, Rule, Script,
+    Trouble, Way, shapes,
+};
 use crate::sql::dump::structure::Piece;
 use crate::sql::literal;
-use crate::sql::tokens::{Kind, tokens};
+use crate::sql::tokens::{self, pieces};
 
-/// Who looks for a name finds it with other capitals and accents.
-const LOOSE: &str = "COLLATE Latin1_General_100_CI_AI";
 /// With more rows than these, what is inside the texts is looked for in a
 /// sample of as many.
 const MOST_ROWS: u64 = 1_000_000;
@@ -18,19 +19,35 @@ const START: u32 = 398;
 const SHORTEST: u32 = 6;
 /// The same, inside a text.
 const SHORTEST_INSIDE: u32 = 8;
-/// The literals compared in one batch.
-const MOST_LITERALS: usize = 500;
+/// The pieces of code looked at in one batch.
+const MOST_PIECES: usize = 500;
+/// A longer piece of code goes in several, each with the end of the one before.
+const PIECE: usize = 390;
+const REPEATED: usize = 64;
+
+/// Texts to look inside of: a query with the row (`id`), the place (`c`) and
+/// the text (`t`), and where each place is.
+struct Texts {
+    sql: String,
+    places: Vec<(String, Vec<ColumnId>)>,
+}
 
 impl Script<'_> {
     pub(super) fn real_values(&self) -> Vec<Batch> {
         let mut batches = self.known();
         for table in &self.tables {
             batches.extend(self.whole_and_emails(table));
-            batches.extend(self.names_inside(table));
-            batches.extend(self.numbers_inside(table));
+            if let Some(texts) = texts(table) {
+                let purpose = "Real values inside the texts that stay";
+                let place = table.of.qualified();
+                let [words, numbers] = [self.words_inside(&texts), self.numbers_inside(&texts)];
+                for found in [words, numbers] {
+                    batches.push(self.inside(purpose, &place, &texts, found));
+                }
+            }
         }
         batches.extend(self.in_code());
-        batches
+        self.proved(batches)
     }
 
     fn uses(&self, lists: &[List]) -> bool {
@@ -64,8 +81,8 @@ CREATE TABLE osdy_anon.pair (
                 ));
             }
             digits.push(format!(
-                "SELECT canon, LEN(canon) FROM osdy_anon.{name} \
-                 WHERE LEN(canon) >= {SHORTEST_INSIDE} AND canon NOT LIKE '%[^0-9]%'"
+                "SELECT CONVERT(varchar(64), canon) {BINARY}, LEN(canon) FROM osdy_anon.{name} \
+                 WHERE LEN(canon) >= {SHORTEST_INSIDE} AND canon {BINARY} NOT LIKE N'%[^0-9]%'"
             ));
         }
         for list in [List::Email, List::Name, List::Company, List::Address] {
@@ -123,13 +140,12 @@ CREATE TABLE osdy_anon.pair (
             "INSERT INTO {pair} (a, b)
 SELECT DISTINCT w.a, w.b
 FROM ({}) AS w
-WHERE NOT EXISTS (SELECT 1 FROM {pair} AS p WHERE p.a = w.a AND p.b = w.b);",
+WHERE LEN(w.b) >= 3 AND NOT EXISTS (SELECT 1 FROM {pair} AS p WHERE p.a = w.a AND p.b = w.b);",
             self.pairs(texts)
         )
     }
 
-    /// Each two words in a row, of three letters or more, of `texts`: rows of
-    /// `id`, `c` and `t`.
+    /// Each word of `texts`, of three letters or more, and the one after it.
     fn pairs(&self, texts: &str) -> String {
         let marks = [
             "N','",
@@ -158,7 +174,7 @@ FROM (SELECT w.id, w.c, w.word AS a, LEAD(w.word) OVER (PARTITION BY w.id, w.c O
                   FROM ({texts}) AS x) AS t
             JOIN {} AS n ON n.i < DATALENGTH(t.t) / 2
             WHERE SUBSTRING(t.t, n.i, 1) = N' ' AND SUBSTRING(t.t, n.i + 1, 1) <> N' ') AS w) AS p
-WHERE LEN(p.a) >= 3 AND LEN(p.b) >= 3",
+WHERE LEN(p.a) >= 3",
             self.temporary("n")
         )
     }
@@ -193,111 +209,141 @@ WHERE LEN(p.a) >= 3 AND LEN(p.b) >= 3",
         (!asked.is_empty()).then(|| self.counting(Phase::Search, purpose, place, asked, &from))
     }
 
-    fn names_inside(&self, table: &Filled) -> Option<Batch> {
-        if !self.uses(&[List::Name, List::Given]) {
-            return None;
-        }
-        // `Ana Paz`.
-        let (ways, texts) = texts(table, 7, "x.t LIKE N'%_ _%'")?;
+    /// Pairs of words of a real name, and single words that are a whole value.
+    fn words_inside(&self, texts: &Texts) -> (Vec<(Trouble, &'static str)>, String) {
         let from = format!(
-            "({}) AS w\nJOIN {} AS r ON r.a = w.a AND r.b = w.b",
-            self.pairs(&texts),
-            self.temporary("pair")
+            "({}) AS w
+LEFT JOIN {} AS r ON r.a = w.a AND r.b = w.b
+LEFT JOIN {} AS v ON v.v = w.a AND LEN(w.a) >= {SHORTEST}
+WHERE r.a IS NOT NULL OR v.v IS NOT NULL",
+            self.pairs(&texts.sql),
+            self.temporary("pair"),
+            self.temporary("real")
         );
-        Some(self.inside(table, Trouble::NameInside, &ways, &from))
+        let found = vec![
+            (Trouble::NameInside, "r.a IS NOT NULL"),
+            (Trouble::WordInside, "v.v IS NOT NULL"),
+        ];
+        (found, from)
     }
 
     /// In the digits of a text without what goes between them. Any place they
     /// start at counts: what is before may be the code of a country, or a zero.
-    fn numbers_inside(&self, table: &Filled) -> Option<Batch> {
-        if !self.uses(&[List::Phone, List::Number]) {
-            return None;
-        }
-        let (ways, texts) = texts(table, SHORTEST_INSIDE, "x.t LIKE N'%[0-9]%'")?;
-        let clean = ["-", " ", ".", "(", ")"]
-            .iter()
-            .fold(format!("x.t {BINARY}"), |text, mark| {
-                format!("REPLACE({text}, N'{mark}', N'')")
-            });
+    fn numbers_inside(&self, texts: &Texts) -> (Vec<(Trouble, &'static str)>, String) {
+        let signs = ["-", " ", ".", "(", ")"].iter();
+        let clean = signs.fold(format!("x.t {BINARY}"), |text, mark| {
+            format!("REPLACE({text}, N'{mark}', N'')")
+        });
         let run = "[0-9]".repeat(SHORTEST_INSIDE as usize);
         let digits = self.temporary("digits");
         let from = format!(
-            "(SELECT x.id, x.c, {clean} AS t FROM ({texts}) AS x) AS w
+            "(SELECT x.id, x.c, {clean} AS t FROM ({}) AS x WHERE x.t LIKE N'%[0-9]%') AS w
 JOIN {} AS n ON n.i <= LEN(w.t) AND SUBSTRING(w.t, n.i, {SHORTEST_INSIDE}) LIKE N'{run}'
 CROSS JOIN (SELECT DISTINCT size FROM {digits}) AS z
 JOIN {digits} AS r ON r.v = CONVERT(varchar(64), SUBSTRING(w.t, n.i, z.size)) {BINARY}",
+            texts.sql,
             self.temporary("n")
         );
-        Some(self.inside(table, Trouble::NumberInside, &ways, &from))
+        (vec![(Trouble::NumberInside, "1 = 1")], from)
     }
 
-    /// The rows of `w` of each column, by its place in `ways`.
-    fn inside(&self, table: &Filled, trouble: Trouble, ways: &[&Way], from: &str) -> Batch {
-        let asked = ways.iter().enumerate().map(|(at, way)| {
-            let count = format!("COUNT_BIG(DISTINCT CASE WHEN w.c = {at} THEN w.id END)");
-            (table.problem(trouble, way), count)
-        });
-        self.counting(
-            Phase::Search,
-            "Real values inside the texts that stay",
-            table.of.qualified(),
-            asked.collect(),
-            from,
-        )
+    /// The rows `w` of `from` in each place, for each trouble and its test.
+    fn inside(
+        &self,
+        purpose: &'static str,
+        place: &str,
+        texts: &Texts,
+        (found, from): (Vec<(Trouble, &'static str)>, String),
+    ) -> Batch {
+        let mut asked = Vec::new();
+        for (at, (place, columns)) in texts.places.iter().enumerate() {
+            for (trouble, test) in &found {
+                let problem = Problem {
+                    // In code there is only one thing to do with any of them.
+                    trouble: if columns.is_empty() {
+                        Trouble::InCode
+                    } else {
+                        *trouble
+                    },
+                    place: place.clone(),
+                    columns: columns.clone(),
+                };
+                let count =
+                    format!("COUNT_BIG(DISTINCT CASE WHEN w.c = {at} AND {test} THEN w.id END)");
+                asked.push((problem, count));
+            }
+        }
+        self.counting(Phase::Search, purpose, place.into(), asked, &from)
     }
 
-    /// The literals of modules, defaults, checks, filters and computed columns,
-    /// which are copied as they are.
+    /// The code that is copied as it is, whole: the texts and numbers of
+    /// modules, defaults, checks, filters and computed columns, and their
+    /// comments. And what a person wrote as a fixed text.
     fn in_code(&self) -> Vec<Batch> {
         let structure = self.source.structure;
         let mut code = Vec::new();
         for table in &structure.tables {
             let checks = table.checks.iter().flat_map(|check| &check.create);
             let all = table.create.iter().chain(&table.keys).chain(checks);
-            code.push((table.qualified(), all.collect::<Vec<_>>()));
+            let all = all.flat_map(|sql| said(sql)).collect::<Vec<_>>();
+            code.push((table.qualified(), Vec::new(), all));
         }
         let first = structure.first.iter().filter_map(|piece| match piece {
             Piece::Object(object) => Some(object),
             Piece::Table(_) => None,
         });
         for object in first.chain(&structure.last) {
-            code.push((object.name.clone(), object.batches.iter().collect()));
+            let all = said(&object.batches[object.create]);
+            code.push((object.name.clone(), Vec::new(), all));
         }
+        for table in &self.tables {
+            for (_, way) in table.changed().filter(|(_, way)| way.rule == Rule::Fixed) {
+                let text = vec![way.fixed.to_owned()];
+                code.push((table.place(&way.of.name), vec![way.id], text));
+            }
+        }
+        code.retain(|(_, _, texts)| !texts.is_empty());
+
         let mut batches = Vec::new();
-        let (mut asked, mut values) = (Vec::new(), Vec::new());
-        let mut flush = |asked: &mut Vec<_>, values: &mut Vec<String>| {
-            if asked.is_empty() {
-                return;
+        while !code.is_empty() {
+            let mut count = 0;
+            let fits = code.iter().take_while(|(_, _, texts)| {
+                let fits = count < MOST_PIECES;
+                count += texts.len();
+                fits
+            });
+            let (mut rows, mut places) = (Vec::new(), Vec::new());
+            let fits = fits.count();
+            for (place, columns, texts) in code.drain(..fits) {
+                for text in texts.iter().flat_map(|text| parts(text)) {
+                    let email = u8::from(shapes::is_strong(Kind::Email, &text, true));
+                    rows.push(format!(
+                        "({}, {}, {email}, {})",
+                        rows.len(),
+                        places.len(),
+                        literal(&text)
+                    ));
+                }
+                places.push((place, columns));
             }
-            let from = format!(
-                "(VALUES {}) AS x (c, v)\nJOIN {} AS r ON r.v = x.v {LOOSE}",
-                values.join(",\n        "),
-                self.temporary("real")
+            let sql = format!(
+                "SELECT x.id, x.c, LEFT(x.t, {START}) AS t, x.e\nFROM (VALUES {}) AS x (id, c, e, t)",
+                rows.join(",\n        ")
             );
-            let purpose = "Real values written in the code";
-            let asked = std::mem::take(asked);
-            values.clear();
-            batches.push(self.counting(Phase::Search, purpose, String::new(), asked, &from));
-        };
-        for (place, texts) in code {
-            let own: Vec<_> = texts.into_iter().flat_map(|sql| literals(sql)).collect();
-            if own.is_empty() {
-                continue;
-            }
-            let at = asked.len();
-            values.extend(own.iter().map(|text| format!("({at}, {})", literal(text))));
-            let problem = Problem {
-                trouble: Trouble::InCode,
-                place,
-                columns: Vec::new(),
-            };
-            let count = format!("COUNT_BIG(CASE WHEN x.c = {at} THEN 1 END)");
-            asked.push((problem, count));
-            if values.len() >= MOST_LITERALS {
-                flush(&mut asked, &mut values);
+            let texts = Texts { sql, places };
+            let whole = (
+                vec![(Trouble::RealValue, "(w.e = 1 OR r.v IS NOT NULL)")],
+                format!(
+                    "({}) AS w\nLEFT JOIN {} AS r ON r.v = w.t {LOOSE}",
+                    texts.sql,
+                    self.temporary("real")
+                ),
+            );
+            let inside = [self.words_inside(&texts), self.numbers_inside(&texts)];
+            for found in [whole].into_iter().chain(inside) {
+                batches.push(self.inside("Real values written in the code", "", &texts, found));
             }
         }
-        flush(&mut asked, &mut values);
         batches
     }
 }
@@ -314,11 +360,11 @@ fn is_searched(way: &Way) -> bool {
     holds && !way.changed() && !way.of.is_servers()
 }
 
-/// The texts of the columns that stay and have room for `shortest`, with the
-/// query that gives each with its row and its place among them.
-fn texts<'a>(table: &'a Filled, shortest: u32, like: &str) -> Option<(Vec<&'a Way<'a>>, String)> {
+/// The texts of the columns that stay, the ones with more than a word.
+fn texts(table: &Filled) -> Option<Texts> {
+    // `Ana Paz`.
     let roomy = |way: &&Way| match way.data {
-        DataType::Text(room) => room.is_none_or(|room| room >= shortest),
+        DataType::Text(room) => room.is_none_or(|room| room > SHORTEST),
         _ => false,
     };
     let ways = table.ways.iter().filter(|way| is_searched(way));
@@ -329,11 +375,9 @@ fn texts<'a>(table: &'a Filled, shortest: u32, like: &str) -> Option<(Vec<&'a Wa
     let named = ways.iter().enumerate();
     let (read, values): (Vec<_>, Vec<_>) = named
         .map(|(at, way)| {
+            let column = way.column("s");
             (
-                format!(
-                    "LEFT(CONVERT(nvarchar(400), {}), {START}) {LOOSE} AS t{at}",
-                    way.column("s")
-                ),
+                format!("LEFT(CONVERT(nvarchar(400), {column}), {START}) {LOOSE} AS t{at}"),
                 format!("({at}, r.t{at})"),
             )
         })
@@ -347,20 +391,52 @@ fn texts<'a>(table: &'a Filled, shortest: u32, like: &str) -> Option<(Vec<&'a Wa
 FROM (SELECT ROW_NUMBER() OVER (ORDER BY (SELECT 1)) AS id, {}
       FROM {} AS s{sample}) AS r
 CROSS APPLY (VALUES {}) AS x (c, t)
-WHERE {like}",
+WHERE LEN(x.t) > {SHORTEST}",
         read.join(", "),
         table.of.qualified(),
         values.join(", ")
     );
-    Some((ways, sql))
+    let places = ways.iter();
+    let places = places.map(|way| (table.place(&way.of.name), vec![way.id]));
+    Some(Texts {
+        sql,
+        places: places.collect(),
+    })
 }
 
-/// The texts a piece of code has in quotes, of three characters or more.
-fn literals(sql: &str) -> Vec<String> {
-    let found = tokens(sql).into_iter();
-    let found = found.filter(|token| token.kind == Kind::Text && token.closed());
-    let texts = found.map(|token| token.text[1..token.text.len() - 1].replace("''", "'"));
-    texts
-        .filter(|text| text.trim().chars().count() >= 3)
-        .collect()
+/// What a piece of code says: its texts, its comments and its long numbers.
+fn said(sql: &str) -> Vec<String> {
+    let mut found = Vec::new();
+    for piece in pieces(sql) {
+        let text = piece.text;
+        let inside = |quote: char| {
+            let text = text.strip_prefix(quote).unwrap_or(text);
+            let text = text.strip_suffix(quote).unwrap_or(text);
+            text.replace(&format!("{quote}{quote}"), &quote.to_string())
+        };
+        let digits = text.bytes().filter(u8::is_ascii_digit).count();
+        let text = match piece.kind {
+            tokens::Kind::Text => inside('\''),
+            // A text, when `QUOTED_IDENTIFIER` is off.
+            tokens::Kind::Quoted if text.starts_with('"') => inside('"'),
+            tokens::Kind::Comment => text
+                .trim_matches(|c| "-/*".contains(c) || char::is_whitespace(c))
+                .to_owned(),
+            tokens::Kind::Word if digits >= SHORTEST as usize => text.to_owned(),
+            _ => continue,
+        };
+        if text.chars().count() >= 3 {
+            found.push(text);
+        }
+    }
+    found
+}
+
+/// A long text in pieces that fit in what is looked at.
+fn parts(text: &str) -> Vec<String> {
+    let chars: Vec<char> = text.chars().collect();
+    let starts = (0..chars.len()).step_by(PIECE - REPEATED);
+    let starts = starts.filter(|at| *at == 0 || at + REPEATED < chars.len());
+    let parts = starts.map(|at| chars[at..chars.len().min(at + PIECE)].iter().collect());
+    parts.collect()
 }

@@ -311,6 +311,10 @@ pub enum Reason {
     KeyDisagrees,
     /// Another table's column with its name holds personal data.
     SameName,
+    /// Dates under any name, of people's ages.
+    LooksLikeBirths,
+    /// Letters this app knows no name of.
+    OtherScript,
     EmptyTable,
     ServerWrites,
     NoSigns,
@@ -337,6 +341,8 @@ impl Reason {
             Self::DoesNotFit => "It looks personal, but the usual change doesn't fit this column.",
             Self::KeyDisagrees => "The columns tied to it by a foreign key don't look the same.",
             Self::SameName => "A column with the same name in another table looks personal.",
+            Self::LooksLikeBirths => "Most of its dates are old and spread, as birth dates are.",
+            Self::OtherScript => "It has text in an alphabet the app knows no names of.",
             Self::EmptyTable => "It has no values in the whole table.",
             Self::ServerWrites => "The server writes it by itself.",
             Self::NoSigns => "Neither its name nor its sample look like a person's.",

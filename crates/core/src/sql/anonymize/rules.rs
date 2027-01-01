@@ -29,6 +29,7 @@ pub(super) const ADDRESS_ROOM: u32 = 53;
 /// `u.1001@correo.invalid`, with up to seven digits.
 pub(super) const EMAIL_ROOM: u32 = 24;
 
+const BINARY: &str = "COLLATE Latin1_General_100_BIN2";
 /// The draws until every value has its own. At least a quarter of each one is
 /// good, so a list that needs them all has something wrong.
 const ROUNDS: u32 = 60;
@@ -140,10 +141,10 @@ CREATE TABLE osdy_anon.word (
 }
 
 /// The tables of a list, empty. `collation`: the least sensitive of its
-/// columns', which tells what the same value is. Digits and days don't use it.
+/// columns', which tells what the same value is: two that a foreign key takes
+/// for equal have to change to the same. Days don't use it.
 pub fn create(list: List, collation: &Collation) -> String {
-    const BINARY: &str = "COLLATE Latin1_General_100_BIN2";
-    let name = list.table();
+    let (name, same) = (list.table(), &collation.0);
     match list {
         List::Day => {
             "CREATE TABLE osdy_anon.day (original date NOT NULL PRIMARY KEY, shift smallint NULL);"
@@ -153,21 +154,20 @@ pub fn create(list: List, collation: &Collation) -> String {
             "CREATE TABLE osdy_anon.{name} (
     original nvarchar(400) {BINARY} NOT NULL PRIMARY KEY,
     cap decimal(38, 0) NULL,
-    canon varchar(64) {BINARY} NULL,
+    canon nvarchar(64) COLLATE {same} NULL,
     zeros int NULL,
     how tinyint NULL,
     fresh nvarchar(400) {BINARY} NULL);
 CREATE TABLE osdy_anon.{name}_canon (
-    canon varchar(64) {BINARY} NOT NULL PRIMARY KEY,
+    canon nvarchar(64) COLLATE {same} NOT NULL PRIMARY KEY,
     pattern varchar(64) {BINARY} NULL,
     cap decimal(38, 0) NULL,
     seed binary(64) NULL,
     round int NULL,
     how tinyint NOT NULL DEFAULT 0,
-    fresh varchar(64) {BINARY} NULL);"
+    fresh nvarchar(64) COLLATE {same} NULL);"
         ),
         _ => {
-            let same = &collation.0;
             format!(
                 "CREATE TABLE osdy_anon.{name} (
     original nvarchar(400) {BINARY} NOT NULL PRIMARY KEY,
@@ -251,7 +251,8 @@ pub fn draw(list: List, in_numbers: bool) -> String {
             list: "address",
             // The short form, for the ones without room for the whole one.
             few: (SHORT_ADDRESS_ROOM, 80 * 9999),
-            whole: (ADDRESS_ROOM, SHORT_ADDRESS_ROOM),
+            // None repeats: without enough of them, the run stops here.
+            whole: (SHORT_ADDRESS_ROOM, SHORT_ADDRESS_ROOM),
             text: &format!(
                 "p.text
             + CASE WHEN c.room >= {ADDRESS_ROOM}
@@ -301,6 +302,12 @@ fn all_changed(list: &str) -> String {
     )
 }
 
+/// What isn't a letter nor a digit: the signs of ASCII. All the rest may say
+/// something and changes, a letter of any alphabet for one of A to Z.
+fn is_sign(c: &str) -> String {
+    format!("{c} LIKE N'[ -~]' AND {c} NOT LIKE N'[0-9A-Za-z]'")
+}
+
 /// Numbers and phones: each digit for a digit and each letter for a letter.
 /// `first`, for phones: the digit no number of the region starts with.
 fn digits(list: &str, first: Option<char>) -> String {
@@ -309,9 +316,12 @@ fn digits(list: &str, first: Option<char>) -> String {
     let (skip, zeros) = match first {
         None => (
             "0".into(),
-            "CASE WHEN canon LIKE '%[^0-9]%' THEN 0 ELSE PATINDEX('%[^0]%', canon + 'x') - 1 END",
+            format!(
+                "CASE WHEN canon {BINARY} LIKE N'%[^0-9]%' THEN 0 \
+                 ELSE PATINDEX(N'%[^0]%', canon {BINARY} + N'x') - 1 END"
+            ),
         ),
-        Some(_) => (code("m"), "0"),
+        Some(_) => (code("m"), "0".into()),
     };
     let (starts, space) = match first {
         None => (String::new(), String::new()),
@@ -351,24 +361,26 @@ fn digits(list: &str, first: Option<char>) -> String {
         &bad,
     );
     let end = all_changed(list);
+    let signs = (' '..='~').filter(|c| !c.is_ascii_alphanumeric());
+    let canon = signs.fold(
+        format!("SUBSTRING(m.original, 1 + {skip}, 400)"),
+        |text, c| format!("REPLACE({text}, {}, N'')", literal(&c.to_string())),
+    );
+    let (sign, char_sign) = (is_sign("q.ch"), is_sign("SUBSTRING(m.original, n.i, 1)"));
     format!(
         "-- What makes two of them the same number: letters and digits, without the zeros before.
-UPDATE m SET canon = UPPER(COALESCE(x.text, N''))
-FROM osdy_anon.{list} AS m
-CROSS APPLY (SELECT SUBSTRING(m.original, n.i, 1) AS [text()] FROM osdy_anon.n AS n
-             WHERE n.i > {skip} AND n.i <= LEN(m.original)
-               AND SUBSTRING(m.original, n.i, 1) LIKE N'[0-9A-Za-z]'
-             ORDER BY n.i FOR XML PATH('')) AS x (text);
+UPDATE m SET canon = UPPER({canon})
+FROM osdy_anon.{list} AS m;
 UPDATE osdy_anon.{list} SET zeros = {zeros};
 UPDATE osdy_anon.{list} SET canon = SUBSTRING(canon, zeros + 1, 64);
 -- Only zeros and signs: they are nobody's.
-UPDATE osdy_anon.{list} SET how = 2, fresh = original, canon = ''
-WHERE canon NOT LIKE '%[^0]%' AND original NOT LIKE N'%[^ -~]%';
+UPDATE osdy_anon.{list} SET how = 2, fresh = original, canon = N''
+WHERE canon {BINARY} NOT LIKE N'%[^0]%';
 
 INSERT INTO osdy_anon.{list}_canon (canon, cap, pattern)
 SELECT d.canon, d.cap, x.text
-FROM (SELECT canon, MIN(cap) AS cap FROM osdy_anon.{list} WHERE canon <> '' GROUP BY canon) AS d
-CROSS APPLY (SELECT CASE WHEN SUBSTRING(d.canon, n.i, 1) LIKE '[0-9]' THEN '9' ELSE 'A' END AS [text()]
+FROM (SELECT canon, MIN(cap) AS cap FROM osdy_anon.{list} WHERE canon <> N'' GROUP BY canon) AS d
+CROSS APPLY (SELECT CASE WHEN SUBSTRING(d.canon, n.i, 1) {BINARY} LIKE N'[0-9]' THEN '9' ELSE 'A' END AS [text()]
              FROM osdy_anon.n AS n WHERE n.i <= LEN(d.canon) ORDER BY n.i FOR XML PATH('')) AS x (text);
 
 -- Where more than a quarter of the possible ones is used, they are dealt among themselves.
@@ -400,13 +412,13 @@ WHERE a.u > 1;
 UPDATE m SET how = c.how, fresh = x.v.value('.', 'nvarchar(400)')
 FROM osdy_anon.{list} AS m JOIN osdy_anon.{list}_canon AS c ON c.canon = m.canon
 CROSS APPLY (SELECT CASE
-        WHEN q.i <= {skip} OR q.ch NOT LIKE N'[0-9A-Za-z]' THEN q.ch
+        WHEN q.i <= {skip} THEN q.ch
+        WHEN {sign} THEN q.ch
         WHEN q.k <= m.zeros THEN N'0'
-        WHEN q.ch LIKE N'[a-z]' THEN LOWER(SUBSTRING(c.fresh, q.k - m.zeros, 1))
-        ELSE SUBSTRING(c.fresh, q.k - m.zeros, 1) END AS [text()]
+        WHEN q.ch <> UPPER(q.ch) THEN LOWER(SUBSTRING(c.fresh, q.k - m.zeros, 1)) {BINARY}
+        ELSE SUBSTRING(c.fresh, q.k - m.zeros, 1) {BINARY} END AS [text()]
     FROM (SELECT n.i, SUBSTRING(m.original, n.i, 1) AS ch,
-                 SUM(CASE WHEN n.i > {skip} AND SUBSTRING(m.original, n.i, 1) LIKE N'[0-9A-Za-z]'
-                          THEN 1 ELSE 0 END)
+                 SUM(CASE WHEN n.i <= {skip} OR {char_sign} THEN 0 ELSE 1 END)
                      OVER (ORDER BY n.i ROWS UNBOUNDED PRECEDING) AS k
           FROM osdy_anon.n AS n WHERE n.i <= LEN(m.original)) AS q
     ORDER BY q.i FOR XML PATH(''), TYPE) AS x (v)
@@ -435,8 +447,16 @@ fn code(alias: &str) -> String {
         (format!("(34){}", whole(9)), 4),
         (format!("(1){}", whole(10)), 3),
     ];
+    // Exactly as many digits, not one more.
+    let more = |start: &str| match start.contains('+') {
+        true => String::new(),
+        false => format!(" AND {alias}.original NOT LIKE N'{start}%[0-9]%'"),
+    };
     let cases = starts.map(|(start, size)| {
-        format!("\n            WHEN {alias}.original LIKE N'{start}%' THEN {size}")
+        format!(
+            "\n            WHEN {alias}.original LIKE N'{start}%'{} THEN {size}",
+            more(&start)
+        )
     });
     format!("CASE{} ELSE 0 END", cases.concat())
 }

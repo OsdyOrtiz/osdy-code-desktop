@@ -1,25 +1,30 @@
 //! Every batch of a run that makes an anonymized copy (ADR-0013), as text and
 //! in order. Nothing here connects.
 //!
-//! [`restore`](server::restore) and [`after_restore`](server::after_restore)
-//! make the temporary database. Then a [`Script`], which isn't made while a
-//! column is undecided, gives first what finds everything that would fail or
-//! leak ([`Script::prepare`]), without creating the new database, and then
-//! what makes it ([`Script::copy`]). At the end,
-//! [`drop_database`](server::drop_database).
+//! [`restore`](server::restore) makes the temporary database and says which
+//! one it is. Then a [`Script`], which isn't made while a column is undecided.
+//! Each step is only given by the one before: what [`Script::prepare`] finds
+//! has to be answered and accepted to get a [`Ready`], which creates the new
+//! database; with its identity, the [`Copy`]; with what its batches answered,
+//! the [`Checked`]; and only without the temporary one is the new one opened.
 //!
 //! All the batches run one by one and in the same session, each with its
 //! [`Batch::database`] as the current one: some leave settings for the next.
-//! No value of the source is in them, but for the ones its own modules have.
+//! The ones that write prove first, in the same batch, which database it is.
+//! Their text may have real values, in the source's own code and in what a
+//! person wrote: it is for the server and the screen, and no `Debug` shows it.
+
+use std::fmt;
 
 use super::rules::{self, Collation, List};
-use super::{ColumnId, DataType, Finding, Group, MAX_TEXT, Rule, Table, shapes};
+use super::{ColumnId, DataType, Finding, Kind, MAX_TEXT, Rule, Table, shapes};
 use crate::sql::dump::SETTINGS;
-use crate::sql::dump::structure::{Check, Column, Piece, Structure, Table as Made};
+use crate::sql::dump::structure::{Check, Column, Object, Piece, Structure, Table as Made};
 use crate::sql::results::ResultSet;
 use crate::sql::scripts::is_system;
 use crate::sql::table_script::cell;
 use crate::sql::{ident, literal};
+use server::Identity;
 
 mod search;
 pub mod server;
@@ -29,6 +34,20 @@ mod tests;
 /// The mark of the databases of a run: only what has it is ever dropped.
 const MARK: &str = "osdy.anonymize";
 const BINARY: &str = "COLLATE Latin1_General_100_BIN2";
+/// Who looks for a name finds it with other capitals and accents.
+const LOOSE: &str = "COLLATE Latin1_General_100_CI_AI";
+/// What a database just created has of its own, without what the server gives
+/// to all: the two permissions are given to `public` from 2016.
+const INVENTORY: &str = "(SELECT COUNT_BIG(*) FROM sys.objects WHERE is_ms_shipped = 0)
+     + (SELECT COUNT_BIG(*) FROM sys.triggers WHERE parent_class = 0 AND is_ms_shipped = 0)
+     + (SELECT COUNT_BIG(*) FROM sys.types WHERE is_user_defined = 1)
+     + (SELECT COUNT_BIG(*) FROM sys.assemblies WHERE is_user_defined = 1)
+     + (SELECT COUNT_BIG(*) FROM sys.schemas WHERE schema_id BETWEEN 5 AND 16383)
+     + (SELECT COUNT_BIG(*) FROM sys.database_principals WHERE principal_id BETWEEN 5 AND 16383)
+     + (SELECT COUNT_BIG(*) FROM sys.database_permissions WHERE major_id >= 0
+        AND NOT (class = 0 AND (type = 'CO' AND grantee_principal_id = 1
+                                OR type IN ('VWCK', 'VWCM') AND grantee_principal_id = 0)))
+     + (SELECT COUNT_BIG(*) FROM sys.extended_properties WHERE name <> N'osdy.anonymize')";
 /// The digits and letters a number has at most.
 const MAX_NUMBER: u32 = 64;
 
@@ -49,9 +68,9 @@ pub enum Phase {
     Rest,
     /// In the new database.
     Check,
-    /// The new one, to everyone.
-    Open,
     Drop,
+    /// The new one, to everyone, once the real data is gone.
+    Open,
 }
 
 impl Phase {
@@ -73,7 +92,7 @@ impl Phase {
 }
 
 /// A statement or more that go to the server together.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Batch {
     pub phase: Phase,
     /// What it is for, as [`Phase::label`].
@@ -84,9 +103,29 @@ pub struct Batch {
     pub database: String,
     pub sql: String,
     pub answer: Answer,
-    /// When it fails the run goes on and says it at the end. All the others
-    /// stop it.
+    /// The one that creates a module: when it fails the run goes on and says it
+    /// at the end. All the others stop it.
     pub may_fail: bool,
+}
+
+impl fmt::Debug for Batch {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "Batch({:?}, {}, {})",
+            self.phase, self.purpose, self.place
+        )
+    }
+}
+
+/// An error as a log or a report can have it: the server's own words may quote
+/// a value, and are only for the screen.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Failure {
+    pub number: u32,
+    pub phase: Phase,
+    pub purpose: &'static str,
+    pub place: String,
 }
 
 /// What a batch gives back.
@@ -125,13 +164,30 @@ pub enum Trouble {
     EmailInside,
     NameInside,
     NumberInside,
+    /// A known value is one of the words of a text.
+    WordInside,
     /// A module, a default or a check has a real value written in it.
     InCode,
+    /// The codes that were dealt among themselves: they are real ones, of
+    /// others.
+    Dealt,
+    /// The ones that say nothing and stay: zeros, signs, days that mean none.
+    Kept,
+    /// Invented ones that can be repeated, or be a real one of another.
+    MayRepeat,
+    /// The new database had something before anything was created in it.
+    NotEmpty,
     OtherRows,
     Lost,
     Original,
     NotInvented,
+    /// Rows that aren't the ones expected.
+    Different,
     Untrusted,
+    /// A trigger that isn't off.
+    TriggerOn,
+    /// The database with the real data is still there.
+    StillThere,
 }
 
 impl Trouble {
@@ -145,7 +201,11 @@ impl Trouble {
                 | Self::EmailInside
                 | Self::NameInside
                 | Self::NumberInside
+                | Self::WordInside
                 | Self::InCode
+                | Self::Dealt
+                | Self::Kept
+                | Self::MayRepeat
         )
     }
 
@@ -153,24 +213,46 @@ impl Trouble {
         match self {
             Self::TooLong => "It has values too long for this change.",
             Self::NoInvented => "Some of its values have no invented one.",
-            Self::DoesNotFit => "Some invented values don't fit in it.",
+            Self::DoesNotFit => "Some new values don't fit in it, or it can't hold their letters.",
             Self::Repeated => "Some values would be repeated, and it doesn't allow it.",
             Self::Broken => "The invented values don't pass it: it is created without checking.",
             Self::RealValue => "It has real values of another column that is changed.",
             Self::EmailInside => "It has emails inside.",
             Self::NameInside => "It has known names inside.",
             Self::NumberInside => "It has known phones or numbers inside.",
+            Self::WordInside => "It has known values among its words.",
             Self::InCode => "It has a real value written in its code.",
+            Self::Dealt => "There are too few codes like these: each takes a real one of another.",
+            Self::Kept => "Some of its values say nothing of anyone and stay.",
+            Self::MayRepeat => "Its invented values can be repeated, or be a real one of another.",
+            Self::NotEmpty => "The new database isn't empty: the server's model has something.",
             Self::OtherRows => "It doesn't have all of its rows.",
             Self::Lost => "Some of its values were lost.",
             Self::Original => "It still has original values.",
             Self::NotInvented => "It has values that weren't invented.",
+            Self::Different => "Some of its rows aren't the expected ones.",
+            Self::TriggerOn => "Some trigger is on.",
+            Self::StillThere => "The copy with the real data is still on the server.",
             Self::Untrusted => "The server didn't check all of the foreign keys.",
         }
     }
 }
 
+/// What can be said when a search finds nothing. Never that there is no real
+/// data.
+pub const NO_MATCHES: &str = "No matches in what was looked at.";
+
 impl Batch {
+    /// What to keep of an error, without its words.
+    pub fn failure(&self, number: u32) -> Failure {
+        Failure {
+            number,
+            phase: self.phase,
+            purpose: self.purpose,
+            place: self.place.clone(),
+        }
+    }
+
     /// How many times each of its problems was found, without the ones that
     /// weren't. `None` when the answer isn't what was asked for: nothing can be
     /// said from it, and the run has to stop.
@@ -195,28 +277,22 @@ impl Batch {
     }
 }
 
-/// Whether the server's words for this error may have a value of a row in
-/// them, as 2627, 2601, 2628, 245 or 8114 do. Then they are only for the
-/// screen: a log or a report gets the number and the place. It is so for any
-/// that isn't known to name only objects.
-pub fn quotes_values(error: u32) -> bool {
-    !matches!(
-        error,
-        // Constraints and names of objects.
-        207 | 208 | 547 | 1801 | 2714 | 3701
-        // Files, backups and the state of a database.
-        | 1222 | 3154 | 3159 | 3257 | 5093 | 5170
-        // The ones of these batches.
-        | 50000
-    )
-}
-
 /// What a person chose for a column.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum Decision {
     /// Any but [`Rule::Fixed`], which needs its text.
     Rule(Rule),
     Fixed(String),
+}
+
+/// Without the text: it may be someone's.
+impl fmt::Debug for Decision {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Rule(rule) => write!(f, "{rule:?}"),
+            Self::Fixed(_) => f.write_str("Fixed(…)"),
+        }
+    }
 }
 
 /// The databases of a run.
@@ -228,6 +304,8 @@ pub struct Names {
     pub source: String,
     /// The one with the lists: the same one, when it was restored.
     pub temporary: String,
+    /// What [`server::restore`] answered of it.
+    pub made: Identity,
     pub new: String,
 }
 
@@ -237,8 +315,9 @@ pub struct Source<'a> {
     /// As [`classify`](super::classify()) took them, and its answer.
     pub tables: &'a [Table],
     pub findings: &'a [Vec<Finding>],
-    /// For each column. `None` is enough where nothing was proposed
-    /// ([`Group::Stays`]) and in the ones that follow another.
+    /// For each column. `None` is enough in the ones that follow another and in
+    /// what the server writes. What stays as it is was confirmed too, though
+    /// all at once.
     pub decisions: &'a [Vec<Option<Decision>>],
     pub structure: &'a Structure,
     /// The database's.
@@ -260,12 +339,17 @@ pub enum Refusal {
     Unknown(String),
     /// The names of the databases, or the run's.
     Names,
-    /// Found before, and it can't go on with it.
+    /// Found, and it can't go on with it, or the person didn't accept it.
     Found(Problem),
+    /// A batch didn't answer, or not what was asked: by its place.
+    Unanswered(String),
+    /// The source isn't as it was when it was decided.
+    Changed,
+    /// It isn't the database of this run.
+    NotOurs,
 }
 
 /// A column with what is done with it.
-#[derive(Debug)]
 struct Way<'a> {
     of: &'a Column,
     id: ColumnId,
@@ -353,6 +437,46 @@ impl Way<'_> {
         }
     }
 
+    /// Whether a new text, `text`, is longer than the column in bytes, or has
+    /// letters that its code page would change without a word.
+    fn unfit(&self, text: &str) -> Option<String> {
+        let length = i64::from(self.of.max_length);
+        let (wide, limit) = match self.data {
+            DataType::Text(Some(room)) => (length == i64::from(room) * 2, Some(length)),
+            _ => (self.of.kind.starts_with('n'), None),
+        };
+        let kind = if wide {
+            "nvarchar(max)"
+        } else {
+            "varchar(max)"
+        };
+        let stored = format!("CONVERT({kind}, {text} COLLATE {})", self.collation.name());
+        let longer = limit.map(|limit| format!("DATALENGTH({stored}) > {limit}"));
+        let other = (!wide)
+            .then(|| format!("CONVERT(nvarchar(max), {stored}) {BINARY} <> {text} {BINARY}"));
+        let tests: Vec<_> = longer.into_iter().chain(other).collect();
+        (!tests.is_empty()).then(|| tests.join(" OR "))
+    }
+
+    /// Its value of `of` in a type that `EXCEPT` takes, and with every
+    /// difference.
+    fn comparable(&self, of: &str) -> String {
+        let column = self.column(of);
+        match self.data {
+            DataType::Text(Some(room)) if room <= 4_000 => {
+                format!("CONVERT(nvarchar(4000), {column}) {BINARY}")
+            }
+            DataType::Text(_) | DataType::Xml | DataType::Json => {
+                format!("CONVERT(nvarchar(max), {column}) {BINARY}")
+            }
+            DataType::Binary => format!("CONVERT(varbinary(max), {column})"),
+            DataType::Opaque if matches!(&*self.of.kind, "geography" | "geometry") => {
+                format!("CONVERT(varbinary(max), {column})")
+            }
+            _ => column,
+        }
+    }
+
     /// What goes in its place, from the source's row `s` and the row `m` of its
     /// list. A value that the list doesn't have gives `NULL`, never itself.
     fn value(&self, m: &str) -> String {
@@ -393,7 +517,6 @@ impl Way<'_> {
 }
 
 /// A table with what is done with each column, in the structure's order.
-#[derive(Debug)]
 struct Filled<'a> {
     of: &'a Made,
     rows: u64,
@@ -435,11 +558,107 @@ impl Filled<'_> {
 }
 
 /// The whole of a run, but for its temporary databases.
-#[derive(Debug)]
 pub struct Script<'a> {
     names: Names,
     source: Source<'a>,
     tables: Vec<Filled<'a>>,
+}
+
+impl fmt::Debug for Script<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Script({} tables)", self.tables.len())
+    }
+}
+
+/// A script whose findings were all answered and accepted.
+#[derive(Debug)]
+pub struct Ready<'s, 'a> {
+    script: &'s Script<'a>,
+    /// The checks that the new values break.
+    broken: Vec<Problem>,
+}
+
+impl<'s, 'a> Ready<'s, 'a> {
+    /// The batch that makes the new database: its answer is for
+    /// [`copy`](Self::copy). `again`: the structure, read again now. If it
+    /// isn't the one that was decided, there may be something nobody saw.
+    pub fn create(&self, again: &Structure) -> Result<Batch, Refusal> {
+        if again != self.script.source.structure {
+            return Err(Refusal::Changed);
+        }
+        Ok(self.script.create())
+    }
+
+    pub fn copy(&self, made: &Identity) -> Result<Copy<'s, 'a>, Refusal> {
+        if made.run != self.script.names.run {
+            return Err(Refusal::NotOurs);
+        }
+        Ok(Copy {
+            script: self.script,
+            made: made.clone(),
+            batches: self.script.copy(made, &self.broken),
+        })
+    }
+}
+
+/// What fills the new database and checks it.
+#[derive(Debug)]
+pub struct Copy<'s, 'a> {
+    script: &'s Script<'a>,
+    made: Identity,
+    batches: Vec<Batch>,
+}
+
+impl<'s, 'a> Copy<'s, 'a> {
+    pub fn batches(&self) -> &[Batch] {
+        &self.batches
+    }
+
+    /// `answers`: what each of its batches gave, in order; empty for a module
+    /// that couldn't be created.
+    pub fn checked(self, answers: &[ResultSet]) -> Result<Checked<'s, 'a>, Refusal> {
+        match answered(&self.batches, answers)?.into_iter().next() {
+            Some(problem) => Err(Refusal::Found(problem)),
+            None => Ok(Checked {
+                script: self.script,
+                made: self.made,
+            }),
+        }
+    }
+}
+
+/// A new database in which nothing wrong was found, still closed.
+#[derive(Debug)]
+pub struct Checked<'s, 'a> {
+    script: &'s Script<'a>,
+    made: Identity,
+}
+
+impl Checked<'_, '_> {
+    pub fn drop_temporary(&self) -> Batch {
+        let names = &self.script.names;
+        server::drop_database(&names.temporary, &names.made)
+    }
+
+    /// `dropped`: what [`drop_temporary`](Self::drop_temporary) answered.
+    pub fn open(&self, dropped: &ResultSet) -> Result<Vec<Batch>, Refusal> {
+        let batch = self.drop_temporary();
+        match answered(&[batch], std::slice::from_ref(dropped))?.pop() {
+            Some(problem) => Err(Refusal::Found(problem)),
+            None => Ok(self.script.open(&self.made)),
+        }
+    }
+}
+
+/// What was found by all of the batches. They all have to have answered.
+fn answered(batches: &[Batch], answers: &[ResultSet]) -> Result<Vec<Problem>, Refusal> {
+    let mut found = Vec::new();
+    for (at, batch) in batches.iter().enumerate() {
+        let problems = answers.get(at).and_then(|answer| batch.problems(answer));
+        let problems = problems.ok_or_else(|| Refusal::Unanswered(batch.place.clone()))?;
+        found.extend(problems.into_iter().map(|(problem, _)| problem));
+    }
+    Ok(found)
 }
 
 impl<'a> Script<'a> {
@@ -495,7 +714,7 @@ impl<'a> Script<'a> {
     }
 
     /// The lists, and everything that can be known before there is a new
-    /// database. What is found goes to [`copy`](Self::copy). In
+    /// database. What they find is for [`accept`](Self::accept). In
     /// [`Phase::Lists`] the first thing found stops it: the next ones would
     /// fail. In [`Phase::Search`] all of them run, to tell it all at once.
     pub fn prepare(&self) -> Vec<Batch> {
@@ -505,23 +724,36 @@ impl<'a> Script<'a> {
         batches
     }
 
-    /// The new database, whole and checked. `found`: what [`prepare`] found and
-    /// the person let be. It isn't ready until every batch of
-    /// [`Phase::Check`] finds nothing; only then do the ones of
-    /// [`Phase::Open`] run.
-    ///
-    /// [`prepare`]: Self::prepare
-    pub fn copy(&self, found: &[Problem]) -> Result<Vec<Batch>, Refusal> {
-        if let Some(problem) = found.iter().find(|problem| problem.trouble.stops()) {
+    /// `answers`: what each batch of [`prepare`](Self::prepare) gave, in order.
+    /// `accepted`: what was found and the person lets be.
+    pub fn accept(
+        &self,
+        answers: &[ResultSet],
+        accepted: &[Problem],
+    ) -> Result<Ready<'_, 'a>, Refusal> {
+        let mut found = answered(&self.prepare(), answers)?;
+        let refused = |problem: &&Problem| problem.trouble.stops() || !accepted.contains(problem);
+        if let Some(problem) = found.iter().find(refused) {
             return Err(Refusal::Found(problem.clone()));
         }
-        let mut batches = self.create();
+        found.retain(|problem| problem.trouble == Trouble::Broken);
+        Ok(Ready {
+            script: self,
+            broken: found,
+        })
+    }
+
+    fn copy(&self, made: &Identity, broken: &[Problem]) -> Vec<Batch> {
+        let mut batches = self.settings();
         batches.extend(self.structure_first());
         batches.extend(self.fill());
-        batches.extend(self.structure_last(found));
+        batches.extend(self.structure_last(broken));
+        for batch in &mut batches {
+            server::prove(batch, &self.names.new, made);
+        }
+        // These only read.
         batches.extend(self.check());
-        batches.extend(self.open());
-        Ok(batches)
+        batches
     }
 
     /// The bytes the lists may take, when all the values are different: 2 KB
@@ -629,8 +861,10 @@ impl<'a> Script<'a> {
                     _ => false,
                 };
                 let count = format!(
-                    "COUNT_BIG(CASE WHEN LEN(CONVERT(nvarchar(max), {})) > {most} THEN 1 END)",
-                    way.column("s")
+                    "COUNT_BIG(CASE WHEN DATALENGTH(RTRIM(CONVERT(nvarchar(max), {}))) > {} THEN 1 END)",
+                    way.column("s"),
+                    // In UTF-16: `LEN` counts an emoji once in some collations.
+                    most * 2
                 );
                 longer.then(|| (table.problem(Trouble::TooLong, way), count))
             });
@@ -661,6 +895,17 @@ impl<'a> Script<'a> {
                 place: list.table().into(),
                 ..batch("Invented values", rules::draw(list, in_numbers))
             });
+        }
+        self.proved(batches)
+    }
+
+    /// The batches that write in the temporary database, with its proof.
+    fn proved(&self, mut batches: Vec<Batch>) -> Vec<Batch> {
+        for batch in batches
+            .iter_mut()
+            .filter(|batch| batch.answer == Answer::Nothing)
+        {
+            server::prove(batch, &self.names.temporary, &self.names.made);
         }
         batches
     }
@@ -733,9 +978,9 @@ WHEN NOT MATCHED THEN INSERT (original, {limit}) VALUES (d.v, d.most);"
         from
     }
 
-    /// A table as it will be, each column with its own name, the computed ones
-    /// from the changed values.
-    fn projection(&self, table: &Filled) -> String {
+    /// A table as it will be, each column with its own name, without the
+    /// computed ones.
+    fn stored(&self, table: &Filled) -> String {
         let stored = table.ways.iter().enumerate();
         let stored = stored.filter(|(_, way)| way.of.computed.is_none());
         let stored = stored.map(|(at, way)| {
@@ -746,11 +991,17 @@ WHEN NOT MATCHED THEN INSERT (original, {limit}) VALUES (d.v, d.most);"
             )
         });
         let stored: Vec<_> = stored.collect();
-        let rows = format!(
+        format!(
             "SELECT {}\nFROM {}",
             stored.join(",\n       "),
             self.joined(table)
-        );
+        )
+    }
+
+    /// As [`stored`](Self::stored), with the computed ones from the changed
+    /// values.
+    fn projection(&self, table: &Filled) -> String {
+        let rows = self.stored(table);
         let computed = table.ways.iter().filter_map(|way| {
             let definition = way.of.computed.as_ref()?;
             Some(format!(",\n       {definition} AS {}", ident(&way.of.name)))
@@ -823,38 +1074,63 @@ WHEN NOT MATCHED THEN INSERT (original, {limit}) VALUES (d.v, d.most);"
         batches
     }
 
-    fn create(&self) -> Vec<Batch> {
+    fn create(&self) -> Batch {
         let new = ident(&self.names.new);
-        let master = |purpose, sql| Batch {
+        // The server decides whether a name is taken. In the same batch it is
+        // closed and marked: nobody finds it otherwise.
+        let sql = format!(
+            "IF DB_ID({}) IS NOT NULL
+BEGIN
+    RAISERROR(N'There is already a database with this name: nothing was created.', 16, 1);
+    RETURN;
+END;
+CREATE DATABASE {new} COLLATE {};
+IF @@ERROR <> 0 RETURN;
+ALTER DATABASE {new} SET RESTRICTED_USER WITH ROLLBACK IMMEDIATE;
+{}",
+            literal(&self.names.new),
+            self.source.collation.name(),
+            server::mark_and_identify(&self.names.new, &self.names.run)
+        );
+        Batch {
             database: "master".into(),
-            place: new.clone(),
-            ..self.batch(Phase::Create, purpose, sql)
-        };
-        vec![
-            // It fails when there is one with its name, and nothing goes on
-            // after an error.
-            master(
-                "The new database",
-                format!(
-                    "CREATE DATABASE {new} COLLATE {};",
-                    self.source.collation.name()
-                ),
-            ),
-            // Query Store came with SQL Server 2016.
-            master(
-                "Closed to others, with a small log",
-                format!(
-                    "ALTER DATABASE {new} SET RESTRICTED_USER WITH ROLLBACK IMMEDIATE;
-ALTER DATABASE {new} SET RECOVERY SIMPLE;
+            place: new,
+            answer: Answer::Identity,
+            ..self.batch(Phase::Create, "The new database, closed to others", sql)
+        }
+    }
+
+    fn settings(&self) -> Vec<Batch> {
+        let new = ident(&self.names.new);
+        // Query Store came with SQL Server 2016.
+        let options = format!(
+            "ALTER DATABASE {new} SET RECOVERY SIMPLE;
 ALTER DATABASE {new} SET COMPATIBILITY_LEVEL = {};
 IF EXISTS (SELECT 1 FROM sys.all_objects WHERE name = N'database_query_store_options')
     EXEC({});",
-                    self.source.compatibility,
-                    literal(&format!("ALTER DATABASE {new} SET QUERY_STORE = OFF;"))
-                ),
+            self.source.compatibility,
+            literal(&format!("ALTER DATABASE {new} SET QUERY_STORE = OFF;"))
+        );
+        let empty = Problem {
+            trouble: Trouble::NotEmpty,
+            place: new.clone(),
+            columns: Vec::new(),
+        };
+        vec![
+            Batch {
+                database: "master".into(),
+                place: new.clone(),
+                ..self.batch(Phase::Create, "With a small log", options)
+            },
+            // It starts as a copy of `model`, where anyone may have left
+            // something: what this app didn't write can't be there.
+            self.counting(
+                Phase::Create,
+                "Nothing in it yet",
+                new,
+                vec![(empty, INVENTORY.into())],
+                "(SELECT 1 AS x) AS x",
             ),
-            server::mark(Phase::Create, &self.names.new, &self.names.run),
-            server::identify(Phase::Create, &self.names.new),
         ]
     }
 
@@ -867,16 +1143,18 @@ IF EXISTS (SELECT 1 FROM sys.all_objects WHERE name = N'database_query_store_opt
         let schemas = structure.schemas.iter();
         let mut batches: Vec<_> = schemas.map(|sql| batch("Schema", "", sql)).collect();
         for piece in &structure.first {
-            let (purpose, name, all) = match piece {
+            match piece {
                 Piece::Object(object) => {
-                    ("What the tables use", object.name.clone(), &object.batches)
+                    let all = created(object).into_iter();
+                    let all = all.map(|(sql, _)| batch("What the tables use", &object.name, &sql));
+                    batches.extend(all);
                 }
                 Piece::Table(at) => {
                     let table = &structure.tables[*at];
-                    ("Table", table.qualified(), &table.create)
+                    let all = table.create.iter();
+                    batches.extend(all.map(|sql| batch("Table", &table.qualified(), sql)));
                 }
-            };
-            batches.extend(all.iter().map(|sql| batch(purpose, &name, sql)));
+            }
         }
         batches
     }
@@ -891,22 +1169,36 @@ IF EXISTS (SELECT 1 FROM sys.all_objects WHERE name = N'database_query_store_opt
             let (names, values): (Vec<_>, Vec<_>) = stored
                 .map(|(at, way)| (ident(&way.of.name), way.value(&format!("m{at}"))))
                 .unzip();
-            let to = format!("{}.{}", ident(&self.names.new), table.of.qualified());
+            let from = table.of.qualified();
+            let to = format!("{}.{from}", ident(&self.names.new));
             let insert = format!(
                 "INSERT INTO {to} WITH (TABLOCK)\n       ({})\nSELECT {}\nFROM {};",
                 names.join(", "),
                 values.join(",\n       "),
                 self.joined(table)
             );
-            let sql = if table.ways.iter().any(|way| way.of.identity) {
-                let name = literal(&table.of.qualified());
+            let identity = table.ways.iter().find(|way| way.of.identity);
+            let sql = if names.is_empty() {
+                // As many rows as it has, all of them written by the server.
+                format!(
+                    "MERGE {to} WITH (TABLOCK) AS n USING {from} AS s ON 1 = 0
+WHEN NOT MATCHED THEN INSERT DEFAULT VALUES;"
+                )
+            } else if let Some(way) = identity {
+                let column = ident(&way.of.name);
                 let reseed = format!("DBCC CHECKIDENT ({}, RESEED, ", literal(&to));
+                // From what was written: the source's last one says how many
+                // were deleted.
                 format!(
                     "SET IDENTITY_INSERT {to} ON;\n{insert}\nSET IDENTITY_INSERT {to} OFF;
-DECLARE @last nvarchar(40) = (SELECT CONVERT(nvarchar(40), last_value)
-                              FROM sys.identity_columns WHERE object_id = OBJECT_ID({name}));
+DECLARE @last nvarchar(40) = (SELECT CONVERT(nvarchar(40),
+        CASE WHEN CONVERT(decimal(38, 0), i.increment_value) > 0 THEN n.most ELSE n.least END)
+    FROM sys.identity_columns AS i
+    CROSS JOIN (SELECT MAX({column}) AS most, MIN({column}) AS least FROM {to}) AS n
+    WHERE i.object_id = OBJECT_ID({}));
 IF @last IS NOT NULL
     EXEC({} + @last + N') WITH NO_INFOMSGS;');",
+                    literal(&from),
                     literal(&reseed)
                 )
             } else {
@@ -920,7 +1212,7 @@ IF @last IS NOT NULL
         batches.collect()
     }
 
-    fn structure_last(&self, found: &[Problem]) -> Vec<Batch> {
+    fn structure_last(&self, broken: &[Problem]) -> Vec<Batch> {
         let batch = |purpose, place: &str, sql: &String| Batch {
             place: place.into(),
             ..self.batch(Phase::Rest, purpose, sql.clone())
@@ -934,7 +1226,7 @@ IF @last IS NOT NULL
         for table in &self.tables {
             for check in &table.of.checks {
                 let problem = table.broken(check);
-                let create = if found.contains(&problem) {
+                let create = if broken.contains(&problem) {
                     &check.unchecked
                 } else {
                     &check.create
@@ -951,9 +1243,9 @@ IF @last IS NOT NULL
             }
         }
         for object in &self.source.structure.last {
-            batches.extend(object.batches.iter().map(|sql| Batch {
-                may_fail: true,
-                ..batch("View, procedure, function or trigger", &object.name, sql)
+            batches.extend(created(object).into_iter().map(|(sql, creates)| Batch {
+                may_fail: creates,
+                ..batch("View, procedure, function or trigger", &object.name, &sql)
             }));
         }
         batches
@@ -965,22 +1257,68 @@ IF @last IS NOT NULL
         for table in &self.tables {
             batches.push(self.check_rows(table));
             batches.extend(self.check_values(table));
+            batches.extend(self.check_each(table));
         }
         let keys = self.tables.iter().flat_map(|table| &table.of.foreign);
         let before = keys.filter(|key| key.untrusted).count();
-        let problem = Problem {
-            trouble: Trouble::Untrusted,
+        let problem = |trouble| Problem {
+            trouble,
             place: String::new(),
             columns: Vec::new(),
         };
+        let on = "(SELECT COUNT_BIG(*) FROM sys.triggers WHERE is_disabled = 0)";
         batches.push(self.counting(
             Phase::Check,
-            "Foreign keys",
+            "Foreign keys and triggers",
             String::new(),
-            vec![(problem, format!("ABS(COUNT_BIG(*) - {before})"))],
+            vec![
+                (
+                    problem(Trouble::Untrusted),
+                    format!("ABS(COUNT_BIG(*) - {before})"),
+                ),
+                (problem(Trouble::TriggerOn), on.into()),
+            ],
             "sys.foreign_keys WHERE is_not_trusted = 1",
         ));
         batches
+    }
+
+    /// Row by row, what was expected with what is there. Without the columns
+    /// that the server writes and the emptied ones.
+    fn check_each(&self, table: &Filled) -> Option<Batch> {
+        let ways = table.ways.iter();
+        let ways = ways.filter(|way| !way.of.is_servers() && way.rule != Rule::Empty);
+        let ways: Vec<_> = ways.collect();
+        if ways.is_empty() {
+            return None;
+        }
+        let all = |of: &str| {
+            let columns = ways.iter().enumerate();
+            let columns = columns.map(|(at, way)| format!("{} AS e{at}", way.comparable(of)));
+            columns.collect::<Vec<_>>().join(", ")
+        };
+        let place = table.of.qualified();
+        let expected = format!("SELECT {} FROM ({}) AS p", all("p"), self.stored(table));
+        let there = format!(
+            "SELECT {} FROM {}.{place} AS n",
+            all("n"),
+            ident(&self.names.new)
+        );
+        let from = format!(
+            "(SELECT COUNT_BIG(*) AS c FROM ({expected}\nEXCEPT\n{there}) AS x) AS a\n\
+             CROSS JOIN (SELECT COUNT_BIG(*) AS c FROM ({there}\nEXCEPT\n{expected}) AS x) AS b"
+        );
+        let problem = Problem {
+            trouble: Trouble::Different,
+            place: place.clone(),
+            columns: Vec::new(),
+        };
+        let asked = vec![(problem, "a.c + b.c".into())];
+        Some(Batch {
+            // The expected ones are made where its rows are.
+            database: self.names.source.clone(),
+            ..self.counting(Phase::Check, "Row by row", place, asked, &from)
+        })
     }
 
     fn check_rows(&self, table: &Filled) -> Batch {
@@ -1047,7 +1385,11 @@ IF @last IS NOT NULL
             } else if way.is_text() {
                 way.has_value("s")
             } else {
-                format!("DATALENGTH({column}) > 0")
+                // A `binary(n)` is never shorter: empty, it is all zeros.
+                format!(
+                    "REPLACE(CONVERT(varchar(max), CONVERT(varbinary(max), {column}), 2), '0', '') \
+                     <> ''"
+                )
             };
             asked.push((
                 table.problem(Trouble::NotInvented, way),
@@ -1058,73 +1400,103 @@ IF @last IS NOT NULL
         (!asked.is_empty()).then(|| self.counting(Phase::Check, purpose, place, asked, &from))
     }
 
-    fn open(&self) -> Vec<Batch> {
+    fn open(&self, made: &Identity) -> Vec<Batch> {
         let new = ident(&self.names.new);
         let batch = |purpose, sql| Batch {
             place: new.clone(),
+            database: "master".into(),
             ..self.batch(Phase::Open, purpose, sql)
         };
         let mut batches = vec![
-            Batch {
-                database: "master".into(),
-                ..batch(
-                    "Open to everyone",
-                    format!("ALTER DATABASE {new} SET MULTI_USER;"),
-                )
-            },
+            batch(
+                "Open to everyone",
+                format!("ALTER DATABASE {new} SET MULTI_USER;"),
+            ),
             batch(
                 "Without its mark",
-                format!("EXEC sys.sp_dropextendedproperty @name = N'{MARK}';"),
+                format!("EXEC {new}.sys.sp_dropextendedproperty @name = N'{MARK}';"),
             ),
         ];
-        let watching = self.source.structure.watching.iter();
-        // One that couldn't be created can't be turned on.
-        batches.extend(watching.map(|sql| Batch {
-            may_fail: true,
-            ..batch("Triggers of the database", sql.clone())
-        }));
+        for batch in &mut batches {
+            server::prove(batch, &self.names.new, made);
+        }
         batches
     }
 }
 
+/// The batches of an object, and whether each one creates it. That one has to
+/// be alone in its batch, and it goes after the proof: as a text.
+fn created(object: &Object) -> Vec<(String, bool)> {
+    let batches = object.batches.iter().enumerate();
+    let batches = batches.map(|(at, sql)| match at == object.create {
+        true => (format!("EXEC({});", literal(sql)), true),
+        false => (sql.clone(), false),
+    });
+    batches.collect()
+}
+
 /// For each changed column of `s` joined with its lists: the values without an
-/// invented one, and the ones it has no room for.
+/// invented one, the ones it has no room or letters for, and what the person
+/// has to know of the others.
 fn invented(table: &Filled) -> Vec<(Problem, String)> {
     let mut asked = Vec::new();
-    for (at, way, list) in table.listed() {
+    let rows = |test: String| format!("COUNT_BIG(CASE WHEN {test} THEN 1 END)");
+    for (at, way) in table.changed() {
+        let Some(list) = way.list() else {
+            if way.rule == Rule::Fixed {
+                let text = literal(way.fixed);
+                if let Some(unfit) = way.unfit(&text) {
+                    asked.push((table.problem(Trouble::DoesNotFit, way), rows(unfit)));
+                }
+                // One of its own values, chosen as the text for all.
+                let same = format!(
+                    "CONVERT(nvarchar(max), {}) {LOOSE} = {text}",
+                    way.column("s")
+                );
+                asked.push((table.problem(Trouble::RealValue, way), rows(same)));
+            }
+            continue;
+        };
         let fresh = match list {
             List::Day => "shift",
             _ => "fresh",
         };
-        let missing = format!(
-            "COUNT_BIG(CASE WHEN {} AND m{at}.{fresh} IS NULL THEN 1 END)",
-            way.has_value("s")
-        );
-        asked.push((table.problem(Trouble::NoInvented, way), missing));
-        if let DataType::Text(Some(room)) = way.data {
-            // In bytes: a character of a UTF-8 column can take more than one.
-            let kind = match i64::from(way.of.max_length) == i64::from(room) * 2 {
-                true => "nvarchar(max)",
-                false => "varchar(max)",
-            };
-            let longer = format!(
-                "COUNT_BIG(CASE WHEN DATALENGTH(CONVERT({kind}, m{at}.fresh COLLATE {})) > {} \
-                 THEN 1 END)",
-                way.collation.name(),
-                way.of.max_length
-            );
-            asked.push((table.problem(Trouble::DoesNotFit, way), longer));
+        let missing = format!("{} AND m{at}.{fresh} IS NULL", way.has_value("s"));
+        asked.push((table.problem(Trouble::NoInvented, way), rows(missing)));
+        if way.is_text()
+            && let Some(unfit) = way.unfit(&format!("m{at}.fresh"))
+        {
+            asked.push((table.problem(Trouble::DoesNotFit, way), rows(unfit)));
+        }
+        let mut values = |trouble, test: &str| {
+            let count =
+                format!("COUNT_BIG(DISTINCT CASE WHEN m{at}.{test} THEN m{at}.original END)");
+            asked.push((table.problem(trouble, way), count));
+        };
+        match list {
+            List::Day => values(Trouble::Kept, "shift = 0"),
+            List::Number | List::Phone => {
+                values(Trouble::Kept, "how = 2");
+                values(Trouble::Dealt, "how = 1");
+            }
+            List::Name | List::Given | List::Surname | List::Company => {
+                values(Trouble::MayRepeat, "how = 1");
+            }
+            List::Email | List::Address => {}
         }
     }
     asked
 }
 
+/// What is wrong at first sight. Whether two names are the same one is for the
+/// server to say, when it creates.
 fn good_names(names: &Names) -> bool {
     let run = |c: char| c.is_ascii_hexdigit() || c == '-';
     let same = |a: &str, b: &str| a.to_lowercase() == b.to_lowercase();
     let all = [&names.source, &names.temporary, &names.new];
     !names.run.is_empty()
         && names.run.chars().all(run)
+        && names.made.run == names.run
         && all
             .iter()
             .all(|name| !name.trim().is_empty() && !is_system(name))
@@ -1150,7 +1522,6 @@ fn way<'a>(source: Source<'a>, of: &'a Column, id: ColumnId) -> Result<Way<'a>, 
         Some(Decision::Fixed(text)) => (Rule::Fixed, text.as_str()),
         Some(Decision::Rule(Rule::Fixed)) => return Err(Refusal::NotOffered(id)),
         Some(Decision::Rule(rule)) => (*rule, ""),
-        None if found.group == Group::Stays => (Rule::Keep, ""),
         None => return Err(Refusal::Undecided(id)),
     };
     let servers = described.computed || described.data == DataType::RowVersion;

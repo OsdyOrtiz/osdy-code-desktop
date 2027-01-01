@@ -4,6 +4,7 @@ use super::rules::{self, Collation, List};
 use super::*;
 use crate::sql::tokens::tokens;
 
+const YEAR: u32 = 2027;
 const INT: DataType = DataType::Integer(i32::MAX as u64);
 const BIGINT: DataType = DataType::Integer(i64::MAX as u64);
 
@@ -38,7 +39,7 @@ fn many(values: &[&'static str], count: usize) -> Vec<&'static str> {
 }
 
 fn one(column: Column) -> Finding {
-    classify(&[table("T", vec![column])], &[])
+    classify(&[table("T", vec![column])], &[], YEAR)
         .remove(0)
         .remove(0)
 }
@@ -349,13 +350,69 @@ fn a_sample_speaks_though_the_name_does_not() {
         (found.kind, found.group, found.matched),
         (Kind::Email, Undecided, 1)
     );
-    // A weak shape, from 30 %.
+    // A weak shape in a number, from 30 %.
     let with = |good: usize| {
         let mut values = many(&["99871204"], good);
-        values.extend(many(&["A-1"], 100 - good));
-        one(column("Campo", text(20), &values)).group
+        values.extend(many(&["17"], 100 - good));
+        one(column("Campo", INT, &values)).group
     };
     assert_eq!((with(30), with(29)), (Undecided, Stays));
+}
+
+#[test]
+fn a_single_name_phone_or_number_in_a_text_is_asked() {
+    for (value, kind) in [
+        ("Entregado ayer a Karla Banegas", Kind::Person),
+        ("KARLA BANEGAS", Kind::Person),
+        ("llamar al 9987-1204", Kind::Phone),
+        ("01234567-8", Kind::Identity),
+        ("ver 0801-1985-02341", Kind::Identity),
+        ("a ana@x.hn", Kind::Email),
+    ] {
+        let mut values = many(&["Pendiente", "En ruta", "Listo"], 200);
+        values.push(value);
+        let found = one(column("Estado", text(60), &values));
+        assert_eq!(
+            (found.kind, found.group, found.reason, found.matched),
+            (kind, Group::Undecided, Reason::SomeValues, 1),
+            "{value}"
+        );
+    }
+}
+
+#[test]
+fn a_text_in_another_script_is_asked() {
+    for value in ["Ελένη Παππά", "Иван Петров", "王小明", "محمد"] {
+        let mut values = many(&["A-1"], 200);
+        values.push(value);
+        let found = one(column("Campo", text(60), &values));
+        assert_eq!(
+            (found.group, found.reason),
+            (Group::Undecided, Reason::OtherScript),
+            "{value}"
+        );
+    }
+    let found = sampled("Campo", text(60), &["Ñandú ªº ß", "señal 5 µm"]);
+    assert_eq!(found.group, Group::Stays);
+}
+
+#[test]
+fn dates_that_look_like_births_are_asked() {
+    let births = &["1985-03-14", "1990-01-01", "1972-11-30", "2001-06-02"];
+    let found = sampled("Fecha1", DataType::Date, births);
+    assert_eq!(
+        (found.kind, found.group, found.reason),
+        (Kind::Birth, Group::Undecided, Reason::LooksLikeBirths)
+    );
+    for others in [
+        // Of now, the day that means none, and all of one year.
+        &["2024-01-05 10:00:00", "2026-02-01", "2025-12-31"][..],
+        &["1900-01-01", "1900-01-01", "2024-01-05"],
+        &["2003-01-05", "2003-02-05", "2003-03-05"],
+    ] {
+        let found = sampled("Fecha1", DataType::Date, others);
+        assert_eq!(found.group, Group::Stays, "{others:?}");
+    }
 }
 
 #[test]
@@ -466,7 +523,7 @@ fn a_sample_without_values_is_never_proof() {
     assert_eq!(one(few.clone()).reason, Reason::FewValues);
     let mut whole = table("T", vec![few]);
     whole.rows = 2;
-    assert_eq!(classify(&[whole], &[])[0][0].group, Group::Stays);
+    assert_eq!(classify(&[whole], &[], YEAR)[0][0].group, Group::Stays);
 }
 
 #[test]
@@ -478,7 +535,7 @@ fn a_given_name_is_told_by_its_surname() {
             column("NombreCompleto", text(60), &many(PEOPLE, 40)),
         ]
     };
-    let found = &classify(&[table("T", columns())], &[])[0];
+    let found = &classify(&[table("T", columns())], &[], YEAR)[0];
     let kinds = [found[0].kind, found[1].kind, found[2].kind];
     assert_eq!(kinds, [Kind::Given, Kind::Surname, Kind::Person]);
     assert_eq!(one(columns().remove(0)).kind, Kind::Person);
@@ -524,7 +581,7 @@ fn a_foreign_key_follows_its_key() {
         ForeignKey(vec![(id(0, 0), id(1, 0))]),
         ForeignKey(vec![(id(1, 0), id(2, 0))]),
     ];
-    let found = classify(&tables, &keys);
+    let found = classify(&tables, &keys, YEAR);
     for follower in [&found[0][0], &found[1][0]] {
         assert_eq!(follower.follows, Some(id(2, 0)));
         assert_eq!(follower.group, Group::Change(Rule::Number));
@@ -557,7 +614,7 @@ fn cycles_composites_and_keys_to_the_same_table_are_one_group_each() {
         both(1, 0),
         ForeignKey(vec![(id(0, 2), id(0, 0))]),
     ];
-    let found = classify(&tables, &keys);
+    let found = classify(&tables, &keys, YEAR);
     let follows = [
         &found[0][0],
         &found[0][1],
@@ -581,20 +638,25 @@ fn a_group_that_disagrees_is_asked_and_offers_what_all_can_take() {
     let found = classify(
         &pair(code("Codigo", &["A-1"]), code("Identidad", &["A-1"])),
         &key,
+        YEAR,
     );
     assert_eq!(
         (found[0][0].group, found[0][0].kind),
         (Group::Undecided, Kind::Identity)
     );
     assert_eq!(found[0][0].reason, Reason::OnlyName);
-    let found = classify(&pair(code("Codigo", &["A-1"]), code("Dato", IDS)), &key);
+    let found = classify(
+        &pair(code("Codigo", &["A-1"]), code("Dato", IDS)),
+        &key,
+        YEAR,
+    );
     assert_eq!(found[1][0].group, Group::Undecided);
     assert_eq!(found[1][0].reason, Reason::KeyDisagrees);
     // One of them has no room for a whole name and the key can't repeat.
     let name = |room| column("Nombre", text(room), &many(PEOPLE, 40));
     let mut tables = pair(name(120), name(20));
     tables[0].unique = vec![vec![0]];
-    let found = classify(&tables, &key);
+    let found = classify(&tables, &key, YEAR);
     assert!(!found[0][0].rules.contains(&Rule::Name));
     assert_eq!(
         (found[0][0].group, found[0][0].reason),
@@ -602,7 +664,7 @@ fn a_group_that_disagrees_is_asked_and_offers_what_all_can_take() {
     );
     // Nobody can be told apart by what the server didn't say.
     assert_eq!(
-        classify(&pair(code("A", &["A-1"]), code("B", &["A-1"])), &key)[1][0].group,
+        classify(&pair(code("A", &["A-1"]), code("B", &["A-1"])), &key, YEAR)[1][0].group,
         Group::Stays
     );
 }
@@ -616,7 +678,7 @@ fn a_name_found_personal_in_a_table_is_asked_in_the_others() {
             vec![code("numafiliado", &["A-1"]), code("Codigo", &["A-1"])],
         ),
     ];
-    let found = classify(&tables, &[]);
+    let found = classify(&tables, &[], YEAR);
     assert_eq!(
         (found[1][0].group, found[1][0].reason),
         (Group::Undecided, Reason::SameName)
@@ -638,7 +700,7 @@ fn a_choice_is_offered_to_the_others_with_its_name() {
         table("D", vec![name("Nombre", 60)]),
     ];
     let key = [ForeignKey(vec![(id(3, 0), id(0, 0))])];
-    let found = classify(&tables, &key);
+    let found = classify(&tables, &key, YEAR);
     assert_eq!(alike(&tables, &found, id(0, 0)), [id(1, 0), id(2, 0)]);
 }
 
@@ -731,7 +793,7 @@ fn no_real_value_reaches_a_debug_text() {
             column("Campo", text(60), &[secret]),
         ],
     )];
-    let found = classify(&tables, &[]);
+    let found = classify(&tables, &[], YEAR);
     for written in [
         format!("{tables:?}"),
         format!("{tables:#?}"),
@@ -938,6 +1000,8 @@ fn the_rules_are_2012_sql_and_well_formed() {
         let count = |of: &str| words.iter().filter(|word| *word == of).count();
         assert_eq!(count("("), count(")"), "{text}");
         assert_eq!(count("BEGIN") + count("CASE"), count("END"), "{text}");
+        // Nothing that `format!` didn't fill.
+        let text = text.replace("N'{'", "").replace("N'}'", "");
         assert!(!text.contains('{') && !text.contains('}'), "{text}");
     }
 }
@@ -968,6 +1032,46 @@ fn every_list_stops_when_a_value_was_left_as_it_was() {
 }
 
 #[test]
+fn letters_of_any_alphabet_change_and_only_signs_stay() {
+    for list in [List::Number, List::Phone] {
+        let sql = rules::draw(list, false);
+        // What goes back as it was: signs, and not what isn't known.
+        assert!(sql.contains("q.ch LIKE N'[ -~]' AND q.ch NOT LIKE N'[0-9A-Za-z]' THEN q.ch"));
+        // Kept whole only without a letter or a digit that isn't 0.
+        assert!(sql.contains("WHERE canon COLLATE Latin1_General_100_BIN2 NOT LIKE N'%[^0]%';"));
+        // No letter goes through XML before it is changed: half an emoji
+        // isn't valid in it.
+        let (canon, _) = sql.split_once("SET zeros =").unwrap();
+        assert!(!canon.contains("FOR XML"));
+        for sign in ["-", " ", "~"] {
+            assert!(canon.contains(&format!("N'{sign}', N'')")), "{sign}");
+        }
+    }
+}
+
+#[test]
+fn what_a_collation_takes_for_the_same_gets_the_same() {
+    let collation = Collation::new("Modern_Spanish_CI_AI").unwrap();
+    for list in List::ALL.into_iter().filter(|list| *list != List::Day) {
+        let sql = rules::create(list, &collation);
+        let canon: Vec<_> = sql
+            .lines()
+            .filter(|line| line.contains(" canon "))
+            .collect();
+        assert_eq!(canon.len(), 2, "{sql}");
+        for line in canon {
+            assert!(line.contains("nvarchar") && line.contains("COLLATE Modern_Spanish_CI_AI"));
+        }
+    }
+}
+
+#[test]
+fn an_address_is_never_used_twice() {
+    let sql = rules::draw(List::Address, false);
+    assert!(!sql.contains("THEN 53 ELSE"), "none may repeat: {sql}");
+}
+
+#[test]
 fn an_invented_phone_starts_as_none_does() {
     let first = |sql: String, digit: char| sql.contains(&format!("THEN '{digit}'"));
     assert!(first(rules::draw(List::Phone, false), '0'));
@@ -990,7 +1094,12 @@ fn a_phone_keeps_the_code_of_its_country_however_it_is_written() {
         (format!("(34){}%", digits(9)), 4),
         (format!("(1){}%", digits(10)), 3),
     ] {
-        let wanted = format!("WHEN m.original LIKE N'{start}' THEN {size}");
+        // Not one more: then what is in parentheses is part of the number.
+        let one_more = match start.strip_suffix('%').filter(|_| !start.contains('+')) {
+            Some(start) => format!(" AND m.original NOT LIKE N'{start}%[0-9]%'"),
+            None => String::new(),
+        };
+        let wanted = format!("WHEN m.original LIKE N'{start}'{one_more} THEN {size}");
         // Left out of what makes two the same, and back in the invented one.
         assert!(sql.matches(&wanted).count() >= 3, "{wanted}");
     }

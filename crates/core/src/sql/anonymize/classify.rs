@@ -23,10 +23,12 @@ const MANY_WORDS: usize = 4;
 /// What can hardly be anything else, and what could.
 const STRONG: [Kind; 4] = [Kind::Email, Kind::Identity, Kind::Account, Kind::Ip];
 const WEAK: [Kind; 4] = [Kind::Phone, Kind::Person, Kind::Address, Kind::Identity];
+/// Of those, the ones that tell a single person.
+const SOMEONE: [Kind; 3] = [Kind::Phone, Kind::Person, Kind::Identity];
 
 /// What each column of each table seems to hold, in their order. The columns
-/// tied by foreign keys get a single answer.
-pub fn classify(tables: &[Table], keys: &[ForeignKey]) -> Vec<Vec<Finding>> {
+/// tied by foreign keys get a single answer. `year`: this one, at the server.
+pub fn classify(tables: &[Table], keys: &[ForeignKey], year: u32) -> Vec<Vec<Finding>> {
     let groups = groups(tables, keys);
     let rules = common_rules(tables, &groups);
     let mut found: Vec<Vec<Finding>> = tables
@@ -36,7 +38,7 @@ pub fn classify(tables: &[Table], keys: &[ForeignKey]) -> Vec<Vec<Finding>> {
             let columns = 0..described.columns.len();
             let id = |column| ColumnId { table, column };
             columns
-                .map(|column| alone(described, column, &rules[&id(column)]))
+                .map(|column| alone(described, column, &rules[&id(column)], year))
                 .collect()
         })
         .collect();
@@ -191,7 +193,7 @@ fn ask_for_namesakes(tables: &[Table], found: &mut [Vec<Finding>]) {
 }
 
 /// A column without looking at the others, but for the surnames of its table.
-fn alone(table: &Table, at: usize, rules: &[Rule]) -> Finding {
+fn alone(table: &Table, at: usize, rules: &[Rule], year: u32) -> Finding {
     let column = &table.columns[at];
     let data = column.data;
     let sampled = column.sample.values();
@@ -239,6 +241,12 @@ fn alone(table: &Table, at: usize, rules: &[Rule]) -> Finding {
     if values.is_empty() && (named.is_some() || may_identify(data)) {
         return ask(named.unwrap_or(Kind::Nothing), Reason::NoValues, 0);
     }
+    if data == DataType::Date && named.is_none() {
+        let matched = shapes::births(&values, year);
+        if matched > 0 {
+            return ask(Kind::Birth, Reason::LooksLikeBirths, matched);
+        }
+    }
     if !may_identify(data) && named.is_none() {
         return stays(Reason::NoSigns);
     }
@@ -247,6 +255,12 @@ fn alone(table: &Table, at: usize, rules: &[Rule]) -> Finding {
     }
     if values.iter().any(|value| value.starts_with('<')) {
         return ask(Kind::Xml, Reason::Xml, 0);
+    }
+
+    let foreign = count(&shapes::is_other_script);
+    if foreign > 0 {
+        let kind = named.unwrap_or(Kind::Nothing);
+        return ask(kind, Reason::OtherScript, foreign);
     }
 
     let strong = most(&STRONG, |kind| {
@@ -299,8 +313,12 @@ fn alone(table: &Table, at: usize, rules: &[Rule]) -> Finding {
     if let Some((kind, matched)) = inside {
         return ask(kind, Reason::SomeValues, matched);
     }
-    let weak = most(&WEAK, |kind| count(&|value| shapes::is_weak(kind, value)));
-    if let Some((kind, matched)) = weak.filter(|(_, matched)| share(*matched, SOME)) {
+    let weak = |kind| count(&|value| shapes::is_weak(kind, value));
+    let text = matches!(data, DataType::Text(_));
+    // In a text, one is enough; a number of eight digits may be anything.
+    let someone = most(&SOMEONE, weak).filter(|_| text);
+    let weak = most(&WEAK, weak).filter(|(_, matched)| share(*matched, SOME));
+    if let Some((kind, matched)) = weak.or(someone) {
         return ask(kind, Reason::SomeValues, matched);
     }
     if let DataType::Text(length) = data {

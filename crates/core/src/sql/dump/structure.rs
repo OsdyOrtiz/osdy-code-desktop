@@ -6,12 +6,14 @@
 //! [`Structure::not_copied`]: nothing is left out without a word.
 
 use std::collections::{HashMap, HashSet};
+use std::fmt;
 
 use super::super::catalog::{Kind, Node, Script, ScriptAs};
 use super::super::results::ResultSet;
 use super::super::table_script::{self, Row, by_name, cell, flag, one_line, part, union};
-use super::super::{ident, qualified};
-use super::{Dump, Job, Options, Origin, Plan, SETTINGS, other_name, trigger_on};
+use super::super::tokens::{self, tokens};
+use super::super::{ident, literal, qualified};
+use super::{Dump, Job, Options, Origin, Plan, SETTINGS, other_name};
 
 /// Every text in it is a batch of its own, without its `GO`, to run in order
 /// and in the same session: some change its settings for the next one.
@@ -24,9 +26,6 @@ pub struct Structure {
     /// Views, procedures, functions and triggers, after the rows and the
     /// constraints. One that fails may have been broken already.
     pub last: Vec<Object>,
-    /// Turns on the triggers of the database, which are created off: they
-    /// would run with what comes after them.
-    pub watching: Vec<String>,
     pub not_copied: Vec<NotCopied>,
 }
 
@@ -37,14 +36,30 @@ pub enum Piece {
     Table(usize),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Object {
     /// Quoted, as the others here that say so.
     pub name: String,
     pub batches: Vec<String>,
+    /// Which of them creates it. The others don't depend on it.
+    pub create: usize,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Without its code, which may have real values: this can reach a log.
+impl fmt::Debug for Object {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Object({})", self.name)
+    }
+}
+
+/// As [`Object`]'s.
+impl fmt::Debug for Table {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Table({})", self.qualified())
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
 pub struct Table {
     /// Without quotes, and so are all the names in it.
     pub schema: String,
@@ -133,6 +148,9 @@ pub struct NotCopied {
 pub enum Effect {
     /// It isn't there, and a table's rows aren't either.
     Absent,
+    /// It isn't there unless a person includes it, by its name: it reaches out
+    /// of the database, maybe to the original.
+    Asks,
     /// It is there, without this.
     Without,
     /// It is copied as it is, and may point to something else, not match, or
@@ -152,7 +170,11 @@ const ABSENT: [&str; 9] = [
     "COLUMN_SET",
     "CLR TYPE",
 ];
-const AS_IS: [&str; 3] = ["OTHER DATABASE", "TABLE TYPE", "BINARY(8)"];
+const AS_IS: [&str; 3] = [OTHER, "TABLE TYPE", "BINARY(8)"];
+const OTHER: &str = "OTHER DATABASE";
+const DYNAMIC: &str = "DYNAMIC SQL";
+/// The schema of the lists, which isn't of the source.
+const LISTS: &str = "osdy_anon";
 const DISABLED: &str = "DISABLED INDEX";
 
 /// What [`Reader::new`] has to know besides the [`Plan`]'s own query: what this
@@ -385,7 +407,7 @@ pub fn facts_query(database: &str) -> String {
         constraints("check_constraints"),
         depends(
             "d.referenced_database_name IS NOT NULL OR d.referenced_server_name IS NOT NULL",
-            "N'OTHER DATABASE'",
+            &format!("N'{OTHER}'"),
         ),
         depends(
             &format!(
@@ -406,7 +428,6 @@ pub fn facts_query(database: &str) -> String {
 
 /// Reads a structure: run each [`query`](Self::query) and give its rows to
 /// [`answer`](Self::answer), until there is none.
-#[derive(Debug)]
 pub struct Reader {
     dump: Dump,
     order: Vec<usize>,
@@ -433,7 +454,13 @@ impl Reader {
     /// `objects`: all of the database, as [`parse_objects`](super::parse_objects)
     /// gives them. `links` and `facts`: the rows of their [`plan`]'s query and
     /// of [`facts_query`].
-    pub fn new(database: &str, objects: Vec<Node>, links: &ResultSet, facts: &ResultSet) -> Self {
+    pub fn new(
+        database: &str,
+        mut objects: Vec<Node>,
+        links: &ResultSet,
+        facts: &ResultSet,
+    ) -> Self {
+        objects.retain(|node| node.schema != LISTS);
         let mut dump = Dump::new(plan(database, objects), links, &Origin::default());
         let uses = dump.links(links).uses;
         let (mut order, mut before) = (Vec::new(), 0);
@@ -444,7 +471,9 @@ impl Reader {
                 _ => {}
             }
         }
-        let facts = facts.rows.iter().filter_map(|row| {
+        let facts = facts.rows.iter();
+        let facts = facts.filter(|row| cell(row, 1) != Some(LISTS));
+        let facts = facts.filter_map(|row| {
             Some(Fact {
                 schema: cell(row, 1).unwrap_or_default().into(),
                 object: cell(row, 2).unwrap_or_default().into(),
@@ -514,13 +543,15 @@ impl Reader {
         }
     }
 
-    /// All of it, once there is nothing to ask.
-    pub fn finish(mut self) -> Structure {
+    /// All of it, once there is nothing to ask. `included`: the names that a
+    /// person wants of the ones that [ask](Effect::Asks).
+    pub fn finish(&self, included: &[String]) -> Structure {
+        let mut absent = self.absent.clone();
         let mut structure = Structure {
             schemas: self.dump.schema_statements(),
             ..Structure::default()
         };
-        let objects = std::mem::take(&mut self.dump.objects);
+        let objects = &self.dump.objects;
         let named = |at: usize| one_line(&objects[at].sql_name());
         let off = self.facts.iter().filter(|fact| fact.what == DISABLED);
         let off: HashSet<_> = off
@@ -539,21 +570,20 @@ impl Reader {
                     other.kind() == parent.kind()
                         && (&other.schema, &other.name) == (&parent.schema, &parent.name)
                 };
-                self.absent.keys().find(is)
+                absent.keys().copied().find(|at| is(&at))
             });
-            let gone = self.uses[*at]
-                .iter()
-                .find(|used| self.absent.contains_key(used));
-            if let Some(gone) = gone.or(on).filter(|gone| *gone != at) {
-                let what = format!("USES {}", named(*gone));
+            let mut used = self.uses[*at].iter().copied();
+            let gone = used.find(|used| absent.contains_key(used));
+            if let Some(gone) = gone.or(on).filter(|gone| gone != at) {
+                let what = format!("USES {}", named(gone));
                 // A view without its table fails alone; a table, all the run.
                 if place < self.before || on.is_some() {
-                    self.absent.entry(*at).or_insert(what);
+                    absent.entry(*at).or_insert(what);
                 } else {
                     say(Effect::AsIs, what);
                 }
             }
-            if let Some(why) = self.absent.get(at) {
+            if let Some(why) = absent.get(at) {
                 say(Effect::Absent, why.clone());
                 continue;
             }
@@ -572,7 +602,7 @@ impl Reader {
                 }
                 let Some((table, skipped)) = table(node, &kept) else {
                     say(Effect::Absent, hidden());
-                    self.absent.insert(*at, hidden());
+                    absent.insert(*at, hidden());
                     continue;
                 };
                 skipped
@@ -582,24 +612,37 @@ impl Reader {
                 structure.tables.push(table);
                 continue;
             }
-            let Some(batches) = rows.and_then(|rows| object(node, rows)) else {
+            let Some((batches, create)) = rows.and_then(|rows| object(node, rows)) else {
                 say(Effect::Absent, hidden());
-                self.absent.insert(*at, hidden());
+                absent.insert(*at, hidden());
                 continue;
             };
+            let told = self.facts.iter().any(|fact| {
+                fact.what == OTHER && (&fact.schema, &fact.object) == (&node.schema, &node.name)
+            });
+            // The server knows the names, and not what is only known later.
+            let reaches = match node.kind() {
+                Kind::Synonym => Some("SYNONYM"),
+                _ => reaches_out(&batches[create]).or(told.then_some(OTHER)),
+            };
+            if let Some(what) = reaches {
+                if !included.contains(&named(*at)) {
+                    say(Effect::Asks, what.into());
+                    absent.insert(*at, what.into());
+                    continue;
+                }
+                say(Effect::AsIs, what.into());
+            }
             if let Some(other) = rows.and_then(|rows| other_name(node, rows)) {
                 say(Effect::AsIs, format!("CREATED AS {other}"));
             }
-            match node.kind() {
-                Kind::Synonym => say(Effect::AsIs, "SYNONYM".into()),
-                Kind::DatabaseTrigger if node.detail != "disabled" => structure
-                    .watching
-                    .push(format!("ENABLE TRIGGER {};", trigger_on(node))),
-                _ => {}
+            if matches!(node.kind(), Kind::Trigger | Kind::DatabaseTrigger) {
+                say(Effect::AsIs, "TRIGGER, DISABLED".into());
             }
             let object = Object {
                 name: named(*at),
                 batches,
+                create,
             };
             if place < self.before {
                 structure.first.push(Piece::Object(object));
@@ -624,25 +667,25 @@ impl Reader {
             });
         }
         // Of a table that isn't there, only that.
-        let gone: HashSet<_> = self.absent.keys().map(|at| named(*at)).collect();
-        for fact in self.facts {
+        let gone = absent.keys().map(|at| &objects[*at]);
+        let gone: HashSet<_> = gone.map(|node| (&*node.schema, &*node.name)).collect();
+        for fact in &self.facts {
             let whole = match &*fact.object {
                 "" => String::new(),
                 object => one_line(&qualified(&fact.schema, object)),
             };
-            if gone.contains(&whole) {
+            if gone.contains(&(&*fact.schema, &*fact.object)) {
                 continue;
             }
-            let part = fact
-                .part
-                .map(|part| one_line(&format!(".{}", ident(&part))));
+            let part = fact.part.as_ref();
+            let part = part.map(|part| one_line(&format!(".{}", ident(part))));
             left.push(NotCopied {
                 effect: match AS_IS.contains(&&*fact.what) {
                     true => Effect::AsIs,
                     false => Effect::Without,
                 },
                 name: whole + &part.unwrap_or_default(),
-                what: fact.what,
+                what: fact.what.clone(),
             });
         }
         left.sort();
@@ -666,8 +709,67 @@ pub fn plan(database: &str, objects: Vec<Node>) -> Plan {
     }
 }
 
-/// The batches of what isn't a table.
-fn object(node: &Node, rows: &ResultSet) -> Option<Vec<String>> {
+/// How a module's code gets out of its database, or may: by a name of another
+/// one, another server or a file, or with SQL that is only known when it runs.
+pub(in crate::sql) fn reaches_out(code: &str) -> Option<&'static str> {
+    const CALLS: [&str; 2] = ["EXEC", "EXECUTE"];
+    // After these goes an object, and not a column with its table.
+    const BEFORE: [&str; 9] = [
+        "FROM", "JOIN", "INTO", "INSERT", "UPDATE", "DELETE", "MERGE", "USING", "APPLY",
+    ];
+    let tokens = tokens(code);
+    let at = |at: usize| tokens.get(at);
+    let symbol = |place, symbol| at(place).is_some_and(|token| token.symbol(symbol));
+    let variable = |place| at(place).is_some_and(|token| token.text.starts_with('@'));
+    for (place, token) in tokens.iter().enumerate() {
+        for word in ["OPENROWSET", "OPENQUERY", "OPENDATASOURCE"] {
+            if token.is(word) {
+                return Some(word);
+            }
+        }
+        if token.is("BULK") && at(place + 1).is_some_and(|next| next.is("INSERT")) {
+            return Some("BULK INSERT");
+        }
+        let calls = token.is_any(&CALLS);
+        let mut next = place + 1;
+        if calls && variable(next) && symbol(next + 1, "=") {
+            next += 2;
+        }
+        if calls && (symbol(next, "(") || variable(next)) {
+            return Some(DYNAMIC);
+        }
+        // Of the server, by themselves, in any case.
+        let name = token.text.trim_matches(['[', ']', '"']).to_lowercase();
+        if token.kind != tokens::Kind::Text
+            && (name == "sp_executesql" || name.starts_with("sp_oa") || name.starts_with("xp_"))
+            && !symbol(place.wrapping_sub(1), ".")
+        {
+            return Some(DYNAMIC);
+        }
+        // How many points are in the name: `a..b` and `a.b.c` have two.
+        if calls || token.is_any(&BEFORE) {
+            let (mut points, mut named) = (0, false);
+            while let Some(token) = at(next) {
+                if token.symbol(".") {
+                    points += 1;
+                    named = false;
+                } else if named || token.kind == tokens::Kind::Symbol {
+                    break;
+                } else {
+                    named = true;
+                }
+                next += 1;
+            }
+            if points > 1 {
+                return Some(OTHER);
+            }
+        }
+    }
+    None
+}
+
+/// The batches of what isn't a table, and which one creates it.
+fn object(node: &Node, rows: &ResultSet) -> Option<(Vec<String>, usize)> {
     let text = |rows: &ResultSet| {
         let text = node.finish_as(ScriptAs::Create, rows)?;
         Some(
@@ -677,23 +779,21 @@ fn object(node: &Node, rows: &ResultSet) -> Option<Vec<String>> {
         )
     };
     match node.kind() {
-        Kind::Type | Kind::Synonym => Some(vec![text(rows)?]),
+        Kind::Type | Kind::Synonym => Some((vec![text(rows)?], 0)),
         Kind::Sequence => {
             // From the last value it gave, which goes at once.
             let mut row = rows.rows.first()?.clone();
             let Some(current) = row.get_mut(13).and_then(Option::take) else {
-                return Some(vec![text(rows)?]);
+                return Some((vec![text(rows)?], 0));
             };
             row[6] = Some(current);
             let mut from_there = ResultSet::default();
             from_there.push(row);
-            Some(vec![
-                text(&from_there)?,
-                format!(
-                    "DECLARE @used decimal(38, 0);\nSET @used = NEXT VALUE FOR {};",
-                    node.qualified()
-                ),
-            ])
+            let used = format!(
+                "DECLARE @used decimal(38, 0);\nSET @used = NEXT VALUE FOR {};",
+                node.qualified()
+            );
+            Some((vec![text(&from_there)?, used], 0))
         }
         _ => {
             let text = text(rows)?;
@@ -705,13 +805,28 @@ fn object(node: &Node, rows: &ResultSet) -> Option<Vec<String>> {
                 .all(|set| set.ends_with(" ON"));
             if usual {
                 batches.drain(..batches.len() - 1);
-            } else {
+            }
+            let create = batches.len() - 1;
+            if !usual {
                 batches.push(SETTINGS.into());
             }
-            if node.detail == "disabled" || node.kind() == Kind::DatabaseTrigger {
-                batches.push(format!("DISABLE TRIGGER {};", trigger_on(node)));
+            // By who has it: after `sp_rename` the code creates another name.
+            match (node.kind(), node.parent.as_deref()) {
+                (Kind::DatabaseTrigger, _) => {
+                    batches.push("DISABLE TRIGGER ALL ON DATABASE;".into());
+                }
+                (Kind::Trigger, Some(parent)) => {
+                    let parent = parent.qualified();
+                    batches.push(format!(
+                        "IF EXISTS (SELECT 1 FROM sys.triggers WHERE parent_id = OBJECT_ID({}))\n    \
+                         EXEC({});",
+                        literal(&parent),
+                        literal(&format!("DISABLE TRIGGER ALL ON {parent};"))
+                    ));
+                }
+                _ => {}
             }
-            Some(batches)
+            Some((batches, create))
         }
     }
 }

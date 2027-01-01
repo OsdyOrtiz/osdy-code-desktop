@@ -1,9 +1,11 @@
 //! The databases of a run: the temporary one from its backup, the mark that
 //! says whose they are, the proof before dropping one, and the space.
 
-use super::{Answer, Batch, MARK, Phase};
+use std::collections::HashSet;
+
+use super::{Answer, Batch, MARK, Phase, Problem, Trouble};
 use crate::sql::results::ResultSet;
-use crate::sql::scripts::{Missing, Restore};
+use crate::sql::scripts::{BackupFile, Missing, Restore, same_path};
 use crate::sql::table_script::cell;
 use crate::sql::{ident, literal};
 
@@ -19,18 +21,27 @@ fn batch(phase: Phase, purpose: &'static str, database: &str, name: &str, sql: S
     }
 }
 
-/// The batch that restores a backup as `target`, closed from the start.
+/// The batch that restores a backup as `target`, closed from the start, and
+/// says which one it made: its answer is for [`parse_identity`].
 ///
 /// Never over another database. `REPLACE` isn't there, but that isn't enough: a
 /// backup of its same family overwrites one in `SIMPLE` recovery without it, so
-/// the batch itself looks first. `moves` gives every file a new place.
+/// the batch itself looks first. Every one of `files` has a new place of its own
+/// in `moves`: the others would go where the original's are.
 pub fn restore(
     target: &str,
+    run: &str,
     path: &str,
     position: u32,
+    files: &[BackupFile],
     moves: Vec<(String, String)>,
 ) -> Result<Batch, Missing> {
-    if moves.is_empty() {
+    let places: HashSet<_> = moves.iter().map(|(_, to)| to.to_lowercase()).collect();
+    let moved = |file: &BackupFile| {
+        let to = moves.iter().find(|(logical, _)| *logical == file.logical);
+        to.is_some_and(|(_, to)| !same_path(to, &file.physical))
+    };
+    if files.is_empty() || places.len() != files.len() || !files.iter().all(moved) {
         return Err(Missing::Path);
     }
     let restore = Restore {
@@ -44,97 +55,96 @@ pub fn restore(
     let sql = script.strip_prefix("USE [master]\nGO\n");
     let sql = sql.and_then(|sql| sql.strip_suffix("STATS = 5;"));
     let sql = sql.ok_or(Missing::Database)?;
+    let (name, text) = (ident(target), literal(target));
+    // Its own triggers would run with the mark.
     let sql = format!(
-        "IF DB_ID({}) IS NOT NULL
+        "IF DB_ID({text}) IS NOT NULL
 BEGIN
     RAISERROR(N'There is already a database with this name: nothing was restored.', 16, 1);
     RETURN;
 END;
-{sql}RESTRICTED_USER,\n    STATS = 5;",
-        literal(target)
+{sql}RESTRICTED_USER,\n    STATS = 5;
+IF @@ERROR <> 0 RETURN;
+IF EXISTS (SELECT 1 FROM sys.databases WHERE name = {text} AND is_read_only = 1)
+    ALTER DATABASE {name} SET READ_WRITE WITH ROLLBACK IMMEDIATE;
+EXEC {name}.sys.sp_executesql N'DISABLE TRIGGER ALL ON DATABASE;';
+{}",
+        mark_and_identify(target, run)
     );
     let purpose = "The temporary copy, with the real data";
-    Ok(batch(Phase::Restore, purpose, "master", target, sql))
+    Ok(Batch {
+        answer: Answer::Identity,
+        ..batch(Phase::Restore, purpose, "master", target, sql)
+    })
 }
 
-/// What goes right after: nothing of the restored one runs by itself or hides
-/// rows, and it is marked. Until its mark is read back, it isn't the run's.
-pub fn after_restore(target: &str, run: &str) -> Vec<Batch> {
+/// What goes right after: nothing of the restored one hides rows, and its log
+/// stays small.
+pub fn after_restore(target: &str, made: &Identity) -> Vec<Batch> {
     let name = ident(target);
-    let own = |purpose, sql: &str| batch(Phase::Restore, purpose, target, target, sql.into());
-    vec![
+    let mut batches = vec![
         batch(
             Phase::Restore,
             "Its options",
             "master",
             target,
             format!(
-                "IF EXISTS (SELECT 1 FROM sys.databases WHERE name = {} AND is_read_only = 1)
-    ALTER DATABASE {name} SET READ_WRITE WITH ROLLBACK IMMEDIATE;
-ALTER DATABASE {name} SET RECOVERY SIMPLE;
+                "ALTER DATABASE {name} SET RECOVERY SIMPLE;
 DECLARE @level nvarchar(10) =
     (SELECT CONVERT(nvarchar(10), compatibility_level) FROM sys.databases WHERE name = N'master');
 EXEC({} + @level);",
-                literal(target),
                 literal(&format!("ALTER DATABASE {name} SET COMPATIBILITY_LEVEL = "))
             ),
         ),
-        own("Its triggers, off", "DISABLE TRIGGER ALL ON DATABASE;"),
         // Security policies came with SQL Server 2016.
-        own(
+        batch(
+            Phase::Restore,
             "Its security policies, off",
+            target,
+            target,
             "IF EXISTS (SELECT 1 FROM sys.all_objects WHERE name = N'security_policies')
     EXEC(N'DECLARE @sql nvarchar(max) = N'''';
 SELECT @sql += N''ALTER SECURITY POLICY '' + QUOTENAME(s.name) + N''.'' + QUOTENAME(p.name)
              + N'' WITH (STATE = OFF);''
 FROM sys.security_policies AS p JOIN sys.schemas AS s ON s.schema_id = p.schema_id
 WHERE p.is_enabled = 1;
-EXEC(@sql);');",
+EXEC(@sql);');"
+                .into(),
         ),
-        mark(Phase::Restore, target, run),
-        identify(Phase::Restore, target),
-    ]
+    ];
+    for batch in &mut batches {
+        prove(batch, target, made);
+    }
+    batches
 }
 
-pub(super) fn mark(phase: Phase, database: &str, run: &str) -> Batch {
-    batch(
-        phase,
-        "The mark of this run",
-        database,
-        database,
-        format!(
-            "EXEC sys.sp_addextendedproperty @name = N'{MARK}', @value = {};",
-            literal(run)
-        ),
+/// Marks a database that the same batch has just made, over the mark that a
+/// backup of another run would bring, and says which one it is.
+pub(super) fn mark_and_identify(database: &str, run: &str) -> String {
+    let identify = format!(
+        "IF EXISTS (SELECT 1 FROM sys.extended_properties WHERE class = 0 AND name = N'{MARK}')
+    EXEC sys.sp_dropextendedproperty @name = N'{MARK}';
+EXEC sys.sp_addextendedproperty @name = N'{MARK}', @value = {};
+SELECT d.database_id, CONVERT(nvarchar(30), d.create_date, 126) AS created,
+       (SELECT CONVERT(nvarchar(36), value) FROM sys.extended_properties
+        WHERE class = 0 AND name = N'{MARK}') AS run
+FROM sys.databases AS d WHERE d.database_id = DB_ID();",
+        literal(run)
+    );
+    format!(
+        "EXEC {}.sys.sp_executesql {};",
+        ident(database),
+        literal(&identify)
     )
 }
 
-/// What proves, with the mark, that a database is the one that was made.
+/// What proves that a database is the one that was made.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Identity {
     pub id: u32,
     /// As `CONVERT(…, 126)` writes it.
     pub created: String,
     pub run: String,
-}
-
-pub(super) fn identify(phase: Phase, database: &str) -> Batch {
-    Batch {
-        answer: Answer::Identity,
-        ..batch(
-            phase,
-            "Which one it is",
-            database,
-            database,
-            format!(
-                "SELECT d.database_id, CONVERT(nvarchar(30), d.create_date, 126) AS created,
-       (SELECT CONVERT(nvarchar(36), value) FROM sys.extended_properties
-        WHERE class = 0 AND name = N'{MARK}') AS run
-FROM sys.databases AS d WHERE d.name = {};",
-                literal(database)
-            ),
-        )
-    }
 }
 
 /// `None` without a mark, too.
@@ -147,32 +157,54 @@ pub fn parse_identity(rows: &ResultSet) -> Option<Identity> {
     })
 }
 
-/// Drops a database of the run, the temporary or an unfinished new one. The
-/// proof is in the same batch: without the run's mark and the time it was
-/// created at, the server refuses. Online, as its files go with it.
-pub fn drop_database(database: &str, made: &Identity) -> Batch {
+/// Puts before a batch what makes the server refuse it when `database` isn't
+/// the one that was made: by its number, its time and its mark.
+pub(super) fn prove(batch: &mut Batch, database: &str, made: &Identity) {
     let (name, text) = (ident(database), literal(database));
     let mark = literal(&format!(
         "SELECT @found = CONVERT(nvarchar(36), value) FROM sys.extended_properties
       WHERE class = 0 AND name = N'{MARK}'"
     ));
-    let sql = format!(
+    batch.sql = format!(
         "DECLARE @found nvarchar(36);
 IF DATABASEPROPERTYEX({text}, N'Status') = N'ONLINE'
     EXEC {name}.sys.sp_executesql {mark}, N'@found nvarchar(36) OUTPUT', @found OUTPUT;
 IF @found IS NULL OR @found <> {} OR NOT EXISTS (
-    SELECT 1 FROM sys.databases WHERE name = {text}
+    SELECT 1 FROM sys.databases WHERE name = {text} AND database_id = {}
       AND CONVERT(nvarchar(30), create_date, 126) = {})
 BEGIN
-    RAISERROR(N'This is not the database this run made: nothing was dropped.', 16, 1);
+    RAISERROR(N'This is not the database this run made: nothing was done.', 16, 1);
     RETURN;
 END;
-ALTER DATABASE {name} SET SINGLE_USER WITH ROLLBACK IMMEDIATE;
-DROP DATABASE {name};",
+{}",
         literal(&made.run),
-        literal(&made.created)
+        made.id,
+        literal(&made.created),
+        batch.sql
     );
-    batch(Phase::Drop, "With the real data", "master", database, sql)
+}
+
+/// Drops a database of the run, the temporary or an unfinished new one, and
+/// says whether it is gone. Online, as its files go with it.
+pub fn drop_database(database: &str, made: &Identity) -> Batch {
+    let name = ident(database);
+    let sql = format!(
+        "ALTER DATABASE {name} SET SINGLE_USER WITH ROLLBACK IMMEDIATE;
+DROP DATABASE {name};
+SELECT COUNT_BIG(*) AS n0 FROM sys.databases WHERE name = {};",
+        literal(database)
+    );
+    let there = Problem {
+        trouble: Trouble::StillThere,
+        place: name,
+        columns: Vec::new(),
+    };
+    let mut batch = Batch {
+        answer: Answer::Counts(vec![there]),
+        ..batch(Phase::Drop, "With the real data", "master", database, sql)
+    };
+    prove(&mut batch, database, made);
+    batch
 }
 
 /// The space of the disks a database has its files in, for [`parse_space`].

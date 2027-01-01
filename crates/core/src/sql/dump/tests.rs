@@ -1422,6 +1422,7 @@ fn structure(
     objects: &[&Node],
     links: &[&[&str]],
     facts: &[&[&str]],
+    included: &[&str],
     answers: impl Fn(&str) -> ResultSet,
 ) -> Structure {
     let objects = objects.iter().map(|node| (*node).clone()).collect();
@@ -1429,7 +1430,8 @@ fn structure(
     while let Some(query) = reader.query() {
         reader.answer(&answers(&query));
     }
-    reader.finish()
+    let included: Vec<_> = included.iter().map(|name| name.to_string()).collect();
+    reader.finish(&included)
 }
 
 fn asks_for(sql: &str, name: &str) -> bool {
@@ -1473,6 +1475,7 @@ fn a_copy_has_its_structure_in_the_order_it_is_filled() {
             &["foreign", "s'x", "a", "dbo", "b", "FK", "0", "0"],
             &["foreign", "dbo", "b", "s'x", "a", "FK2", "0", "0"],
         ],
+        &[],
         &[],
         |sql| {
             if asks_for(sql, "a") || asks_for(sql, "b") {
@@ -1549,16 +1552,31 @@ fn a_copy_has_its_structure_in_the_order_it_is_filled() {
             ],
             vec![
                 "CREATE tr\nGO\n-- a comment".into(),
-                "DISABLE TRIGGER [dbo].[tr] ON [dbo].[b];".into(),
+                "IF EXISTS (SELECT 1 FROM sys.triggers WHERE parent_id = OBJECT_ID(N'[dbo].[b]'))\n    \
+                 EXEC(N'DISABLE TRIGGER ALL ON [dbo].[b];');"
+                    .into(),
             ],
             vec![
                 "CREATE watch\nGO\n-- a comment".into(),
-                "DISABLE TRIGGER [watch] ON DATABASE;".into(),
+                "DISABLE TRIGGER ALL ON DATABASE;".into(),
             ],
         ]
     );
-    assert_eq!(found.watching, ["ENABLE TRIGGER [watch] ON DATABASE;"]);
-    assert!(!format!("{found:?}").contains("USE ["));
+    // The only one that can fail without stopping the run.
+    let create: Vec<_> = found.last.iter().map(|object| object.create).collect();
+    assert_eq!(create, [2, 0, 0]);
+    // They come over off, whatever they were, and it is said.
+    let mut said = left(&found);
+    said.retain(|(_, _, what)| !what.starts_with("CREATED AS"));
+    assert_eq!(
+        said,
+        [
+            (Effect::AsIs, "[tr]", "TRIGGER, DISABLED"),
+            (Effect::AsIs, "[watch]", "TRIGGER, DISABLED"),
+        ]
+    );
+    // Its code may have real values.
+    assert!(!format!("{found:?}").contains("a comment"));
 }
 
 #[test]
@@ -1594,6 +1612,7 @@ fn what_a_copy_does_not_have_is_listed() {
             &["fact", "dbo", "v", "NULL", "OTHER DATABASE"],
             &["fact", "NULL", "NULL", "NULL", "USERS"],
         ],
+        &["[dbo].[v]", "[dbo].[y]"],
         |sql| {
             assert!(!asks_for(sql, "b"), "there is nothing to ask of it");
             if asks_for(sql, "a") || asks_for(sql, "c") {
@@ -1638,6 +1657,119 @@ fn what_a_copy_does_not_have_is_listed() {
     assert_eq!(found.tables.len(), 1);
     assert!(found.tables[0].keys.is_empty() && found.tables[0].unique.is_empty());
     assert!(found.tables[0].foreign.is_empty());
+}
+
+#[test]
+fn what_reaches_out_of_the_database_waits_to_be_included() {
+    let named = |folder, name| object(folder, "dbo", name);
+    let static_one = named(Folder::Procedures, "named_by_the_server");
+    let dynamic = named(Folder::Procedures, "dynamic");
+    let plain = named(Folder::Procedures, "plain");
+    let calls = named(Folder::Functions, "calls");
+    let table = named(Folder::Tables, "t");
+    let synonym = item(&database(), Folder::Synonyms, &["dbo", "y", "[x].[y].[z]"]);
+    let objects = [&static_one, &dynamic, &plain, &calls, &table, &synonym];
+    let run = |included: &[&str]| {
+        structure(
+            &objects,
+            &[&["uses", "dbo", "t", "dbo", "calls"]],
+            &[&[
+                "fact",
+                "dbo",
+                "named_by_the_server",
+                "NULL",
+                "OTHER DATABASE",
+            ]],
+            included,
+            |sql| {
+                let code = if asks_for(sql, "dynamic") {
+                    "CREATE PROC dbo.dynamic AS EXEC (N'DROP TABLE x')"
+                } else if asks_for(sql, "calls") {
+                    "CREATE FUNCTION dbo.calls AS SELECT * FROM prod..t"
+                } else if asks_for(sql, "y") {
+                    "[x].[y].[z]"
+                } else if asks_for(sql, "t") {
+                    return set(&[ID]);
+                } else {
+                    "CREATE PROC dbo.plain AS SELECT dbo.t.id FROM dbo.t"
+                };
+                set(&[&[code, "1", "1"]])
+            },
+        )
+    };
+    let found = run(&[]);
+    assert_eq!(
+        left(&found),
+        [
+            (Effect::Absent, "[dbo].[t]", "USES [dbo].[calls]"),
+            (Effect::Asks, "[dbo].[calls]", "OTHER DATABASE"),
+            (Effect::Asks, "[dbo].[dynamic]", "DYNAMIC SQL"),
+            (
+                Effect::Asks,
+                "[dbo].[named_by_the_server]",
+                "OTHER DATABASE"
+            ),
+            (Effect::Asks, "[dbo].[y]", "SYNONYM"),
+        ]
+    );
+    assert!(found.first.is_empty());
+    assert_eq!(found.last.len(), 1);
+    // Each by itself, and it is still said.
+    let found = run(&["[dbo].[calls]", "[dbo].[y]"]);
+    assert!(left(&found).contains(&(Effect::AsIs, "[dbo].[calls]", "OTHER DATABASE")));
+    assert!(left(&found).contains(&(Effect::AsIs, "[dbo].[y]", "SYNONYM")));
+    assert!(left(&found).contains(&(Effect::Asks, "[dbo].[dynamic]", "DYNAMIC SQL")));
+    assert_eq!((found.tables.len(), found.first.len()), (1, 3));
+}
+
+#[test]
+fn code_that_reaches_out_is_told_from_the_rest() {
+    for (code, word) in [
+        (
+            "SELECT * FROM OPENROWSET(BULK 'x', SINGLE_BLOB) AS b",
+            "OPENROWSET",
+        ),
+        ("SELECT * FROM openquery(PROD, 'SELECT 1')", "OPENQUERY"),
+        (
+            "SELECT * FROM OPENDATASOURCE('x', 'y').a.b.c",
+            "OPENDATASOURCE",
+        ),
+        ("BULK INSERT dbo.t FROM 'x'", "BULK INSERT"),
+        ("EXEC sp_executesql @sql", "DYNAMIC SQL"),
+        ("execute (@sql) AT PROD", "DYNAMIC SQL"),
+        ("EXEC @name", "DYNAMIC SQL"),
+        ("EXEC @r = @name", "DYNAMIC SQL"),
+        ("EXEC sp_OACreate 'x', @o OUT", "DYNAMIC SQL"),
+        ("SELECT 1 FROM [a].[b].[c]", "OTHER DATABASE"),
+        ("SELECT 1 FROM a..c", "OTHER DATABASE"),
+        ("UPDATE PROD.a.dbo.c SET x = 1", "OTHER DATABASE"),
+        ("EXEC master.dbo.xp_cmdshell 'x'", "OTHER DATABASE"),
+        ("EXEC xp_cmdshell 'x'", "DYNAMIC SQL"),
+        ("INSERT b.dbo.t SELECT 1", "OTHER DATABASE"),
+    ] {
+        assert_eq!(structure::reaches_out(code), Some(word), "{code}");
+    }
+    for code in [
+        "SELECT dbo.t.id, x.v.value('.', 'int') FROM dbo.t AS x",
+        "CREATE PROC p WITH EXECUTE AS OWNER AS EXEC dbo.q; EXEC @r = dbo.q",
+        "-- EXEC (@sql) FROM a.b.c\nSELECT 'OPENQUERY'",
+        "INSERT INTO dbo.t EXEC dbo.q @a = 1",
+    ] {
+        assert_eq!(structure::reaches_out(code), None, "{code}");
+    }
+}
+
+#[test]
+fn our_own_lists_are_not_the_sources() {
+    let ours = object(Folder::Tables, "osdy_anon", "number");
+    let found = structure(
+        &[&ours],
+        &[],
+        &[&["fact", "osdy_anon", "number", "NULL", "COMPRESSION"]],
+        &[],
+        |_| panic!("nothing to ask"),
+    );
+    assert_eq!(found, Structure::default());
 }
 
 #[test]
