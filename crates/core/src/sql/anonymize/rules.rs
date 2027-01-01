@@ -88,6 +88,19 @@ impl Collation {
         let is = |c: char| c.is_ascii_alphanumeric() || c == '_';
         (!name.is_empty() && name.chars().all(is)).then(|| Self(name.into()))
     }
+
+    pub fn name(&self) -> &str {
+        &self.0
+    }
+
+    /// How many differences it ignores: capitals, accents.
+    pub(super) fn ignores(&self) -> usize {
+        let name = self.0.to_ascii_uppercase();
+        ["_CI", "_AI"]
+            .iter()
+            .filter(|part| name.contains(**part))
+            .count()
+    }
 }
 
 /// The schema, the numbers from 1 to 400 and the words.
@@ -403,14 +416,29 @@ WHERE c.fresh IS NOT NULL;
     )
 }
 
-/// The characters of the country's code a phone starts with, `+504`: it says
-/// nothing of anyone.
+/// The characters of the country's code a phone starts with, `+504` or
+/// `(504)`: it says nothing of anyone. In parentheses and without the sign it
+/// could be a city's, so the rest has to be a whole number of that country.
 fn code(alias: &str) -> String {
-    format!(
-        "CASE WHEN {alias}.original LIKE N'+50[2-7]%' THEN 4
-            WHEN {alias}.original LIKE N'+52%' OR {alias}.original LIKE N'+34%' THEN 3
-            WHEN {alias}.original LIKE N'+1%' THEN 2 ELSE 0 END"
-    )
+    let whole = |digits: usize| "%[0-9]".repeat(digits);
+    let starts = [
+        ("+50[2-7]".to_owned(), 4),
+        ("+52".into(), 3),
+        ("+34".into(), 3),
+        ("+1".into(), 2),
+        ("(+50[2-7])".into(), 6),
+        ("(+52)".into(), 5),
+        ("(+34)".into(), 5),
+        ("(+1)".into(), 4),
+        (format!("(50[2-7]){}", whole(8)), 5),
+        (format!("(52){}", whole(10)), 4),
+        (format!("(34){}", whole(9)), 4),
+        (format!("(1){}", whole(10)), 3),
+    ];
+    let cases = starts.map(|(start, size)| {
+        format!("\n            WHEN {alias}.original LIKE N'{start}%' THEN {size}")
+    });
+    format!("CASE{} ELSE 0 END", cases.concat())
 }
 
 /// Gathers the values a collation takes for the same.

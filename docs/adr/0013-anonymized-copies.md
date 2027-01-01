@@ -56,7 +56,9 @@ Step 8 comes after the data so triggers don't fire, no order of the tables has t
 [D] `core::sql::dump` already orders objects by dependency, writes modules, and names what it leaves out (`LeftOut`). It is reused with another data step. Two changes:
 
 - `table_script::Parts` gives the clustered key or index apart from the other keys and indexes. Today `PRIMARY KEY` and `UNIQUE` go inside `CREATE TABLE`.
-- `Dump` gets a data step that hands over the table instead of reading its rows.
+- `dump::structure` takes `Dump`'s order and its scripts, and gives batches and data instead of a file: what goes before the rows, each table with its columns, and what goes after.
+
+What uses something that isn't copied goes the same way: before the rows it is absent and listed (a table whose default calls a function that isn't there), and after them it is tried and listed. A trigger of the database is created off and turned on at the very end, or it would run with what comes after it.
 
 | Rejected | Why |
 | --- | --- |
@@ -149,15 +151,17 @@ The other kinds have the same shape. Their `canon` is `nvarchar(400)`, in the co
 Each table is read once per kind, whatever its columns:
 
 ```sql
-INSERT INTO osdy_anon.number WITH (TABLOCK) (original)
-SELECT d.v
-FROM (SELECT DISTINCT x.v
-      FROM [dbo].[Clientes] AS s
-      CROSS APPLY (VALUES
-          (CONVERT(nvarchar(400), s.[RTN]) COLLATE Latin1_General_100_BIN2),
-          (CONVERT(nvarchar(400), s.[CuentaBancaria]) COLLATE Latin1_General_100_BIN2)) AS x (v)
-      WHERE x.v <> N'') AS d
-WHERE NOT EXISTS (SELECT 1 FROM osdy_anon.number AS m WHERE m.original = d.v);
+MERGE [temporal].osdy_anon.number AS m
+USING (SELECT x.v, MIN(x.most) AS most
+       FROM [dbo].[Clientes] AS s
+       CROSS APPLY (VALUES
+           (CONVERT(nvarchar(400), s.[RTN]) COLLATE Latin1_General_100_BIN2, NULL),
+           (CONVERT(nvarchar(400), s.[CuentaBancaria]) COLLATE Latin1_General_100_BIN2, 9223372036854775807)) AS x (v, most)
+       WHERE x.v <> N''
+       GROUP BY x.v) AS d
+ON m.original = d.v
+WHEN MATCHED AND (d.most < m.cap OR m.cap IS NULL AND d.most IS NOT NULL) THEN UPDATE SET cap = d.most
+WHEN NOT MATCHED THEN INSERT (original, cap) VALUES (d.v, d.most);
 ```
 
 Money is converted with style 2. `CONVERT` cuts without a word, so a column whose real longest value passes 400 characters (64 for numbers) doesn't take these rules: it goes back to undecided.
@@ -198,7 +202,7 @@ An `int` of 10 digits can't pass 2,147,483,647: for a capped number as long as i
 
 As numbers, in its own list, with three differences:
 
-- A known country code after `+` (`502` to `507`, `1`, `52`, `34`) stays and isn't in `canon`, so `+504 9987-1204` and `9987-1204` are the same phone. Without the `+`, `504 9987-1204` is another number.
+- A known country code after `+` (`502` to `507`, `1`, `52`, `34`) stays and isn't in `canon`, so `+504 9987-1204` and `9987-1204` are the same phone. So is `(504) 9987-1204`, when what follows is a whole number of that country: with fewer digits, what is in parentheses may be a city's. Without the `+` or the parentheses, `504 9987-1204` is another number.
 - The first digit of the rest becomes `0` (`1` if some column of the kind is numeric, which would lose the zero). An invented phone can be a stranger's, and a test application sends messages. No national number in the region starts with 0. The cost: an application that checks the first digit refuses it. Under 7 digits it is an extension or an emergency's, and is drawn as a number.
 - The zeros before it stay in `canon`: with them put back, an invented `0123-4567` could equal a real one.
 
@@ -354,7 +358,7 @@ Reviewable with thousands of columns:
 
 1. **The whole cell** equals a real value from the lists (phones, emails, whole names, and numbers of 6 characters or more). Hash join, all rows.
 2. **Something with the shape of an email** inside, all rows: `LIKE N'%_@_%._%'`.
-3. **Real names inside a text:** the first 400 characters split in words, and each pair of adjacent words (3 letters or more) compared with the pairs of the real names. All rows up to 1 million per table, a sample of 1 million above. [E12]
+3. **Real names inside a text:** the first 400 characters split in words, and each pair of adjacent words (3 letters or more) compared with the pairs of the real names, and of the given name and surname that a table has in two columns. All rows up to 1 million per table, a sample of 1 million above. [E12]
 4. **Phones and numbers inside a text** of several words: 8 digits or more once `-` and spaces are out. Same limit.
 
 Anything found returns the column to undecided with its count: "12 filas tienen el nombre o el correo de un cliente". The person can still leave it: false alarms exist (`San José`).
@@ -395,7 +399,7 @@ Words for the result: "En las 92 columnas cambiadas no se encontró ningún valo
 | Log of the new one | Never had a real value, but for the columns left as is | |
 | `msdb` | Nothing | The restore's history: names and paths, no data |
 | The `.bak` | Reminded with its path, as drawn | It still has everything |
-| Error messages | 2627, 2628 and 245 quote values, 547 doesn't [E8]; 2601 and 8114 do too [K]. Any other is treated as if it did: the server's words are only on the screen. The app's log and the report get number, table and step | |
+| Error messages | 2627, 2628 and 245 quote values, 547 doesn't [E8]; 2601 and 8114 do too [K]. Any other that isn't known to name only objects is treated as if it did (`script::quotes_values`): the server's words are only on the screen. The app's log and the report get number, table and step | |
 | App: history, library, assistant, phones | The wizard writes nothing in them and isn't on the phones. "Abrir en el editor" sends the script, which has no data but the fixed texts; the assistant can read it, as any script | |
 | The server's audits, Extended Events, replicas | Nothing | What the server's administrator has on |
 
@@ -483,6 +487,8 @@ If the volume can't be read (permission, or no database there yet), it says so a
 
 Rejected: a SQL Agent job that drops it later. It's something installed, Express has no Agent, and it would drop a database without anyone looking.
 
+Query Store is turned off in the new one, and stays so: it is listed.
+
 **The new one while filling** has the same mark and `RESTRICTED_USER`: nobody takes an unfinished one for ready. Passing the check opens it (`MULTI_USER`) and removes the mark.
 
 **Production.** The mark of the connection asks for the box as drawn. For a live database in production it adds that the snapshot makes each page's first change slower while it exists.
@@ -529,7 +535,7 @@ What it must always say: the three limits already drawn (people recognized by am
 
 ## 7. Building it
 
-Each is a commit with its tests. 2 and 3 are done.
+Each is a commit with its tests. 1 to 4 are done. `print_a_run` prints a whole run over an invented source, to run by hand.
 
 1. **`table_script`, `dump`:** clustered apart, other keys and indexes after, the data step. Tests: today's scripts don't change; the order with a foreign key cycle; each thing of section 1's table is listed.
 2. **`anonymize/classify`:** names, shapes, thresholds, groups by foreign key. Tests: a case per row of the tables of section 3; abbreviations; chains, cycles, composites; always undecided.

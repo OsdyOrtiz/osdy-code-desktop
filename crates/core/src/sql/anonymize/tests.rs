@@ -978,6 +978,25 @@ fn an_invented_phone_starts_as_none_does() {
 }
 
 #[test]
+fn a_phone_keeps_the_code_of_its_country_however_it_is_written() {
+    let sql = rules::draw(List::Phone, false);
+    let digits = |count| "%[0-9]".repeat(count);
+    for (start, size) in [
+        ("+50[2-7]%".into(), 4),
+        ("(+50[2-7])%".into(), 6),
+        // Without the sign it could be the code of a city: the rest has to be
+        // a whole number of that country.
+        (format!("(50[2-7]){}%", digits(8)), 5),
+        (format!("(34){}%", digits(9)), 4),
+        (format!("(1){}%", digits(10)), 3),
+    ] {
+        let wanted = format!("WHEN m.original LIKE N'{start}' THEN {size}");
+        // Left out of what makes two the same, and back in the invented one.
+        assert!(sql.matches(&wanted).count() >= 3, "{wanted}");
+    }
+}
+
+#[test]
 fn a_collation_is_only_a_name() {
     assert!(Collation::new("Latin1_General_100_CI_AS_SC").is_some());
     for bad in ["", "x; DROP DATABASE y", "a b", "a]", "a'"] {
@@ -1005,6 +1024,7 @@ fn print_the_rules() {
             List::Phone => (
                 "original, cap",
                 "(N'+504 9987-1204', NULL), (N'9987-1204', NULL), (N'99871204', 2147483647), (N'(504) 2232-4415', NULL), \
+                 (N'2232-4415', NULL), (N'+504 2232 4415', NULL), (N'(504) 555-0100', NULL), \
                  (N'0123-4567', NULL), (N'0000-0000', NULL), (N'911', NULL), (N'+1 305 555 0100', NULL)",
             ),
             List::Day => (
