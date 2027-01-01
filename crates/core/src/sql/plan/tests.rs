@@ -460,6 +460,7 @@ fn what_is_shared_lists_every_value_it_carries() {
             ("@n =", "5"),
             // Only in the plan: the script's own are not said twice.
             ("k.Estado =", "'Activo'"),
+            ("f.Saldo >", "0.00"),
         ]
     );
     for said in [
@@ -473,6 +474,18 @@ fn what_is_shared_lists_every_value_it_carries() {
         assert!(shared.text.contains(said), "{said}: {}", shared.text);
     }
     assert!(!shared.text.contains("9988"), "comments stay here");
+}
+
+/// Past 2^53 a float takes them for the same.
+#[test]
+fn two_large_numbers_are_two_values() {
+    let text = "SELECT 1 FROM t WHERE Saldo &gt; 9007199254740992";
+    let steps = overdue().replace("(0.00)", "(9007199254740993)");
+    let plan = Plan::parse(&[doc(&simple(text, 10.0, &steps))]).unwrap();
+    let shared = plan.statements[0].to_share();
+    let large = shared.literals.iter().map(|l| l.value.as_str());
+    let large: Vec<_> = large.filter(|value| value.starts_with("9007")).collect();
+    assert_eq!(large, ["9007199254740992", "9007199254740993"]);
 }
 
 #[test]

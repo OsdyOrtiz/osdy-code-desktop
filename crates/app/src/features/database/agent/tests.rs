@@ -794,6 +794,7 @@ fn a_plan_is_shared_only_after_the_question_and_while_it_shows(cx: &mut TestAppC
     let value = "database-plan-value: f.Vence < '2026-12-01'";
     click(cx, "database-plan-explain");
     assert!(cx.debug_bounds(value).is_some());
+    assert!(cx.debug_bounds("database-plan-actual-values").is_none());
     assert!(!desk.screen(cx).contains("Facturas"), "not answered yet");
     click(cx, "database-plan-ask-no");
     assert!(cx.debug_bounds("database-plan-question").is_none());
@@ -839,6 +840,32 @@ fn a_plan_is_shared_only_after_the_question_and_while_it_shows(cx: &mut TestAppC
     run(&desk.view, cx);
     let told = desk.screen(cx);
     assert!(!told.contains("Facturas") && !told.contains("execution plan"));
+}
+
+/// What its parameters ran with isn't in the script.
+#[gpui_kit::test]
+fn sharing_an_actual_plan_says_that_it_may_have_data(cx: &mut TestAppContext) {
+    let temp = Temp::new();
+    let (desk, cx) = Desk::open(cx, &temp);
+    write(&desk.view, cx, "SELECT 1");
+    desk.view.update_in(cx, |view, window, cx| {
+        view.start_script(Some(Plans::Actual), window, cx);
+    });
+    let ran = several().replacen(
+        "<QueryPlan>",
+        "<QueryPlan><QueryTimeStats ElapsedTime=\"1200\"/>",
+        1,
+    );
+    let ran = ran.replacen(
+        "EstimateRewinds=\"0\">",
+        "EstimateRewinds=\"0\"><RunTimeInformation><RunTimeCountersPerThread Thread=\"0\" \
+         ActualRows=\"1\" ActualExecutions=\"1\"/></RunTimeInformation>",
+        1,
+    );
+    desk.server
+        .answer(cx, [Event::Plan(ran), ended("ventas", false)]);
+    click(cx, "database-plan-explain");
+    assert!(cx.debug_bounds("database-plan-actual-values").is_some());
 }
 
 #[gpui_kit::test]

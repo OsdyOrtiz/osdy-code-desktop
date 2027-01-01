@@ -97,11 +97,17 @@ impl DatabaseView {
         let version = version.filter(|version| !version.is_empty());
         let version = version.map(|version| format!("({version})"));
         let login = session.map(|session| format!("{} ({})", session.login, session.id));
-        let database = query.database.clone();
+        // Connecting, the one it was on is only where it will go.
+        let database = match session {
+            Some(session) => Some(session.database.clone()),
+            None if connecting => None,
+            None => query.database.clone(),
+        };
         let last = query.results.finished.as_ref().map(|last| last.elapsed);
         let elapsed = match &query.run {
-            Some(run) => run.started.elapsed(),
-            None => last.unwrap_or_default(),
+            // The time is the last script's, as the rows are.
+            Some(run) if !run.is_estimate() => run.started.elapsed(),
+            _ => last.unwrap_or_default(),
         };
         let time = clock(elapsed.as_secs());
         let exact = last.filter(|_| query.run.is_none());

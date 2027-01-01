@@ -45,9 +45,8 @@ impl Backup {
         }
     }
 
-    pub(super) fn of_log(mut self) -> Self {
-        self.kind = BackupKind::Log;
-        self
+    pub(super) fn of(self, kind: BackupKind) -> Self {
+        Self { kind, ..self }
     }
 }
 

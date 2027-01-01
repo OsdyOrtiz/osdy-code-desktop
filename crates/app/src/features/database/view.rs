@@ -16,6 +16,7 @@ use gpui_kit::component::{Icon, Sizable as _, WindowExt as _, h_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use super::activity::{self, ActivityPage};
 use super::agent::{DatabaseAgent, Shared};
 use super::anonymize::AnonymizerTab;
 use super::connections::{Connections, Secret};
@@ -26,6 +27,7 @@ use super::driver::{Driver, Event, Plans, Problem, ProblemKind, Session};
 use super::explorer::{self, Explorer};
 use super::library::{self, Library};
 use super::names::AllNames;
+use super::properties::Properties;
 use super::query::{LOST_CHANGES, Query};
 use super::search::{self, CodeSearch};
 use super::servers::ServerPicker;
@@ -87,6 +89,7 @@ pub fn bind_keys(cx: &mut App) {
     edits::bind_keys(cx);
     diagram::bind_keys(cx);
     design::bind_keys(cx);
+    activity::bind_keys(cx);
     library::bind_keys(cx);
     search::bind_keys(cx);
 }
@@ -251,7 +254,11 @@ pub struct DatabaseView {
     pub(super) designs: Vec<TableDesign>,
     /// Tabs after those, one for each run.
     pub(super) anonymizers: Vec<AnonymizerTab>,
-    /// The page over the active query: one of those.
+    /// Tabs after those, one for each database.
+    pub(super) properties: Vec<Properties>,
+    /// The last tab.
+    pub(super) activity: Option<ActivityPage>,
+    /// The one of those tabs over the active query.
     pub(super) shown_page: Option<usize>,
     pub(super) next_page: usize,
     pub(super) dial: Dial,
@@ -311,6 +318,8 @@ impl DatabaseView {
             diagrams: Vec::new(),
             designs: Vec::new(),
             anonymizers: Vec::new(),
+            properties: Vec::new(),
+            activity: None,
             shown_page: None,
             next_page: 0,
             dial: Rc::new(Driver::connect),
@@ -624,9 +633,11 @@ impl DatabaseView {
 
     pub(super) fn select(&mut self, connection: &Connection, cx: &mut Context<Self>) {
         // What only the app reads of it takes effect at once; the rest, when
-        // it connects again.
+        // it connects again. Sent to another server or login, all of it is
+        // theirs.
         if let Link::On { connection: on, .. } = &mut self.link
-            && on.id == connection.id
+            && (&on.id, &on.server, &on.auth)
+                == (&connection.id, &connection.server, &connection.auth)
         {
             on.name.clone_from(&connection.name);
             on.production = connection.production;
@@ -701,6 +712,8 @@ impl DatabaseView {
         self.diagrams.clear();
         self.designs.clear();
         self.anonymizers.clear();
+        self.properties.clear();
+        self.activity = None;
         self.shown_page = None;
         for query in &mut self.queries {
             query.disconnect();
@@ -841,6 +854,7 @@ impl Render for DatabaseView {
         self.databases.sync_language(window, cx);
         self.library.sync_language(window, cx);
         self.search.sync_language(window, cx);
+        self.sync_activity(window, cx);
         self.draw_diagrams(window, cx);
         self.prepare_plan(window, cx);
         self.prepare_chart(window, cx);

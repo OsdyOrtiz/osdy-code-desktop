@@ -30,6 +30,8 @@ const FULL: &str = "There is no room for another note of that kind. Nothing was 
 const NOWHERE: &str =
     "No database is shown, so there is none to save a note of. Nothing was saved.";
 const UNREAD: &str = "Call db_screen first: the note would be of the database that is shown, and you haven't read which one it is. Nothing was saved.";
+const MOVED: &str = "Another connection or database is shown now, or another project was chosen. Call db_recall again.";
+const CLOSED: &str = "The Database screen was closed.";
 const UNREADABLE: &str = "This conversation couldn't be read, so it isn't known whether the note has shared data. Nothing was saved.";
 
 #[derive(Default)]
@@ -152,18 +154,23 @@ impl DatabaseAgent {
         if self.memory.off {
             return Task::ready(Ok(rules::start_without(OFF)));
         }
-        let (place, linked) = self.here(cx);
         let engram = Engram::of(cx);
         let all = cx.background_spawn(async move { notes::read(&engram) });
         cx.spawn(async move |this, cx| {
             let all = all.await;
-            let _ = this.update(cx, |this, cx| {
+            // As it is now, not as it was when it was asked.
+            let told = this.update(cx, |this, cx| {
+                if this.memory.off {
+                    return rules::start_without(OFF);
+                }
                 this.hear(all.as_ref().err().copied(), cx);
+                let (place, linked) = this.here(cx);
+                match all {
+                    Ok(all) => rules::start(&all, place.as_ref(), linked.as_deref()),
+                    Err(why) => rules::start_without(why),
+                }
             });
-            Ok(match all {
-                Ok(all) => rules::start(&all, place.as_ref(), linked.as_deref()),
-                Err(why) => rules::start_without(why),
-            })
+            told.map_err(|_| CLOSED.into())
         })
     }
 
@@ -187,7 +194,8 @@ impl DatabaseAgent {
         if self.memory.off {
             return Task::ready(Err(OFF.into()));
         }
-        let (place, linked) = self.here(cx);
+        let here = self.here(cx);
+        let (place, linked) = here.clone();
         let engram = Engram::of(cx);
         let found = cx.background_spawn(async move {
             let all = notes::read(&engram)?;
@@ -198,9 +206,14 @@ impl DatabaseAgent {
         });
         cx.spawn(async move |this, cx| {
             let found: Result<String, &'static str> = found.await;
-            let _ = this.update(cx, |this, cx| {
+            let still = this.update(cx, |this, cx| {
+                if this.memory.off {
+                    return Err(OFF);
+                }
                 this.hear(found.as_ref().err().copied(), cx);
+                (this.here(cx) == here).then_some(()).ok_or(MOVED)
             });
+            still.map_err(|_| CLOSED)??;
             found.map_err(|why| format!("You have no memory now. {why}"))
         })
     }
@@ -221,27 +234,39 @@ impl DatabaseAgent {
         let folder = self.data.clone().unwrap_or_default().join("database-agent");
         let engram = Engram::of(cx);
         let (about, place, checked) = (note.about, of.clone(), note.clone());
-        let saved = cx.background_spawn(async move {
+        let no = |why: &str| format!("{why} Nothing was saved.");
+        let reading = engram.clone();
+        let key = draft.topic_key.clone();
+        let read = cx.background_spawn(async move {
             read_past(past.as_deref())?.refuses(&checked)?;
-            let no = |why: &str| format!("{why} Nothing was saved.");
-            let all = notes::read(&engram).map_err(no)?;
-            let is_there = |one: &gentle_core::engram::Observation| {
-                one.topic_key.as_deref() == Some(&draft.topic_key)
-            };
+            let all = notes::read(&reading).map_err(no)?;
+            let is_there =
+                |one: &gentle_core::engram::Observation| one.topic_key.as_deref() == Some(&key);
             if !all.iter().any(is_there) && is_full(&all, about, place.as_ref()) {
-                return Err(FULL.into());
+                return Err(FULL.to_owned());
             }
-            match notes::save(&engram, &folder, &all, &draft) {
-                Ok(saved) => Ok(Some(saved)),
-                Err(Unsaved::Unknown) => Ok(None),
-                Err(Unsaved::No(why)) => Err(no(why)),
-            }
+            Ok(all)
         });
         let (tell, told) = async_channel::bounded(1);
         // On its own: a note that was saved has its card, even when the chat
         // ends before.
         cx.spawn(async move |this, cx| {
-            let saved: Result<Option<Saved>, String> = saved.await;
+            let saved: Result<Option<Saved>, String> = async {
+                let all = read.await?;
+                // The person may have turned it off, or gone elsewhere.
+                let now = this.update(cx, |this, cx| this.may_remember(&note, cx));
+                if now.map_err(|_| no(CLOSED))?? != of {
+                    return Err(UNREAD.into());
+                }
+                let save =
+                    cx.background_spawn(async move { notes::save(&engram, &folder, &all, &draft) });
+                match save.await {
+                    Ok(saved) => Ok(Some(saved)),
+                    Err(Unsaved::Unknown) => Ok(None),
+                    Err(Unsaved::No(why)) => Err(no(why)),
+                }
+            }
+            .await;
             let answer = saved.map(|saved| {
                 let answer = match &saved {
                     Some(saved) if saved.replaced() => "Saved, over the note that had that topic. The person sees it and can undo it.",
@@ -254,9 +279,9 @@ impl DatabaseAgent {
             let _ = tell.try_send(answer);
         })
         .detach();
-        cx.background_spawn(async move {
-            (told.recv().await).unwrap_or_else(|_| Err("The Database screen was closed.".into()))
-        })
+        cx.background_spawn(
+            async move { (told.recv().await).unwrap_or_else(|_| Err(CLOSED.into())) },
+        )
     }
 
     /// Where the note goes, or why it doesn't.

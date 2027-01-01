@@ -62,8 +62,8 @@ pub(super) struct QueryLink {
     pub(super) connected: bool,
     /// Tells it from the connections before and after it.
     pub(super) session: Rc<()>,
-    /// As the server told it once connected; what the query is on now is its
-    /// own `database`.
+    /// As the server told it once connected, on the database it said last: the
+    /// query's own `database` is also the one to go back to.
     pub(super) on: Option<Session>,
     pub(super) _work: Task<()>,
 }
@@ -142,6 +142,14 @@ impl Query {
     /// Whether it can be asked for something now.
     pub(super) fn is_ready(&self) -> bool {
         self.run.is_none() && self.driver().is_some()
+    }
+
+    /// The server says which database its connection is on.
+    fn is_on(&mut self, database: &str) {
+        let on = self.link.as_mut().and_then(|link| link.on.as_mut());
+        if let Some(on) = on.filter(|_| !database.is_empty()) {
+            on.database = database.into();
+        }
     }
 
     pub(super) fn is_empty(&self, cx: &App) -> bool {
@@ -274,8 +282,8 @@ impl DatabaseView {
         cx.notify();
     }
 
-    /// The tab before or after the shown one, coming round, the diagrams' and
-    /// the designs' too.
+    /// The tab before or after the shown one, coming round, the other pages'
+    /// too.
     pub(super) fn cycle_query(
         &mut self,
         forward: bool,
@@ -286,8 +294,10 @@ impl DatabaseView {
             let queries = self.queries.len();
             let diagrams = self.diagrams.iter().map(|diagram| diagram.id);
             let designs = self.designs.iter().map(|design| design.id);
-            let anonymizers = self.anonymizer_tabs(cx);
-            let pages: Vec<_> = diagrams.chain(designs).chain(anonymizers).collect();
+            let properties = self.properties.iter().map(|page| page.id);
+            let activity = self.activity.iter().map(|page| page.id);
+            let others = properties.chain(activity).chain(self.anonymizer_tabs(cx));
+            let pages: Vec<_> = diagrams.chain(designs).chain(others).collect();
             let count = queries + pages.len();
             let page = |id| pages.iter().position(|page| *page == id);
             let now = match self.shown_page.and_then(page) {
@@ -467,9 +477,16 @@ impl DatabaseView {
         let Some(query) = self.query_by_id(id) else {
             return;
         };
+        let estimate = query.run.as_ref().is_some_and(Run::is_estimate);
         match event {
             Event::Connected(_) => {}
-            Event::Batch { at, database } => query.results.batch(at, database),
+            // What it only plans isn't of the last script's results.
+            Event::Batch { .. } | Event::Database(_) if estimate => {}
+            Event::Batch { at, database } => {
+                query.is_on(&database);
+                query.results.batch(at, database);
+            }
+            Event::Database(database) => query.is_on(&database),
             Event::Result(set) => self.add_result(id, set, window, cx),
             Event::Affected(rows) => query.results.say(Entry::Affected(rows)),
             Event::Message(mut message) => {
@@ -480,16 +497,23 @@ impl DatabaseView {
                 };
                 message.line = first.and_then(|first| Some(first + message.line?));
                 query.plan.heard(&message);
-                query.results.say(Entry::Said(message));
+                match estimate {
+                    true => query.plan.say(message),
+                    false => query.results.say(Entry::Said(message)),
+                }
             }
             Event::Plan(text) => query.plan.arrived(text),
             Event::PlansCut => query.plan.cut(),
             Event::NoPlans(why) => {
                 query.plan.refused(&why);
-                query.results.say(Entry::Said(why));
+                match estimate {
+                    true => query.plan.say(why),
+                    false => query.results.say(Entry::Said(why)),
+                }
             }
             Event::Finished(finished) => {
                 if !finished.database.is_empty() {
+                    query.is_on(&finished.database);
                     query.database = Some(finished.database.clone());
                 }
                 query.open_transaction = finished.open_transaction;

@@ -208,6 +208,8 @@ pub enum Tied {
     Mirror,
     /// Its copy on the other server would stop.
     Shipping,
+    /// This login can't see whether it is shipped.
+    Unseen,
 }
 
 impl Needs {
@@ -219,6 +221,7 @@ impl Needs {
                 shipping: Some(true),
                 ..
             } => Some(Tied::Shipping),
+            Self { shipping: None, .. } => Some(Tied::Unseen),
             _ => None,
         }
     }

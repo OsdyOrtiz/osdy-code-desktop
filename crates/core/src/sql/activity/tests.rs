@@ -373,7 +373,9 @@ IF EXISTS (SELECT 1 FROM sys.dm_exec_sessions
         AND login_time = '2026-12-14T10:31:02.117'
         AND is_user_process = 1
         AND session_id <> @@SPID)
-    KILL 71;"
+    KILL 71;
+ELSE
+    SELECT 0 AS cut;"
                 .to_owned()
         )
     );

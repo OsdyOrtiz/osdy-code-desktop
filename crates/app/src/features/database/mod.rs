@@ -15,10 +15,13 @@
 //! `plan` beside them, the changes to its rows (`edits`) and its current
 //! database (`databases`). `tabs` draws the queries' tabs and toolbar, `diagram`
 //! a database's tables and `design` one table's columns, each in one of those
-//! tabs, `anonymize` makes a copy of one without its personal data, and `library` keeps the scripts
+//! tabs, as `properties`, a database's page, `activity`, who is connected to the
+//! server and who blocks whom, and `anonymize`, a copy of a database without its
+//! personal data. `library` keeps the scripts
 //! that ran and the favorites. `search`
 //! looks in a database's names and code. Over all of it goes `agent`, the assistant.
 
+mod activity;
 mod agent;
 mod anonymize;
 mod chart;
@@ -40,6 +43,7 @@ mod library;
 mod memory_project;
 mod names;
 mod plan;
+mod properties;
 mod query;
 mod results;
 mod screen;

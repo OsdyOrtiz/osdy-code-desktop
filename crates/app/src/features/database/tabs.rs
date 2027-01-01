@@ -168,6 +168,18 @@ impl DatabaseView {
                 .child(self.render_tabs(cx))
                 .child(self.under_search(shown, cx));
         }
+        if let Some(properties) = self.shown_properties() {
+            let page = panel().flex_1().flex().flex_col();
+            return page
+                .child(self.render_tabs(cx))
+                .child(self.under_search(self.render_properties(properties, cx), cx));
+        }
+        if let Some(activity) = self.shown_activity() {
+            let page = panel().flex_1().flex().flex_col();
+            return page
+                .child(self.render_tabs(cx))
+                .child(self.under_search(self.render_activity(activity, cx), cx));
+        }
         let query = self.query();
         let view = cx.entity_id();
         let along = Axis::Vertical;
@@ -362,6 +374,28 @@ impl DatabaseView {
                     self.render_page_tab(page, cx)
                 }),
             )
+            .children(self.properties.iter().enumerate().map(|(at, properties)| {
+                let page = PageTab {
+                    kind: "database-properties",
+                    at,
+                    id: properties.id,
+                    name: t("Properties · {database}").replace("{database}", &properties.database),
+                    icon: IconName::Database,
+                    changed: false,
+                };
+                self.render_page_tab(page, cx)
+            }))
+            .children(self.activity.iter().map(|activity| {
+                let page = PageTab {
+                    kind: "database-activity",
+                    at: 0,
+                    id: activity.id,
+                    name: t("Activity").into(),
+                    icon: IconName::Activity,
+                    changed: false,
+                };
+                self.render_page_tab(page, cx)
+            }))
             .child(
                 Button::new("database-new-query")
                     .debug_selector(|| "database-new-query".into())
@@ -430,7 +464,7 @@ impl DatabaseView {
             )
     }
 
-    /// The tab of a diagram or of a design, which is `at` among its own.
+    /// The tab of one of the other pages, which is `at` among its own.
     fn render_page_tab(&self, page: PageTab, cx: &mut Context<Self>) -> Stateful<Div> {
         let PageTab {
             kind,

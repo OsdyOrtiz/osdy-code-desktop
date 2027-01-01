@@ -32,7 +32,7 @@ pub struct Literal {
 struct Writer {
     text: String,
     literals: Vec<Literal>,
-    /// The values already listed, `0` and `0.00` being the same.
+    /// The values already listed, as they are written.
     seen: HashSet<String>,
 }
 
@@ -45,9 +45,9 @@ impl Writer {
         let found = literals(&sql);
         let fresh: Vec<_> = found
             .into_iter()
-            .filter(|l| !self.seen.contains(&same(&l.value)))
+            .filter(|l| !self.seen.contains(&l.value))
             .collect();
-        self.seen.extend(fresh.iter().map(|l| same(&l.value)));
+        self.seen.extend(fresh.iter().map(|l| l.value.clone()));
         let mut once = HashSet::new();
         self.literals
             .extend(fresh.into_iter().filter(|l| once.insert(l.clone())));
@@ -200,13 +200,6 @@ impl Statement {
             literals: out.literals,
         }
     }
-}
-
-/// What makes two spellings the same value.
-fn same(value: &str) -> String {
-    value
-        .parse::<f64>()
-        .map_or_else(|_| value.to_owned(), |number| number.to_string())
 }
 
 /// The types whose parentheses hold a length.

@@ -276,7 +276,7 @@ impl Page for ShrinkLogs {
             return None;
         }
         if form.reading {
-            return Some(words::not_read(runner.unread.is_some()));
+            return Some(words::not_read(runner.unread.is_some() || runner.is_gone()));
         }
         let now: HashMap<_, _> = (form.rows.iter())
             .map(|row| (row.log.database.as_str(), &row.log))

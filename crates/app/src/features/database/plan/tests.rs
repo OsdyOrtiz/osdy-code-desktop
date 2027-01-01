@@ -244,6 +244,57 @@ fn an_estimated_plan_asks_nothing_and_leaves_what_the_last_script_answered(
 }
 
 #[gpui_kit::test]
+fn what_an_estimate_says_is_not_the_last_runs(cx: &mut TestAppContext) {
+    let temp = Temp::new();
+    let (view, cx, server, _dialed) = wide(cx, &temp);
+    write(&view, cx, "SELECT 1");
+    run(&view, cx);
+    let Event::Finished(end) = finished(false) else {
+        unreachable!()
+    };
+    let end = Event::Finished(Finished {
+        elapsed: std::time::Duration::from_secs(3_725),
+        ..end
+    });
+    let said = Message {
+        text: "MINE".into(),
+        error: false,
+        ..error(0)
+    };
+    server.answer(cx, [Event::Message(said), end]);
+    click(cx, "database-plan-estimate");
+    assert!(shows(cx, "database-bar-time: 01:02:05"));
+    server.answer(cx, [Event::Message(error(0)), finished(true)]);
+    view.read_with(cx, |view, _| {
+        let results = &view.query().results;
+        assert_eq!((results.tab, results.messages.len()), (Tab::Plan, 1));
+        assert!(!results.finished.as_ref().unwrap().failed);
+    });
+    assert!(shows(cx, "database-plan-said-0"));
+    assert!(shows(cx, "database-bar-time: 01:02:05"));
+    // They go with the plan they are of.
+    click(cx, "database-plan-estimate");
+    assert!(!shows(cx, "database-plan-said-0"));
+}
+
+#[gpui_kit::test]
+fn the_plans_shortcuts_do_nothing_under_the_connections(cx: &mut TestAppContext) {
+    use crate::features::database::view::{EstimatePlan, RunWithPlan};
+    let temp = Temp::new();
+    let (view, cx, mut server, _dialed) = wide(cx, &temp);
+    write(&view, cx, "SELECT 1");
+    view.update(cx, |view, cx| view.pick(cx));
+    view.update_in(cx, |view, window, cx| view.focus_content(window, cx));
+    cx.run_until_parked();
+    cx.dispatch_action(EstimatePlan);
+    cx.dispatch_action(RunWithPlan);
+    assert!(server.ran().is_none());
+    view.update(cx, |view, _| view.picking = false);
+    cx.dispatch_action(EstimatePlan);
+    assert!(server.ran().is_some());
+}
+
+#[gpui_kit::test]
 fn a_run_with_its_plan_is_a_run_with_its_questions_and_its_results(cx: &mut TestAppContext) {
     let temp = Temp::new();
     let (view, cx, mut server, _dialed) = wide(cx, &temp);
@@ -311,13 +362,13 @@ fn without_the_permission_it_says_who_can_give_it_and_that_nothing_ran(cx: &mut 
     let temp = Temp::new();
     let (view, cx, mut server, _dialed) = wide(cx, &temp);
     write(&view, cx, "SELECT 1");
-    for button in ["database-plan-estimate", "database-plan-run"] {
+    for (button, said) in [("database-plan-estimate", 0), ("database-plan-run", 1)] {
         click(cx, button);
         server.ran().unwrap();
         server.answer(cx, [Event::NoPlans(denied()), finished(true)]);
         assert!(shows(cx, "database-plan-denied"), "{button}");
         view.read_with(cx, |view, _| {
-            assert_eq!(view.query().results.messages.len(), 1)
+            assert_eq!(view.query().results.messages.len(), said, "{button}");
         });
     }
     assert_eq!(history(&temp), 0, "nothing was sent");
@@ -334,12 +385,10 @@ fn without_the_permission_it_says_who_can_give_it_and_that_nothing_ran(cx: &mut 
     server.answer(cx, [Event::Message(denied()), finished(true)]);
     assert!(shows(cx, "database-plan-denied"));
 
-    // Any other error is in the messages, with its line.
+    // Any other error is there too, with its line.
     click(cx, "database-plan-retry");
     server.answer(cx, [Event::Message(error(0)), finished(true)]);
-    assert_eq!(tab(&view, cx), Tab::Messages);
-    click(cx, "database-results-tabs-2");
-    assert!(shows(cx, "database-plan-none"));
+    assert!(shows(cx, "database-plan-none") && shows(cx, "database-plan-said-0"));
     // And what isn't a plan, or has none, is said.
     for (sent, why) in [
         (vec![], super::WITHOUT),

@@ -217,6 +217,10 @@ impl DatabaseView {
         if query.run.is_some() || self.shown_page.is_some() {
             return;
         }
+        // Nor a plan, behind the connections.
+        if plans.is_some() && self.picking {
+            return;
+        }
         let (Link::On { connection, .. }, Some(_)) = (&self.link, query.driver()) else {
             let note = Notification::info(t("Connect to a server to run the script."));
             return window.push_notification(note, cx);

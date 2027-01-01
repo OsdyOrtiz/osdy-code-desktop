@@ -69,11 +69,11 @@ fn the_bar_tells_each_state_of_its_query(cx: &mut TestAppContext) {
         &[
             "database-bar-state: Connecting…",
             "database-bar-server: db.example.com",
-            "database-bar-database: master",
             "database-bar-time: 00:00:00",
             "database-bar-rows: 0 rows",
         ],
     );
+    assert!(!shows(cx, "database-bar-database: master"), "not there yet");
     assert!(!shows(cx, "database-bar-encrypted"), "not known yet");
     let with = Session {
         version: "16.0.4115.5 Developer Edition (64-bit)".into(),
@@ -149,6 +149,35 @@ fn the_bar_tells_each_state_of_its_query(cx: &mut TestAppContext) {
     assert!(!shows(cx, "database-bar-login: personalbi (63)"));
     click(cx, "database-bar-connect");
     assert_shown(cx, &["database-bar-state: Connecting…"]);
+    // The one it was on isn't where it is, until the server says so.
+    assert!(!shows(cx, "database-bar-database: ventas"));
+    let again = dialed.take_last();
+    sign_in(cx, &again, session());
+    assert_shown(cx, &["database-bar-database: master"]);
+    again.answer(cx, [ended("ventas", false)]);
+    assert_shown(cx, &["database-bar-database: ventas"]);
+}
+
+#[gpui_kit::test]
+fn the_bar_follows_a_use_while_the_script_runs(cx: &mut TestAppContext) {
+    let temp = Temp::new();
+    let (view, cx, server, _dialed) = start(cx, &temp);
+    let on = |at, database: &str| Event::Batch {
+        at,
+        database: database.into(),
+    };
+    write(&view, cx, "USE ventas\nGO\nWAITFOR DELAY '00:01'");
+    run(&view, cx);
+    server.answer(cx, [on(0, "master")]);
+    assert_shown(cx, &["database-bar-database: master"]);
+    server.answer(cx, [on(1, "ventas")]);
+    assert_shown(
+        cx,
+        &[
+            "database-bar-state: Running…",
+            "database-bar-database: ventas",
+        ],
+    );
 }
 
 #[gpui_kit::test]
@@ -265,7 +294,8 @@ fn long_names_are_cut_before_anything_falls_out(cx: &mut TestAppContext) {
         let on = view.link_connection_for_test();
         on.mark(Some(Environment::Production), Tone::None);
         on.server = "a-very-long-name.of-a-server.example.com".into();
-        view.query_mut().database = Some("a_very_long_name_of_a_database_in_it".into());
+        let link = view.query_mut().link.as_mut().unwrap();
+        link.on.as_mut().unwrap().database = "a_very_long_name_of_a_database_in_it".into();
         cx.notify();
     });
     for width in [400., 640., 900.] {
@@ -430,4 +460,40 @@ fn the_form_chooses_the_environment_and_its_color(cx: &mut TestAppContext) {
     edit(cx);
     click(cx, "database-form-environment-0");
     assert_eq!(save(cx), (Some(Environment::Production), Tone::None, true));
+}
+
+/// What a live connection is marked with is of the server it is on.
+#[gpui_kit::test]
+fn an_edit_to_another_server_waits_for_the_next_connection(cx: &mut TestAppContext) {
+    let temp = Temp::new();
+    let (view, cx) = open(cx, &temp);
+    cx.simulate_resize(size(px(1200.), px(800.)));
+    let server = Server::connect(&view, cx, true);
+    let live = |cx: &mut VisualTestContext| {
+        view.update(cx, |view, _| {
+            let on = view.link_connection_for_test();
+            (on.production, on.memory_project.clone())
+        })
+    };
+    assert_eq!(live(cx), (true, None));
+    let edit = |cx: &mut VisualTestContext, change: fn(&mut Connection)| {
+        let mut entry = connection(true);
+        entry.production = false;
+        entry.memory_project = Some("otra".into());
+        change(&mut entry);
+        view.update(cx, |view, cx| view.select(&entry, cx));
+        cx.run_until_parked();
+    };
+    edit(cx, |entry| entry.server = "test.example.com".into());
+    assert_eq!(live(cx), (true, None), "another server");
+    edit(cx, |entry| {
+        entry.auth = gentle_core::sql::connection::Auth::Sql {
+            user: "other".into(),
+        };
+    });
+    assert_eq!(live(cx), (true, None), "another login");
+    // Of the same one, at once.
+    edit(cx, |_| {});
+    assert_eq!(live(cx), (false, Some("otra".into())));
+    drop(server);
 }

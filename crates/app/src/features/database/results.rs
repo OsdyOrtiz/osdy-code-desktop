@@ -1255,21 +1255,32 @@ impl DatabaseView {
     }
 
     fn render_message(&mut self, at: usize, cx: &mut Context<Self>) -> AnyElement {
+        match self.query().results.messages.get(at) {
+            None => div().into_any_element(),
+            Some(entry) => Self::render_entry("database-message", at, entry, cx),
+        }
+    }
+
+    pub(super) fn render_entry(
+        name: &'static str,
+        at: usize,
+        entry: &Entry,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let row = div()
-            .id(("database-message", at))
+            .id((name, at))
             .w_full()
             .px_2()
             .py_1()
             .rounded_md()
             .font_family(ui::mono())
             .text_size(ui::code_rems(12.));
-        match self.query().results.messages.get(at) {
-            None => row.into_any_element(),
-            Some(Entry::Affected(rows)) => row
+        match entry {
+            Entry::Affected(rows) => row
                 .text_color(ui::muted())
                 .child(affected(*rows))
                 .into_any_element(),
-            Some(Entry::Said(message)) => {
+            Entry::Said(message) => {
                 let line = message.line.filter(|_| message.error);
                 row.text_color(if message.error {
                     ui::danger()
@@ -1279,7 +1290,7 @@ impl DatabaseView {
                 .children(heading(message).filter(|_| message.error))
                 .child(div().child(SharedString::from(message.text.clone())))
                 .when_some(line, |row, line| {
-                    row.debug_selector(move || format!("database-message-{at}"))
+                    row.debug_selector(move || format!("{name}-{at}"))
                         .cursor_pointer()
                         .hover(|row| row.bg(ui::surface_hover()))
                         .on_click(cx.listener(move |this, _, window, cx| {
