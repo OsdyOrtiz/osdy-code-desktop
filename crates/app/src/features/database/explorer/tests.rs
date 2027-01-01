@@ -11,7 +11,7 @@ use gentle_core::sql::scripts::Securable;
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::{Entity, Modifiers, MouseButton, TestAppContext, VisualTestContext, px, size};
 
-use super::forms;
+use super::{Choice, choices, forms, tasks};
 use crate::features::database::driver::{Asked, Driver, Event, Message, Problem, ProblemKind};
 use crate::features::database::forms::Form;
 use crate::features::database::names::tests::is_about_names;
@@ -486,11 +486,11 @@ fn using_a_database_is_a_run_of_the_editors_connection(cx: &mut TestAppContext) 
     let temp = Temp::new();
     let (view, cx, mut server, dialed) = connect(cx, &temp);
     dialed.answer(cx, "sys.databases", DATABASES);
-    pick(cx, "database-node-ventas", 1);
+    pick(cx, "database-node-ventas", 2);
     assert_eq!(server.ran().unwrap(), ["USE [ventas]\n"]);
     assert_eq!(text(&view, cx), "");
-    // Disabled while something runs: the first one is Script as.
-    pick(cx, "database-node-ventas", 2);
+    // Disabled while something runs: the second one is Script as.
+    pick(cx, "database-node-ventas", 8);
     assert!(server.ran().is_none());
     let copied = cx.read_from_clipboard().and_then(|item| item.text());
     assert_eq!(copied.as_deref(), Some("[ventas]"));
@@ -604,27 +604,169 @@ fn a_menu_opens_a_form_but_not_over_a_system_database(cx: &mut TestAppContext) {
     click(cx, "database-node-System Databases");
     dialed.answer(cx, "d.name IN", &[&["NULL", "master", "ONLINE", "1"]]);
     let asks = |cx: &mut VisualTestContext| cx.update(|window, cx| window.has_active_dialog(cx));
-    // Use, Copy name, Generate scripts and, coming round, Use again.
-    pick(cx, "database-node-master", 4);
+    let close = |cx: &mut VisualTestContext| {
+        cx.update(|window, cx| window.close_all_dialogs(cx));
+        cx.executor()
+            .advance_clock(std::time::Duration::from_secs(1));
+        cx.run_until_parked();
+    };
+    // Over "Tasks", "Copy name".
+    pick(cx, "database-node-master", 6);
     assert!(!asks(cx));
+    let copied = cx.read_from_clipboard().and_then(|item| item.text());
+    assert_eq!(copied.as_deref(), Some("[master]"));
     pick(cx, "database-node-Databases", 1);
     assert!(asks(cx));
-    // One that is offline can only come back.
-    cx.update(|window, cx| window.close_all_dialogs(cx));
-    cx.executor()
-        .advance_clock(std::time::Duration::from_secs(1));
-    cx.run_until_parked();
-    let labels = |name: &str, state: &str, open: &str, system: bool| {
-        let rows = set(&[&["NULL", name, state, open]]);
-        let node = catalog::root()[0].parse(&rows).pop().unwrap();
-        let forms = forms(&node, system).into_iter();
-        forms.map(|(label, _)| label).collect::<Vec<_>>()
+    close(cx);
+    // The first of ventas's tasks is Detach, on a connection of its own.
+    let dials = dialed.count();
+    script_as(cx, "database-node-ventas", 4, 1);
+    assert!(asks(cx));
+    assert_eq!(dialed.count(), dials + 1);
+    dialed.tell(cx, Event::Connected(session()));
+    dialed.answer(cx, "sys.master_files", &[]);
+    close(cx);
+    // The only one of an offline one's brings it back, and asks nothing.
+    script_as(cx, "database-node-vieja", 2, 1);
+    assert_eq!(dialed.count(), dials + 2);
+    dialed.tell(cx, Event::Connected(session()));
+    assert!(asks(cx) && dialed.asked().is_none());
+}
+
+fn database(name: &str, state: &str, open: &str) -> Node {
+    let rows = set(&[&["NULL", name, state, open]]);
+    catalog::root()[0].parse(&rows).pop().unwrap()
+}
+
+#[test]
+fn a_databases_menu_is_in_groups_and_hides_what_does_not_apply() {
+    use Choice::*;
+    let new = || Open("New database…", Form::CreateDatabase);
+    let of = |name: &str| name.to_string();
+    let found = choices(&database("ventas", "ONLINE", "1"), false);
+    let expected = [
+        vec![new(), Use, ScriptAs],
+        vec![Tasks],
+        vec![Diagram, Search],
+        vec![
+            Open(
+                "New user…",
+                Form::CreateUser {
+                    database: of("ventas"),
+                },
+            ),
+            Open(
+                "Permissions…",
+                Form::Permissions {
+                    on: Securable::Database(of("ventas")),
+                    principal: None,
+                },
+            ),
+        ],
+        vec![Copy],
+        vec![Refresh],
+    ];
+    assert_eq!(found, expected);
+    // Nothing of a system database is written to from here.
+    let expected = [
+        vec![new(), Use],
+        vec![Tasks],
+        vec![Diagram, Search],
+        vec![],
+        vec![Copy],
+        vec![Refresh],
+    ];
+    assert_eq!(choices(&database("master", "ONLINE", "1"), true), expected);
+    for (state, open) in [("OFFLINE", "0"), ("RESTORING", "0"), ("ONLINE", "0")] {
+        let expected = [
+            vec![new()],
+            vec![Tasks],
+            vec![],
+            vec![],
+            vec![Copy],
+            vec![Refresh],
+        ];
+        let found = choices(&database("vieja", state, open), false);
+        assert_eq!(found, expected, "{state}");
+    }
+}
+
+#[test]
+fn a_databases_tasks_are_all_shown_and_only_the_ones_it_takes_enabled() {
+    let of = || "a".to_string();
+    let state = |offline| Form::SetState {
+        database: of(),
+        offline,
     };
-    assert_eq!(labels("vieja", "OFFLINE", "0", false), ["Bring online…"]);
-    assert!(labels("ventas", "ONLINE", "1", false).contains(&"Take offline…"));
-    // It only reads.
-    assert_eq!(labels("master", "ONLINE", "1", true), ["Generate scripts…"]);
-    assert!(labels("vieja", "RESTORING", "0", false).is_empty());
+    let groups = [
+        vec![("Detach…", Form::Detach { database: of() })],
+        vec![
+            ("Take offline…", state(true)),
+            ("Bring online…", state(false)),
+        ],
+        vec![
+            ("Back up…", Form::Backup { database: of() }),
+            (
+                "Restore…",
+                Form::Restore {
+                    database: Some(of()),
+                },
+            ),
+        ],
+        vec![
+            (
+                "Generate scripts…",
+                Form::Dump {
+                    database: of(),
+                    objects: vec![],
+                },
+            ),
+            (
+                "Import data…",
+                Form::Import {
+                    database: of(),
+                    table: None,
+                },
+            ),
+        ],
+    ];
+    const ONLINE: &[&str] = &[
+        "Detach…",
+        "Take offline…",
+        "Back up…",
+        "Restore…",
+        "Generate scripts…",
+        "Import data…",
+    ];
+    for (state, open, system, enabled) in [
+        ("ONLINE", "1", false, ONLINE),
+        ("OFFLINE", "0", false, &["Bring online…"]),
+        // It only reads.
+        ("ONLINE", "1", true, &["Generate scripts…"]),
+        ("OFFLINE", "0", true, &[]),
+        ("RESTORING", "0", false, &[]),
+        // One that this login can't open.
+        ("ONLINE", "0", false, &[]),
+    ] {
+        let expected = groups.clone().map(|group| {
+            let ready = |(label, form)| (label, form, enabled.contains(&label));
+            group.into_iter().map(ready).collect::<Vec<_>>()
+        });
+        let found = tasks(&database("a", state, open), system);
+        assert_eq!(found, expected, "{state} {open} {system}");
+    }
+}
+
+#[gpui_kit::test]
+fn a_databases_refresh_reads_only_what_is_open_in_it(cx: &mut TestAppContext) {
+    let temp = Temp::new();
+    let (_view, cx, _server, dialed) = connect(cx, &temp);
+    with_tables(cx, &dialed);
+    // The last one.
+    pick(cx, "database-node-ventas", 10);
+    dialed.answer(cx, "sys.tables", &[&["dbo", "nueva"]]);
+    assert!(dialed.asked().is_none());
+    assert!(shown(cx, "database-node-dbo.nueva"));
 }
 
 #[gpui_kit::test]
@@ -660,7 +802,7 @@ fn each_node_opens_its_own_forms() {
     };
     let database = || "ventas".to_string();
     let found = databases.parse(&set(DATABASES));
-    let (ventas, offline) = (&found[1], &found[2]);
+    let ventas = &found[1];
     let first = |folder: &Node| folder.parse(&set(&[&["dbo", "x"]]))[0].clone();
     let person = |folder: &Node| folder.parse(&set(&[&["NULL", "ana"]]))[0].clone();
     let logins = child(security, "Logins");
@@ -697,10 +839,6 @@ fn each_node_opens_its_own_forms() {
     };
     let of = |on, principal| ("Permissions…", Form::Permissions { on, principal });
     let own = || Securable::Database(database());
-    let state = |database: &str, offline| Form::SetState {
-        database: database.into(),
-        offline,
-    };
     let cases = [
         (
             databases.clone(),
@@ -708,49 +846,6 @@ fn each_node_opens_its_own_forms() {
                 ("New database…", Form::CreateDatabase),
                 ("Restore…", Form::Restore { database: None }),
             ],
-        ),
-        (
-            ventas.clone(),
-            vec![
-                (
-                    "Back up…",
-                    Form::Backup {
-                        database: database(),
-                    },
-                ),
-                (
-                    "Restore…",
-                    Form::Restore {
-                        database: Some(database()),
-                    },
-                ),
-                (
-                    "Generate scripts…",
-                    Form::Dump {
-                        database: database(),
-                        objects: vec![],
-                    },
-                ),
-                (
-                    "Import data…",
-                    Form::Import {
-                        database: database(),
-                        table: None,
-                    },
-                ),
-                (
-                    "New user…",
-                    Form::CreateUser {
-                        database: database(),
-                    },
-                ),
-                of(own(), None),
-                ("Take offline…", state("ventas", true)),
-            ],
-        ),
-        (
-            offline.clone(),
-            vec![("Bring online…", state("vieja", false))],
         ),
         (logins.clone(), vec![("New login…", Form::CreateLogin)]),
         (
@@ -806,19 +901,17 @@ fn each_node_opens_its_own_forms() {
         (first(&child(&code, "Sequences")), vec![]),
     ];
     for (node, expected) in cases {
-        assert_eq!(forms(&node, false), expected, "{}", node.label());
+        assert_eq!(forms(&node), expected, "{}", node.label());
     }
-    // A system database can't be replaced, backed up or written to from here,
-    // nor its tables.
-    let labels = |node: &Node, system| {
-        let forms = forms(node, system).into_iter();
+    // A system database's tables aren't to write to from here.
+    let labels = |node: &Node| {
+        let forms = forms(node).into_iter();
         forms.map(|(label, _)| label).collect::<Vec<_>>()
     };
-    assert_eq!(labels(ventas, true), ["Generate scripts…"]);
     for name in ["master", "model", "msdb", "tempdb"] {
         let system = set(&[&["NULL", name, "ONLINE", "1"]]);
         let system = databases.parse(&system).pop().unwrap();
         let table = first(&child(&system, "Tables"));
-        assert_eq!(labels(&table, false), ["Generate scripts…", "Permissions…"]);
+        assert_eq!(labels(&table), ["Generate scripts…", "Permissions…"]);
     }
 }

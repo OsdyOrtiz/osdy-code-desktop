@@ -7,6 +7,7 @@ mod backup;
 mod changes;
 mod create_database;
 mod design;
+mod detach;
 mod dump;
 mod fields;
 mod import;
@@ -27,11 +28,12 @@ use self::backup::Backup;
 pub(super) use self::changes::{RowChanges, open_changes};
 use self::create_database::CreateDatabase;
 pub(super) use self::design::open_design_changes;
+use self::detach::Detach;
 use self::login::{CreateLogin, Login};
 use self::permissions::Permissions;
 use self::restore::Restore;
 pub(super) use self::runner::confirm;
-use self::runner::{open, open_on};
+use self::runner::{Page, open, open_on};
 use self::state::SetState;
 use self::user::{CreateUser, User};
 use super::view::{DatabaseView, warn};
@@ -52,6 +54,10 @@ pub(super) enum Form {
     SetState {
         database: String,
         offline: bool,
+    },
+    /// Take a database out of the server.
+    Detach {
+        database: String,
     },
     CreateLogin,
     /// Password, enabled or not, and server roles.
@@ -95,18 +101,12 @@ impl DatabaseView {
             Form::Restore { database } => {
                 open(self, |w, cx| Restore::new(database, w, cx), window, cx);
             }
-            Form::SetState { database, offline } => match self.origin() {
-                // The login's own database may be this one.
-                Some(origin) => {
-                    let form = SetState::new(database, offline);
-                    open_on(origin.at("master"), |_, _| form, window, cx);
-                }
-                None => warn(
-                    t("Connect to a server to run the script.").into(),
-                    window,
-                    cx,
-                ),
-            },
+            Form::SetState { database, offline } => {
+                self.open_on_master(SetState::new(database, offline), window, cx);
+            }
+            Form::Detach { database } => {
+                self.open_on_master(Detach::new(database), window, cx);
+            }
             Form::CreateLogin => {
                 open(self, CreateLogin::new, window, cx);
             }
@@ -128,6 +128,20 @@ impl DatabaseView {
             Form::Import { database, table } => {
                 import::open(self, database, table, window, cx);
             }
+        }
+    }
+
+    /// For a form that closes or opens a database: the login's own may be it.
+    fn open_on_master<F: Page>(&self, form: F, window: &mut Window, cx: &mut Context<Self>) {
+        match self.origin() {
+            Some(origin) => {
+                open_on(origin.at("master"), |_, _| form, window, cx);
+            }
+            None => warn(
+                t("Connect to a server to run the script.").into(),
+                window,
+                cx,
+            ),
         }
     }
 }

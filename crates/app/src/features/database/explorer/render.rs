@@ -531,10 +531,8 @@ fn node_menu(
     if let Some(view) = view.upgrade() {
         menu = menu.action_context(view.read(cx).explorer.focus.clone());
     }
-    if node.use_script().is_some() {
-        let node = node.clone();
-        let act: Act = Box::new(move |this, _, cx| this.use_database(&node, cx));
-        menu = menu.item(item("Use this database", act).disabled(!can.switch));
+    if node.kind() == Kind::Database {
+        return database_menu(menu, item, entry, system, can, window, cx);
     }
     for template in for_folder(node) {
         let sql = template.text(node);
@@ -564,38 +562,10 @@ fn node_menu(
         menu = menu.item(item("Design…", act));
     }
     if !node.script_as().is_empty() {
-        let (node, item) = (node.clone(), item.clone());
-        menu = menu.submenu(t("Script as"), window, cx, move |menu, _, _| {
-            node.script_as().iter().fold(menu, |menu, what| {
-                let ready = matches!(node.script_for(*what), Script::Ready(_));
-                let (of, what) = (node.clone(), *what);
-                let act: Act = Box::new(move |this, window, cx| {
-                    this.script_node(&of, what, window, cx);
-                });
-                menu.item(item(label(what), act).disabled(!ready && unread))
-            })
-        });
+        menu = script_menu(menu, item.clone(), node, unread, window, cx);
     }
-    let name = node.sql_name();
-    if !name.is_empty() {
-        let act: Act = Box::new(move |_, _, cx| {
-            cx.write_to_clipboard(ClipboardItem::new_string(name.clone()));
-        });
-        menu = menu.separator().item(item("Copy name", act));
-    }
-    if let (Kind::Database, true, Some(database)) =
-        (node.kind(), node.use_script().is_some(), &node.database)
-    {
-        let database = database.clone();
-        let act: Act = Box::new(move |this, window, cx| {
-            this.open_diagram(database.clone(), None, window, cx);
-        });
-        menu = menu.item(item("Diagram…", act).disabled(unread));
-        let database = node.database.clone();
-        let act: Act = Box::new(move |this, window, cx| {
-            this.open_search(database.clone(), None, window, cx);
-        });
-        menu = menu.item(item("Search in the code…", act));
+    if !node.sql_name().is_empty() {
+        menu = menu.separator().item(item("Copy name", copy_name(node)));
     }
     if let (Kind::Table, Some(database)) = (node.kind(), &node.database) {
         let (database, table) = (database.clone(), (node.schema.clone(), node.name.clone()));
@@ -604,17 +574,111 @@ fn node_menu(
         });
         menu = menu.item(item("Diagram of its relations", act).disabled(unread));
     }
-    for (at, (label, form)) in forms(node, system).into_iter().enumerate() {
+    for (at, (label, form)) in forms(node).into_iter().enumerate() {
         if at == 0 {
             menu = menu.separator();
         }
-        let act: Act = Box::new(move |this, window, cx| this.open_form(form.clone(), window, cx));
-        menu = menu.item(item(label, act));
+        menu = menu.item(item(label, open_form(form)));
     }
     if matches!(node.kind(), Kind::Folder(_)) {
-        let folder = entry.clone();
-        let act: Act = Box::new(move |this, _, cx| this.refresh_explorer(Some(&folder.key), cx));
-        menu = menu.separator().item(item("Refresh", act).disabled(unread));
+        menu = menu
+            .separator()
+            .item(item("Refresh", refresh(entry)).disabled(unread));
     }
     menu
+}
+
+/// What can be done with a database.
+fn database_menu(
+    mut menu: PopupMenu,
+    item: impl Fn(&'static str, Act) -> PopupMenuItem + Clone + 'static,
+    entry: &Rc<Entry>,
+    system: bool,
+    can: Can,
+    window: &mut Window,
+    cx: &mut Context<PopupMenu>,
+) -> PopupMenu {
+    let node = &entry.node;
+    let unread = !can.read;
+    for group in choices(node, system) {
+        // First of all, or after another, it adds nothing.
+        menu = menu.separator();
+        for choice in group {
+            let (of, database) = (node.clone(), node.name.clone());
+            menu = match choice {
+                Choice::Open(label, form) => menu.item(item(label, open_form(form))),
+                Choice::Use => {
+                    let act: Act = Box::new(move |this, _, cx| this.use_database(&of, cx));
+                    menu.item(item("Use this database", act).disabled(!can.switch))
+                }
+                Choice::ScriptAs => script_menu(menu, item.clone(), node, unread, window, cx),
+                Choice::Tasks => {
+                    let item = item.clone();
+                    menu.submenu(t("Tasks"), window, cx, move |mut menu, _, _| {
+                        for group in tasks(&of, system) {
+                            menu = menu.separator();
+                            for (label, form, ready) in group {
+                                menu = menu.item(item(label, open_form(form)).disabled(!ready));
+                            }
+                        }
+                        menu
+                    })
+                }
+                Choice::Diagram => {
+                    let act: Act = Box::new(move |this, window, cx| {
+                        this.open_diagram(database.clone(), None, window, cx);
+                    });
+                    menu.item(item("Diagram…", act).disabled(unread))
+                }
+                Choice::Search => {
+                    let act: Act = Box::new(move |this, window, cx| {
+                        this.open_search(Some(database.clone()), None, window, cx);
+                    });
+                    menu.item(item("Search in the code…", act))
+                }
+                Choice::Copy => menu.item(item("Copy name", copy_name(node))),
+                Choice::Refresh => menu.item(item("Refresh", refresh(entry)).disabled(unread)),
+            };
+        }
+    }
+    menu
+}
+
+/// The "Script as" of a node.
+fn script_menu(
+    menu: PopupMenu,
+    item: impl Fn(&'static str, Act) -> PopupMenuItem + 'static,
+    node: &Node,
+    unread: bool,
+    window: &mut Window,
+    cx: &mut Context<PopupMenu>,
+) -> PopupMenu {
+    let node = node.clone();
+    menu.submenu(t("Script as"), window, cx, move |menu, _, _| {
+        node.script_as().iter().fold(menu, |menu, what| {
+            let ready = matches!(node.script_for(*what), Script::Ready(_));
+            let (of, what) = (node.clone(), *what);
+            let act: Act = Box::new(move |this, window, cx| {
+                this.script_node(&of, what, window, cx);
+            });
+            menu.item(item(label(what), act).disabled(!ready && unread))
+        })
+    })
+}
+
+fn copy_name(node: &Node) -> Act {
+    let name = node.sql_name();
+    Box::new(move |_, _, cx| {
+        cx.write_to_clipboard(ClipboardItem::new_string(name.clone()));
+    })
+}
+
+fn open_form(form: Form) -> Act {
+    Box::new(move |this, window, cx| this.open_form(form.clone(), window, cx))
+}
+
+/// Read again what is open from `entry` down.
+fn refresh(entry: &Rc<Entry>) -> Act {
+    let entry = entry.clone();
+    Box::new(move |this, _, cx| this.refresh_explorer(Some(&entry.key), cx))
 }

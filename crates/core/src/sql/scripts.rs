@@ -174,6 +174,14 @@ pub struct SetState {
     pub close_connections: bool,
 }
 
+/// Takes a database out of the server and leaves its files.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Detach {
+    pub database: String,
+    /// As in [`SetState`].
+    pub close_connections: bool,
+}
+
 /// Someone else's connection to a database.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Session {
@@ -241,14 +249,9 @@ impl CreateDatabase {
 }
 
 impl SetState {
-    /// From `master`: a session in the database would be using it itself. A
-    /// system database is refused as if none had been chosen.
+    /// From `master`: a session in the database would be using it itself.
     pub fn script(&self) -> Result<String, Missing> {
-        let database = required(&self.database, Missing::Database)?;
-        if is_system(database) {
-            return Err(Missing::Database);
-        }
-        let database = ident(database);
+        let database = ident(not_system(&self.database)?);
         let (comment, state) = match (self.offline, self.close_connections) {
             (false, _) => ("", "ONLINE"),
             (true, true) => (
@@ -265,6 +268,46 @@ impl SetState {
             "master",
             &format!("{comment}ALTER DATABASE {database} SET {state};"),
         ))
+    }
+}
+
+impl Detach {
+    /// From `master`, as [`SetState`].
+    pub fn script(&self) -> Result<String, Missing> {
+        let database = not_system(&self.database)?;
+        let detach = format!("EXEC sp_detach_db @dbname = {};", literal(database));
+        let sql = if self.close_connections {
+            format!(
+                "-- Cuts off everyone who is using it and undoes what they had not committed.
+-- A failed detach must not end the batch: its last statement still has to run.
+SET XACT_ABORT OFF;
+ALTER DATABASE {} SET SINGLE_USER WITH ROLLBACK IMMEDIATE;
+{detach}
+-- Still there only if that failed. No TRY/CATCH: it would keep only the last error, not the cause.
+{}",
+                ident(database),
+                reopen_script(database)
+            )
+        } else {
+            format!(
+                "-- Fails, changing nothing, if someone is using it. Its files stay where they are.\n{detach}"
+            )
+        };
+        Ok(in_database("master", &sql))
+    }
+
+    /// As [`Restore::after_cancel`].
+    pub fn after_cancel(&self) -> Option<String> {
+        (self.close_connections).then(|| reopen_script(&self.database))
+    }
+}
+
+/// A system database is refused as if none had been chosen.
+fn not_system(database: &str) -> Result<&str, Missing> {
+    let database = required(database, Missing::Database)?;
+    match is_system(database) {
+        true => Err(Missing::Database),
+        false => Ok(database),
     }
 }
 
@@ -1005,6 +1048,18 @@ pub fn server_roles_query() -> String {
 
 pub fn databases_query() -> String {
     "SELECT name\nFROM sys.databases\nORDER BY name;".to_owned()
+}
+
+/// Where a database's files are, for [`parse_names`]; none for a login that
+/// can't see them.
+pub fn database_files_query(database: &str) -> String {
+    format!(
+        "SELECT physical_name AS name
+FROM sys.master_files
+WHERE database_id = DB_ID({})
+ORDER BY file_id;",
+        literal(database)
+    )
 }
 
 pub fn users_query(database: &str) -> String {
@@ -1853,6 +1908,61 @@ ALTER DATABASE [a] SET OFFLINE WITH NO_WAIT;"
             }
         }
         assert!(state("master2", true, true).is_ok());
+    }
+
+    #[test]
+    fn a_database_is_detached_from_master_and_reopened_if_it_could_not_be() {
+        let detach = |database: &str, close_connections| Detach {
+            database: database.into(),
+            close_connections,
+        };
+        let free = detach("It's]\nGO", false);
+        assert_eq!(
+            free.script().unwrap(),
+            "USE [master]
+GO
+-- Fails, changing nothing, if someone is using it. Its files stay where they are.
+EXEC sp_detach_db @dbname = N'It''s]\nGO';"
+        );
+        assert_eq!(free.after_cancel(), None);
+        let closing = detach("It's]\nGO", true);
+        let script = closing.script().unwrap();
+        assert_eq!(
+            script,
+            "USE [master]
+GO
+-- Cuts off everyone who is using it and undoes what they had not committed.
+-- A failed detach must not end the batch: its last statement still has to run.
+SET XACT_ABORT OFF;
+ALTER DATABASE [It's]]\nGO] SET SINGLE_USER WITH ROLLBACK IMMEDIATE;
+EXEC sp_detach_db @dbname = N'It''s]\nGO';
+-- Still there only if that failed. No TRY/CATCH: it would keep only the last error, not the cause.
+IF EXISTS (SELECT 1 FROM sys.databases WHERE name = N'It''s]\nGO' AND state_desc = N'ONLINE')
+    ALTER DATABASE [It's]]\nGO] SET MULTI_USER;"
+        );
+        // Its last statement, which a cancel skips.
+        let left = closing.after_cancel().unwrap();
+        assert!(left.starts_with("IF EXISTS") && script.ends_with(&left));
+        for script in [free.script().unwrap(), script] {
+            assert_eq!(split(&script).len(), 2);
+        }
+        for refused in ["", " ", "master", "MODEL", "msdb ", "tempdb"] {
+            for close_connections in [true, false] {
+                let refused = detach(refused, close_connections).script();
+                assert_eq!(refused, Err(Missing::Database));
+            }
+        }
+    }
+
+    #[test]
+    fn a_databases_files_are_asked_for_by_its_name() {
+        assert_eq!(
+            database_files_query("it's]"),
+            "SELECT physical_name AS name
+FROM sys.master_files
+WHERE database_id = DB_ID(N'it''s]')
+ORDER BY file_id;"
+        );
     }
 
     #[test]

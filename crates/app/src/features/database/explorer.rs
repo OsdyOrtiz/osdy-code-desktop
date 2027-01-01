@@ -417,15 +417,94 @@ fn filtered(rows: Vec<Row>, typed: &str) -> Vec<Row> {
     kept.filter_map(|(row, keep)| keep.then_some(row)).collect()
 }
 
-/// The forms a node opens, with their labels.
-fn forms(node: &Node, system: bool) -> Vec<(&'static str, Form)> {
+/// One of the things in a database's menu.
+#[derive(Debug, PartialEq)]
+enum Choice {
+    Open(&'static str, Form),
+    Use,
+    ScriptAs,
+    /// The submenu of [`tasks`].
+    Tasks,
+    Diagram,
+    Search,
+    Copy,
+    Refresh,
+}
+
+/// A database's menu, by groups. What it doesn't take as it is now isn't
+/// there, which may leave a group empty.
+fn choices(node: &Node, system: bool) -> [Vec<Choice>; 6] {
+    use Choice::*;
+    let open = node.use_script().is_some();
+    let mut first = vec![Open("New database…", Form::CreateDatabase)];
+    if open {
+        first.push(Use);
+    }
+    if !node.script_as().is_empty() {
+        first.push(ScriptAs);
+    }
+    let look = if open { vec![Diagram, Search] } else { vec![] };
+    let people = if open && !system {
+        let user = Form::CreateUser {
+            database: node.name.clone(),
+        };
+        let permissions = Form::Permissions {
+            on: Securable::Database(node.name.clone()),
+            principal: None,
+        };
+        vec![Open("New user…", user), Open("Permissions…", permissions)]
+    } else {
+        vec![]
+    };
+    [first, vec![Tasks], look, people, vec![Copy], vec![Refresh]]
+}
+
+/// The "Tasks" of a database, by groups, and whether it takes each as it is
+/// now. A system database can only be read.
+fn tasks(node: &Node, system: bool) -> [Vec<(&'static str, Form, bool)>; 4] {
+    let of = || node.name.clone();
+    let open = node.use_script().is_some();
+    let own = open && !system;
+    let offline = !system && node.detail == "OFFLINE";
+    let state = |offline| Form::SetState {
+        database: of(),
+        offline,
+    };
+    let restore = Form::Restore {
+        database: Some(of()),
+    };
+    let scripts = Form::Dump {
+        database: of(),
+        objects: Vec::new(),
+    };
+    let import = Form::Import {
+        database: of(),
+        table: None,
+    };
+    [
+        vec![("Detach…", Form::Detach { database: of() }, own)],
+        vec![
+            ("Take offline…", state(true), own),
+            ("Bring online…", state(false), offline),
+        ],
+        vec![
+            ("Back up…", Form::Backup { database: of() }, own),
+            ("Restore…", restore, own),
+        ],
+        vec![
+            // Reading one is as good as any other.
+            ("Generate scripts…", scripts, open),
+            ("Import data…", import, own),
+        ],
+    ]
+}
+
+/// The forms a node opens, with their labels; a database's are in its
+/// [`choices`].
+fn forms(node: &Node) -> Vec<(&'static str, Form)> {
     const PROPERTIES: &str = "Properties…";
     let permissions = |on, principal| ("Permissions…", Form::Permissions { on, principal });
     let name = || node.name.clone();
-    let state = |database: &str, offline| Form::SetState {
-        database: database.to_owned(),
-        offline,
-    };
     let scripts = |database: &str, objects| {
         let database = database.to_owned();
         ("Generate scripts…", Form::Dump { database, objects })
@@ -435,13 +514,6 @@ fn forms(node: &Node, system: bool) -> Vec<(&'static str, Form)> {
         ("Import data…", Form::Import { database, table })
     };
     match (node.kind(), node.database.clone()) {
-        // Reading one is as good as any other.
-        (Kind::Database, Some(database)) if system && node.use_script().is_some() => {
-            vec![scripts(&database, Vec::new())]
-        }
-        (Kind::Database, Some(database)) if !system && node.detail == "OFFLINE" => {
-            vec![("Bring online…", state(&database, false))]
-        }
         (Kind::Folder(Folder::Databases), _) => vec![
             ("New database…", Form::CreateDatabase),
             ("Restore…", Form::Restore { database: None }),
@@ -451,23 +523,6 @@ fn forms(node: &Node, system: bool) -> Vec<(&'static str, Form)> {
             (PROPERTIES, Form::Login { login: name() }),
             permissions(Securable::Server, Some(name())),
         ],
-        (Kind::Database, Some(database)) if !system && node.use_script().is_some() => {
-            let of = || database.clone();
-            vec![
-                ("Back up…", Form::Backup { database: of() }),
-                (
-                    "Restore…",
-                    Form::Restore {
-                        database: Some(of()),
-                    },
-                ),
-                scripts(&database, Vec::new()),
-                import(&database, None),
-                ("New user…", Form::CreateUser { database: of() }),
-                permissions(Securable::Database(of()), None),
-                ("Take offline…", state(&database, true)),
-            ]
-        }
         (Kind::Folder(Folder::Users), Some(database)) => {
             vec![("New user…", Form::CreateUser { database })]
         }

@@ -482,6 +482,63 @@ fn going_offline_says_who_is_cut_off_and_what_of_this_window(cx: &mut TestAppCon
 }
 
 #[gpui_kit::test]
+fn detaching_lists_the_files_and_reopens_the_database_when_it_is_stopped(cx: &mut TestAppContext) {
+    let temp = Temp::new();
+    let (view, _open, opened, cx) = pane(cx, &temp, false);
+    let detach = |cx: &mut VisualTestContext, rows| {
+        view.update_in(cx, |view, window, cx| {
+            let form = Form::Detach {
+                database: "Ventas".into(),
+            };
+            view.open_form(form, window, cx);
+        });
+        cx.run_until_parked();
+        let mut form = opened.borrow_mut().pop().unwrap();
+        form.say(cx, Event::Connected(session()));
+        let others: &[&[&str]] = &[&["1", "77", "ana", "PC-01", "Reports", "0"]];
+        let answers = [
+            ("sys.master_files", &["name"][..], rows),
+            ("dm_exec_sessions", USING, others),
+        ];
+        form.answer(cx, &answers);
+        form
+    };
+    let mut form = detach(cx, &[&["D:\\v.mdf"], &["E:\\v.ldf"]]);
+    assert!(cx.debug_bounds("database-form-using").is_some());
+    for file in ["database-form-file-0", "database-form-file-1"] {
+        assert!(cx.debug_bounds(file).is_some(), "{file}");
+    }
+    assert!(cx.debug_bounds("database-form-file-2").is_none());
+    assert!(cx.debug_bounds("database-form-no-files").is_none());
+    click(cx, "database-form-run");
+    let script = form.ran().unwrap();
+    assert!(script.starts_with("USE [master]\nGO\n"), "{script}");
+    assert!(script.ends_with("\nEXEC sp_detach_db @dbname = N'Ventas';"));
+    assert!(!script.contains("SINGLE_USER"));
+    // Someone was using it. Nothing was closed: there is nothing to reopen.
+    form.say(cx, finished(true));
+    assert!(form.sent.next().is_none());
+
+    click(cx, "database-form-close-box");
+    click(cx, "database-form-run");
+    let script = form.ran().unwrap();
+    assert!(script.contains("SET SINGLE_USER WITH ROLLBACK IMMEDIATE;\nEXEC sp_detach_db"));
+    click(cx, "database-form-stop");
+    form.say(cx, cancelled());
+    let Some(Asked::Query(reopen, _)) = form.sent.next() else {
+        panic!("it stays in SINGLE_USER");
+    };
+    assert!(script.ends_with(&reopen) && reopen.ends_with("SET MULTI_USER;"));
+    cx.update(|window, cx| window.close_all_dialogs(cx));
+    cx.executor().advance_clock(Duration::from_secs(1));
+    cx.run_until_parked();
+
+    // A login that can't see them gets none, and is told.
+    detach(cx, &[]);
+    assert!(cx.debug_bounds("database-form-no-files").is_some());
+}
+
+#[gpui_kit::test]
 fn an_edition_that_cannot_compress_says_so(cx: &mut TestAppContext) {
     let temp = Temp::new();
     let (view, _open, opened, cx) = pane(cx, &temp, false);

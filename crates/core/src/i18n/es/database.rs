@@ -542,6 +542,20 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
         "the object explorer" => "el explorador de objetos",
         "Take offline…" => "Poner fuera de línea…",
         "Bring online…" => "Poner en línea…",
+        "Tasks" => "Tareas",
+        // Detaching a database.
+        "Detach…" => "Separar…",
+        "Detach “{name}”" => "Separar “{name}”",
+        "The database disappears from the server. Its files aren't deleted: to use it again, it has to be attached with them." => {
+            "La base de datos desaparece del servidor. Sus archivos no se borran: para volver a usarla hay que adjuntarla con ellos."
+        }
+        "Reading where its files are…" => "Leyendo dónde están sus archivos…",
+        "Its files, on the server. Write down where they are:" => {
+            "Sus archivos, en el servidor. Anota dónde están:"
+        }
+        "This login can't see where its files are. Find out before detaching it: without them it can't be attached again." => {
+            "Este inicio de sesión no puede ver dónde están sus archivos. Averígualo antes de separarla: sin ellos no se puede volver a adjuntar."
+        }
         _ => return None,
     })
 }

@@ -17,7 +17,7 @@ pub enum Danger {
     UpdateAll,
     Restore,
     /// `ALTER DATABASE … SET` that cuts people off: offline, for one or a few
-    /// users, or closing what is open.
+    /// users, or closing what is open. And `sp_detach_db`.
     Unavailable,
 }
 
@@ -115,13 +115,37 @@ pub fn defines(script: &str) -> bool {
             if token.is_any(&["SELECT", "INSERT", "MERGE", "UPDATE", "DELETE", "FETCH"]) {
                 selects = token.is("SELECT");
             }
-            let renames = matches!(token.kind, Kind::Word | Kind::Quoted)
-                && (token.text.trim_matches(['[', ']', '"'])).eq_ignore_ascii_case("sp_rename");
+            let renames = is_procedure(token, "sp_rename");
             token.is_any(&["CREATE", "ALTER", "DROP"])
                 || renames
                 || (selects && token.is("INTO") && !temporary(&tokens, at + 1))
         })
     })
+}
+
+fn is_procedure(token: &Token, name: &str) -> bool {
+    is_name(token) && (token.text.trim_matches(['[', ']', '"'])).eq_ignore_ascii_case(name)
+}
+
+fn is_name(token: &Token) -> bool {
+    matches!(token.kind, Kind::Word | Kind::Quoted)
+}
+
+/// Whether the name at `at` ends a call: after `EXEC`, or first in the batch.
+fn called(tokens: &[Token], at: usize) -> bool {
+    let mut first = at;
+    // `master.dbo.`, `sys.`, and `master..`, which has no schema.
+    while first > 0 && tokens[first - 1].symbol(".") {
+        first -= 1;
+        if first > 0 && is_name(&tokens[first - 1]) {
+            first -= 1;
+        }
+    }
+    // `EXEC @result = `
+    if first > 1 && tokens[first - 1].symbol("=") {
+        first -= 2;
+    }
+    first == 0 || tokens[first - 1].is_any(&["EXEC", "EXECUTE"])
 }
 
 fn in_batch(batch: &Batch) -> Vec<Finding> {
@@ -156,6 +180,9 @@ fn defines_module(tokens: &[Token]) -> bool {
 fn danger(tokens: &[Token], at: usize) -> Option<Danger> {
     let token = &tokens[at];
     let next = tokens.get(at + 1);
+    if is_procedure(token, "sp_detach_db") {
+        return called(tokens, at).then_some(Danger::Unavailable);
+    }
     if token.is("DROP") {
         // `ALTER ROLE … DROP MEMBER` loses no object.
         let what = next
@@ -333,6 +360,15 @@ mod tests {
             "ALTER DATABASE a SET SINGLE_USER WITH NO_WAIT",
             "ALTER DATABASE a SET RESTRICTED_USER",
             "ALTER DATABASE a SET READ_ONLY WITH ROLLBACK AFTER 5 SECONDS",
+            "EXEC sp_detach_db @dbname = N'a'",
+            "execute SP_DETACH_DB 'a', 'true'",
+            "sp_detach_db 'a'",
+            "SELECT 1\nGO\n[master]..[sp_detach_db] a",
+            "SELECT 1; EXEC master.dbo.sp_detach_db 'a'",
+            "EXEC master..sp_detach_db 'a'",
+            "EXEC sys.[sp_detach_db] 'a'",
+            "EXEC [master].\"sys\" . sp_detach_db 'a'",
+            "DECLARE @r int; EXEC @r = sys.sp_detach_db 'a'",
         ] {
             assert_eq!(dangers(script), [Danger::Unavailable], "{script}");
         }
@@ -345,6 +381,12 @@ mod tests {
             "ALTER DATABASE [offline] MODIFY NAME = b",
             "ALTER DATABASE [a] SET RECOVERY FULL -- OFFLINE",
             "ALTER TABLE a SET (LOCK_ESCALATION = AUTO)",
+            "EXEC sp_helptext 'sp_detach_db'",
+            "EXEC sp_helptext sp_detach_db",
+            "GRANT EXECUTE ON sp_detach_db TO b",
+            "SELECT [sp_detach_db] FROM a -- EXEC sp_detach_db",
+            "CREATE PROCEDURE p AS EXEC sp_detach_db 'a'",
+            "EXEC sp_attach_db 'a', N'x'",
         ] {
             assert_eq!(dangers(script), [], "{script}");
         }
