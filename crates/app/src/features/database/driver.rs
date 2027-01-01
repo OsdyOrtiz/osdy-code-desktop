@@ -1267,7 +1267,8 @@ mod tests {
     pub(super) fn answered(sql: &str, mut set: ResultSet) -> ResultSet {
         let planned = set.columns == [SHOWPLAN];
         for value in set.rows.iter_mut().flatten().flatten() {
-            if planned && value != "0" {
+            // A real server's is left as it is.
+            if planned && value != "0" && value.parse::<u32>().is_ok() {
                 *value = xml(value);
             } else if sql == PROBE && value == "1" {
                 *value = "master".into();
@@ -2364,7 +2365,7 @@ SELECT * INTO ##osdy_plan_made FROM #osdy_plan;";
             assert!(!run("ROLLBACK").1.open_transaction);
         }
         // What is called as a plan is, and isn't one.
-        let named = format!("SELECT 1 AS [{SHOWPLAN}]");
+        let named = format!("SELECT 'one' AS [{SHOWPLAN}]");
         driver.run_with_plans(split(&named), Plans::Actual);
         let (seen, _) = until_finished(&events);
         let sets = seen.iter().filter(|e| matches!(e, Event::Result(_)));
