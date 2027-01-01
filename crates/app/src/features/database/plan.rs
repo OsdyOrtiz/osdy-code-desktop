@@ -20,7 +20,7 @@ use gpui_kit::*;
 
 use self::canvas::Canvas;
 use super::driver::{Finished, Message};
-use super::results::Tab;
+use super::results::{Entry, Tab};
 use super::view::DatabaseView;
 use crate::shared::i18n::t;
 use crate::shared::ui;
@@ -39,6 +39,9 @@ const DENIED: u32 = 262;
 pub(super) struct Planning {
     state: State,
     asked: Asked,
+    /// What the server said while it only planned: the results' messages are
+    /// the last script's.
+    said: Vec<Entry>,
 }
 
 #[derive(Default)]
@@ -113,6 +116,7 @@ impl Planning {
                 database: database.unwrap_or_default().into(),
                 ..Asked::default()
             },
+            said: Vec::new(),
         };
     }
 
@@ -120,6 +124,10 @@ impl Planning {
         if let State::Waiting(plans) = &mut self.state {
             plans.push(text);
         }
+    }
+
+    pub(super) fn say(&mut self, message: Message) {
+        self.said.push(Entry::Said(message));
     }
 
     pub(super) fn cut(&mut self) {
@@ -262,7 +270,7 @@ impl DatabaseView {
             return;
         }
         // An error says more than a plan.
-        query.results.tab = match finished.failed {
+        query.results.tab = match finished.failed && planning.said.is_empty() {
             true => Tab::Messages,
             false => Tab::Plan,
         };

@@ -93,7 +93,8 @@ pub(super) fn not_read(failed: bool) -> Div {
         true => line(
             t("How much the files take now couldn't be read: what came of it isn't known."),
             ui::warning(),
-        ),
+        )
+        .debug_selector(|| "database-form-unknown".into()),
         false => line(t("Reading how much the files take now…"), ui::muted()),
     }
 }

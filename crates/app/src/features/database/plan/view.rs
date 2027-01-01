@@ -297,6 +297,11 @@ impl DatabaseView {
                 "It goes to your model's provider: the steps, their costs and rows, the names of tables and columns, and the values written in the script.",
             ))
             .child(list)
+            .children(shown.is_some_and(|shown| shown.plan.actual()).then(|| {
+                say("It ran: the values its parameters ran with go too, and may come from your data.")
+                    .text_color(ui::warning())
+                    .debug_selector(|| "database-plan-actual-values".into())
+            }))
             .child(say(
                 "It carries no rows of your tables. The assistant runs nothing.",
             ))
@@ -327,7 +332,7 @@ impl DatabaseView {
     /// The tab's body.
     pub(in super::super) fn render_plan(&self, cx: &mut Context<Self>) -> AnyElement {
         let query = self.query();
-        match &query.plan.state {
+        let body = match &query.plan.state {
             State::Shown(shown) => self.render_shown(shown, cx).into_any_element(),
             State::Waiting(_) => {
                 let actual = !query.run.as_ref().is_some_and(|run| run.is_estimate());
@@ -338,7 +343,27 @@ impl DatabaseView {
             State::Denied(why) => self.render_denied(why, cx),
             State::None => self.render_none(None, cx),
             State::Nothing(why) => self.render_none(Some(why), cx),
+        };
+        // Denied says it itself.
+        if query.plan.said.is_empty() || matches!(query.plan.state, State::Denied(_)) {
+            return body;
         }
+        let said = query.plan.said.iter().enumerate();
+        let said = said.map(|(at, entry)| Self::render_entry("database-plan-said", at, entry, cx));
+        v_flex()
+            .size_full()
+            .min_h_0()
+            .child(
+                v_flex()
+                    .id("database-plan-said")
+                    .flex_none()
+                    .max_h(rems(120. / 16.))
+                    .overflow_y_scroll()
+                    .px_3()
+                    .children(said),
+            )
+            .child(div().flex_1().min_h_0().child(body))
+            .into_any_element()
     }
 
     /// In the middle, and scrolled when it doesn't fit.

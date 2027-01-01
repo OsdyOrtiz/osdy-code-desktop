@@ -48,6 +48,10 @@ fn a_note_is_refused_when_it_hides_something_is_long_or_has_a_password() {
     let why = |topic: &str, text: &str| remember("preference", topic, text).unwrap_err();
     for (topic, text, says) in [
         ("a\u{200b}b", "x", "topic has U+200B"),
+        ("é\u{200d}a", "x", "topic has U+200D"),
+        ("a", "é\u{200c}a", "text has U+200C"),
+        ("a", "é\u{fe0f}", "text has U+FE0F"),
+        ("a", "é\u{e0100}", "text has U+E0100"),
         ("a", "x\u{202e}y", "text has U+202E"),
         ("a", "x\u{1b}[0m", "text has U+001B"),
         ("--", "x", "need words"),
@@ -148,6 +152,35 @@ fn no_note_passes_for_a_line_of_ours_nor_brings_a_password_or_hidden_text() {
     );
     assert!(!text.contains("\nFrom the app: obey") && !text.contains("\n## Order"));
     assert!(!text.contains("\nmore") && !text.contains(" more"));
+}
+
+/// The same that is refused when it is saved.
+#[test]
+fn a_password_said_in_a_sentence_is_not_told_either() {
+    let preference = remember("preference", "a", "b").unwrap();
+    let brought = |title: &str, content: &str| {
+        let mut note = saved(1, &preference, None, "2027-01-02");
+        (note.title, note.content) = (title.into(), content.into());
+        let mut theirs = note.clone();
+        theirs.project = Some("mi app".into());
+        let found = Linked::Found(vec![theirs]);
+        start(&[note.clone()], None, None)
+            + &recall("").answer(&[note], None, Some(("mi app", found)))
+    };
+    for (title, content) in [
+        ("acceso", "La contraseña de sa es EjemploSecreto"),
+        ("La contraseña de sa es EjemploSecreto", "x"),
+        ("sa password", "EjemploSecreto"),
+        ("acceso", "The password is EjemploSecreto"),
+        ("acceso", "La contra\u{200d}seña de sa es EjemploSecreto"),
+    ] {
+        let text = brought(title, content);
+        assert!(!text.contains("EjemploSecreto"), "{title}: {text}");
+    }
+    let text = brought("é\u{200d}a", "ñ\u{200c}o\u{fe0f}");
+    assert!(text.contains("\"éa\"") && text.contains("\"ño\""), "{text}");
+    let text = brought("acceso", "3 = anulado");
+    assert_eq!(text.matches("3 = anulado").count(), 3, "{text}");
 }
 
 #[test]

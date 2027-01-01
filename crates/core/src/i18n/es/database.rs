@@ -814,8 +814,8 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
         "This login can't see whether its log is backed up. Ask before changing it." => {
             "Este inicio de sesión no puede ver si su registro tiene copias de seguridad. Pregunta antes de cambiarla."
         }
-        "This login can't see whether its log is shipped to another server." => {
-            "Este inicio de sesión no puede ver si su registro se envía a otro servidor."
+        "This login can't see whether its log is shipped to another server, whose copy would stop: changing to SIMPLE recovery isn't offered." => {
+            "Este inicio de sesión no puede ver si su registro se envía a otro servidor, cuya copia se detendría: no se ofrece pasarla a recuperación SIMPLE."
         }
         "It has replication or change data capture. They go on, and keep the log until they read it." => {
             "Tiene replicación o captura de datos modificados. Siguen funcionando, y el registro se guarda hasta que lo leen."
@@ -888,6 +888,9 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
         "It goes to your model's provider: the steps, their costs and rows, the names of tables and columns, and the values written in the script." => {
             "Va al proveedor de tu modelo: los pasos, sus costos y filas, los nombres de tablas y columnas, y los valores escritos en el script."
         }
+        "It ran: the values its parameters ran with go too, and may come from your data." => {
+            "Se ejecutó: van también los valores con los que se ejecutaron sus parámetros, que pueden venir de tus datos."
+        }
         "It carries no rows of your tables. The assistant runs nothing." => {
             "No lleva filas de tus tablas. El asistente no ejecuta nada."
         }
@@ -931,6 +934,12 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
         }
         "The server didn't answer with a plan, so nothing of the script was sent." => {
             "El servidor no respondió con un plan, así que no se envió nada del script."
+        }
+        "This query's session doesn't answer with rows, as with SET NOEXEC, PARSEONLY or SHOWPLAN_XML ON, so its plan wasn't asked for. Nothing was sent, and the session stays as it was." => {
+            "La sesión de esta consulta no responde con filas, como con SET NOEXEC, PARSEONLY o SHOWPLAN_XML ON, así que no se pidió su plan. No se envió nada y la sesión sigue como estaba."
+        }
+        "The plan left this query on the database “{now}”, and it was on “{before}”." => {
+            "El plan dejó esta consulta en la base de datos “{now}”, y estaba en “{before}”."
         }
         "The app closed it: the server went on answering with plans, or with nothing, instead of with rows." => {
             "La cerró la app: el servidor seguía respondiendo con planes, o con nada, en lugar de filas."
@@ -1599,6 +1608,12 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
         "The server is undoing its changes." => "El servidor deshace sus cambios.",
         "The server is undoing its changes: {done} %." => {
             "El servidor deshace sus cambios: {done} %."
+        }
+        "Nothing was cut: session {id} was already gone, or its number is another one's now." => {
+            "No se cortó nada: la sesión {id} ya no estaba, o su número es ahora de otra."
+        }
+        "the connection that showed the session was lost before." => {
+            "antes se perdió la conexión que mostró la sesión."
         }
         "It wasn't cut: {error}" => "No se cortó: {error}",
         "Session {id} is no longer connected." => "La sesión {id} ya no está conectada.",

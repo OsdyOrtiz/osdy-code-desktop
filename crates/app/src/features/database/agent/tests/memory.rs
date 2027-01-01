@@ -1,6 +1,7 @@
 //! Its memory, in an Engram the test plays.
 
 use gentle_core::engram::MemoryTarget;
+use gentle_core::sql::agent::Request;
 use gentle_core::sql::agent::memory::PROJECT;
 use gpui_kit::{Entity, TestAppContext, VisualTestContext};
 use serde_json::{Value, json};
@@ -276,6 +277,71 @@ fn turned_off_it_asks_engram_nothing_and_stays_off(cx: &mut TestAppContext) {
 
     click(cx, "database-agent-memory");
     assert!(start(&desk, cx).contains("KEPT"), "nothing was deleted");
+}
+
+/// `tool` is called, and `then` happens once Engram answered what it reads.
+fn meanwhile(
+    desk: &Desk,
+    cx: &mut VisualTestContext,
+    played: &Played,
+    (tool, params): (&str, Value),
+    then: impl FnOnce(&mut VisualTestContext),
+) -> String {
+    let before = played.asked();
+    let request = Request::parse(tool, params);
+    let (to, answered) = async_channel::bounded(1);
+    desk.agent.update_in(cx, |agent, window, cx| {
+        let answer = agent.answer(request, window, cx);
+        cx.spawn(async move |_, _| to.try_send(answer.await).unwrap())
+            .detach();
+    });
+    while played.asked() == before {
+        assert!(cx.executor().tick(), "nobody asked Engram");
+    }
+    then(cx);
+    cx.run_until_parked();
+    let answer = answered.try_recv().expect("nobody answered");
+    answer.unwrap_or_else(|why| why)
+}
+
+#[gpui_kit::test]
+fn what_changes_while_engram_answers_is_checked_again(cx: &mut TestAppContext) {
+    let played = play(cx, "3.9.0");
+    let temp = Temp::new();
+    let (desk, cx) = Desk::open(cx, &temp);
+    on(&desk, cx, "ventas");
+    desk.screen(cx);
+    remember(&desk, cx, "database", "estado", "HERE").unwrap();
+    let writes = played.writes().len();
+    let note = json!({"about": "database", "topic": "otra", "text": "LATE"});
+    let calls = || {
+        [
+            ("start", json!({})),
+            ("db_recall", json!({})),
+            ("db_remember", note.clone()),
+        ]
+    };
+    for call in calls() {
+        let text = meanwhile(&desk, cx, &played, call.clone(), |cx| {
+            on(&desk, cx, "otra");
+        });
+        assert!(!text.contains("HERE"), "{}: {text}", call.0);
+        on(&desk, cx, "ventas");
+    }
+    for call in calls() {
+        let text = meanwhile(&desk, cx, &played, call.clone(), |cx| {
+            desk.agent.update(cx, |agent, cx| agent.turn_memory(cx));
+        });
+        assert!(
+            text.contains("turned your memory off"),
+            "{}: {text}",
+            call.0
+        );
+        assert!(!text.contains("HERE"), "{}: {text}", call.0);
+        desk.agent.update(cx, |agent, cx| agent.turn_memory(cx));
+        cx.run_until_parked();
+    }
+    assert_eq!(played.writes().len(), writes, "nothing was written");
 }
 
 #[gpui_kit::test]

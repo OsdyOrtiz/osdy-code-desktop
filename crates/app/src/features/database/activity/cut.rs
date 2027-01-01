@@ -5,15 +5,16 @@
 //! it: the script checks when it signed in, so the next one with its number is
 //! safe.
 
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 
-use gentle_core::sql::activity::{Cut, Session};
+use gentle_core::sql::activity::{Cut, Session, nothing_cut};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{Icon, Sizable as _, WindowExt as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use super::super::driver::Driver;
 use super::super::environment;
 use super::super::properties::words::size;
 use super::super::view::{DatabaseView, Link};
@@ -84,6 +85,9 @@ impl DatabaseView {
         let Ok(script) = session.kill_script() else {
             return;
         };
+        let Some(through) = page.link.as_ref().map(|(driver, _)| Rc::downgrade(driver)) else {
+            return;
+        };
         let behind = page.found.as_ref().map_or(0, |found| {
             let chains = found.chains();
             let mut counts = chains.iter().map(|chain| words::behind(chain, session.id));
@@ -112,10 +116,13 @@ impl DatabaseView {
                 .replace("{login}", &session.login);
             let points = view.read(cx).what_cutting_does(&session, behind);
             let yes = {
-                let (view, session, script) = (view.clone(), session.clone(), script.clone());
+                let (view, session) = (view.clone(), session.clone());
+                let (through, script) = (through.clone(), script.clone());
                 move |window: &mut Window, cx: &mut App| {
                     window.close_dialog(cx);
-                    view.update(cx, |this, cx| this.cut(&session, script.clone(), cx));
+                    view.update(cx, |this, cx| {
+                        this.cut(&session, &through, script.clone(), cx);
+                    });
                 }
             };
             let (by_key, focused) = (yes.clone(), accept.clone());
@@ -281,21 +288,34 @@ impl DatabaseView {
         points
     }
 
-    /// Send the script that was shown, of the session it was shown for.
-    fn cut(&mut self, session: &Session, script: String, cx: &mut Context<Self>) {
+    /// Send the script that was shown, of the session it was shown for and
+    /// `through` the connection that showed it.
+    fn cut(
+        &mut self,
+        session: &Session,
+        through: &Weak<Driver>,
+        script: String,
+        cx: &mut Context<Self>,
+    ) {
         let Some(page) = &mut self.activity else {
             return;
         };
-        let Some((driver, _)) = &page.link else {
-            return;
-        };
-        let answer = driver.query(script);
+        let answer = through.upgrade().map(|driver| driver.query(script));
         let of = key(session);
         page.cuts.retain(|cut| key(&cut.session) != of);
         page.cuts.push(CutOff {
             session: session.clone(),
-            fate: Fate::Sent,
+            fate: match answer {
+                Some(_) => Fate::Sent,
+                None => Fate::Refused(
+                    t("the connection that showed the session was lost before.").into(),
+                ),
+            },
         });
+        cx.notify();
+        let Some(answer) = answer else {
+            return;
+        };
         cx.spawn(async move |this, cx| {
             // Without an answer the connection died, and says so itself.
             let Ok(answer) = answer.recv().await else {
@@ -305,18 +325,22 @@ impl DatabaseView {
                 let Some(page) = &mut this.activity else {
                     return;
                 };
-                let Some(cut) = page.cuts.iter_mut().find(|cut| key(&cut.session) == of) else {
+                let Some(at) = page.cuts.iter().position(|cut| key(&cut.session) == of) else {
                     return;
                 };
-                cut.fate = match answer {
-                    Ok(_) => Fate::Going(Cut::StillThere),
-                    Err(error) => Fate::Refused(error.text),
-                };
+                match answer {
+                    Ok(set) if nothing_cut(&set) => {
+                        let text = "Nothing was cut: session {id} was already gone, or its number is another one's now.";
+                        page.told.push(t(text).replace("{id}", &of.0.to_string()));
+                        page.cuts.remove(at);
+                    }
+                    Ok(_) => page.cuts[at].fate = Fate::Going(Cut::StillThere),
+                    Err(error) => page.cuts[at].fate = Fate::Refused(error.text),
+                }
                 this.look_at_activity(Look::All, cx);
                 cx.notify();
             });
         })
         .detach();
-        cx.notify();
     }
 }

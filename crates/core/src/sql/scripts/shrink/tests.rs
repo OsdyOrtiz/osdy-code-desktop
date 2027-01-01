@@ -205,7 +205,7 @@ fn simple_is_tied_to_whoever_needs_the_log() {
     let free = needs(&["0", "0", "0", "0"]);
     assert_eq!((free.tied(), free.shipping), (None, Some(false)));
     let unseen = needs(&["0", "0", "NULL", "1"]);
-    assert_eq!((unseen.tied(), unseen.shipping), (None, None));
+    assert!(unseen.tied().is_some() && unseen.shipping.is_none());
     assert!(unseen.replication);
     assert_eq!(needs(&["1", "0", "1", "0"]).tied(), Some(Tied::Group));
     assert_eq!(needs(&["0", "1", "0", "0"]).tied(), Some(Tied::Mirror));

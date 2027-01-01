@@ -209,11 +209,13 @@ IF EXISTS (SELECT 1 FROM sys.dm_exec_sessions
         AND login_time = '{time}'
         AND is_user_process = 1
         AND session_id <> @@SPID)
-    KILL {id};"
+    KILL {id};
+ELSE
+    SELECT 0 AS cut;"
         ))
     }
 
-    /// After [`Session::kill_script`], for [`parse_cut`].
+    /// After [`Session::kill_script`] found it, for [`parse_cut`].
     pub fn cut_query(&self) -> Result<String, Refused> {
         let (id, time) = self.identity()?;
         Ok(format!(
@@ -685,6 +687,12 @@ fn undone(command: Option<&str>, done: Option<&str>) -> Option<Option<u8>> {
     let command = command?;
     let undoes = command == "KILLED/ROLLBACK" || command.starts_with("ROLLBACK");
     undoes.then(|| number(done).filter(|done| *done > 0))
+}
+
+/// Whether [`Session::kill_script`] answered that the session was gone, or its
+/// number another's: it did nothing.
+pub fn nothing_cut(set: &ResultSet) -> bool {
+    rows(set, ["cut"]).is_some_and(|rows| rows.first() == Some(&[Some("0")]))
 }
 
 pub fn parse_cut(set: &ResultSet) -> Cut {

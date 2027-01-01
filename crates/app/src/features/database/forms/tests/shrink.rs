@@ -62,6 +62,7 @@ struct Now {
     log: [u64; 2],
     data: [u64; 2],
     group: bool,
+    shipping: &'static str,
 }
 
 const FULL: Now = Now {
@@ -70,6 +71,7 @@ const FULL: Now = Now {
     log: [2110, 27],
     data: [4000, 1000],
     group: false,
+    shipping: "0",
 };
 const SIMPLE: Now = Now {
     recovery: "SIMPLE",
@@ -110,7 +112,7 @@ impl Now {
                 (
                     "log_shipping_primary_databases",
                     NEEDS,
-                    &[&[group, "0", "0", "0"]],
+                    &[&[group, "0", self.shipping, "0"]],
                 ),
                 (
                     "backupset",
@@ -312,9 +314,91 @@ fn simple_recovery_is_asked_for_apart_and_never_on_production(cx: &mut TestAppCo
     assert!(told(cx, "database-form-tied") && !told(cx, "database-form-simple-box"));
     click(cx, "database-form-close");
 
+    // Nobody can say whether another server needs it.
+    let (_, mut form) = shrinking(&view, &opened, cx, false);
+    Now {
+        shipping: "",
+        ..FULL
+    }
+    .answer(&mut form, cx);
+    assert!(told(cx, "database-form-tied") && !told(cx, "database-form-simple-box"));
+    click(cx, "database-form-close");
+
     let (_, mut form) = shrinking(&view, &opened, cx, true);
     FULL.answer(&mut form, cx);
     assert!(!told(cx, "database-form-simple-box"));
+}
+
+fn lost() -> Event {
+    Event::Lost(Problem {
+        kind: ProblemKind::Other,
+        detail: "reset by peer".into(),
+    })
+}
+
+/// The connection that would tell the sizes is gone.
+#[gpui_kit::test]
+fn after_a_lost_link_what_came_of_it_is_not_known(cx: &mut TestAppContext) {
+    let temp = Temp::new();
+    let (view, _open, opened, cx) = pane(cx, &temp, false);
+    let (runner, mut form) = shrinking(&view, &opened, cx, false);
+    SIMPLE.answer(&mut form, cx);
+    click(cx, "database-form-run");
+    assert!(form.ran().is_some());
+    form.say(cx, finished(false));
+    Now {
+        log: [1000, 27],
+        ..SIMPLE
+    }
+    .answer(&mut form, cx);
+    assert!(told(cx, "database-form-came: V_log: 2110 MB → 1000 MB"));
+    click(cx, "database-form-run");
+    assert!(form.ran().is_some());
+    form.say(cx, lost());
+    assert!(told(cx, "database-form-unknown"));
+    assert!(!told(cx, "database-form-came: V_log: 2110 MB → 1000 MB"));
+    assert!(!can_run(&runner, cx));
+    click(cx, "database-form-close");
+
+    // Lost once it ended, before the sizes were read.
+    let (_, mut form) = shrinking(&view, &opened, cx, false);
+    SIMPLE.answer(&mut form, cx);
+    click(cx, "database-form-run");
+    assert!(form.ran().is_some());
+    form.say(cx, finished(false));
+    assert!(!told(cx, "database-form-unknown"), "they are on their way");
+    form.say(cx, lost());
+    assert!(told(cx, "database-form-unknown"));
+}
+
+#[gpui_kit::test]
+fn simple_recovery_does_not_empty_what_a_transaction_keeps(cx: &mut TestAppContext) {
+    let temp = Temp::new();
+    let (view, _open, opened, cx) = pane(cx, &temp, false);
+    let (_, mut form) = shrinking(&view, &opened, cx, false);
+    let full = Now {
+        log: [2110, 2000],
+        ..FULL
+    };
+    full.answer(&mut form, cx);
+    click(cx, "database-form-simple-box");
+    click(cx, "database-form-run");
+    assert!(form.ran().is_some());
+    form.say(cx, finished(false));
+    Now {
+        recovery: "SIMPLE",
+        wait: "ACTIVE_TRANSACTION",
+        ..full
+    }
+    .answer(&mut form, cx);
+    assert!(told(
+        cx,
+        "database-form-model: It is in SIMPLE recovery now."
+    ));
+    assert!(told(
+        cx,
+        "database-form-short: Someone's transaction is open, and the log keeps all that came after it began. It has to end, or be undone, before shrinking."
+    ));
 }
 
 /// What a full log has in use can't be given back until it is emptied.

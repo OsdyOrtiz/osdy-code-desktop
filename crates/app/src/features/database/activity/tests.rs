@@ -453,12 +453,12 @@ fn cutting_asks_and_is_for_the_session_that_was_shown(cx: &mut TestAppContext) {
     assert!(asks(cx) && asked(&mut own).is_none());
     click(cx, "database-activity-yes");
     assert!(!asks(cx));
-    let script = reply(&mut own, cx, "KILL 71;", Ok(ResultSet::default()));
+    let script = reply(&mut own, cx, "KILL 71;", Ok(nothing_cut()));
     assert!(
         script.contains("login_time = '2026-12-14T08:00:11.430'"),
         "{script}"
     );
-    reply(&mut own, cx, CUT, Ok(after(None, "", "")));
+    // It wasn't there: there is nothing to follow.
     reply(&mut own, cx, SESSIONS, Ok(answer(&[impostor()])));
     // The details don't go on with the other one.
     assert!(shown(cx, "database-activity-ended"));
@@ -468,6 +468,93 @@ fn cutting_asks_and_is_for_the_session_that_was_shown(cx: &mut TestAppContext) {
         "it says what became of it"
     );
     assert!(view.read_with(cx, |view, _| view.activity.is_some()));
+}
+
+/// What the script answers when the session wasn't there.
+fn nothing_cut() -> ResultSet {
+    let mut set = ResultSet::new(vec!["cut".into()]);
+    set.push(vec![Some("0".into())]);
+    set
+}
+
+#[gpui_kit::test]
+fn a_cut_goes_only_through_the_connection_that_showed_the_session(cx: &mut TestAppContext) {
+    let temp = Temp::new();
+    let (view, cx, mut own) = blocking(cx, &temp, false);
+    click(cx, "database-activity-cut");
+    reply(&mut own, cx, HELD, Ok(held(&[700])));
+    own.answer(cx, [lost()]);
+    // Another connection takes its place under the question.
+    let dialed = Dialed::default();
+    let others = dialed.clone();
+    view.update(cx, |view, cx| {
+        view.dial = std::rc::Rc::new(move |connection, _| {
+            let (driver, sent) = crate::features::database::driver::Driver::recorded();
+            let (events, received) = async_channel::unbounded();
+            let server = Server { sent, events };
+            others.0.borrow_mut().push((connection, server));
+            (driver, received)
+        });
+        view.connect_activity(cx);
+    });
+    cx.run_until_parked();
+    let mut other = dialed.take_last();
+    other.answer(cx, [signed(60)]);
+    click(cx, "database-activity-yes");
+    while let Some(sql) = asked(&mut other) {
+        assert!(!sql.contains("KILL"), "{sql}");
+    }
+}
+
+#[gpui_kit::test]
+fn a_cut_that_was_lost_is_neither_done_nor_refused(cx: &mut TestAppContext) {
+    let temp = Temp::new();
+    let (_view, cx, mut own) = blocking(cx, &temp, false);
+    click(cx, "database-activity-cut");
+    reply(&mut own, cx, HELD, Ok(held(&[700])));
+    click(cx, "database-activity-yes");
+    assert!(asked(&mut own).unwrap().contains("KILL 71;"));
+    own.answer(cx, [lost()]);
+    assert!(shown(cx, "database-activity-unknown"));
+    assert!(!shown(cx, "database-activity-refused"));
+}
+
+/// Before the script is sent it is known that nothing was done.
+#[gpui_kit::test]
+fn a_cut_without_its_connection_says_that_nothing_was_done(cx: &mut TestAppContext) {
+    let temp = Temp::new();
+    let (_view, cx, mut own) = blocking(cx, &temp, false);
+    click(cx, "database-activity-cut");
+    reply(&mut own, cx, HELD, Ok(held(&[700])));
+    own.answer(cx, [lost()]);
+    click(cx, "database-activity-yes");
+    assert!(shown(cx, "database-activity-refused"));
+    assert!(!shown(cx, "database-activity-unknown") && asked(&mut own).is_none());
+}
+
+#[gpui_kit::test]
+fn what_follows_an_answer_waits_until_the_page_is_seen(cx: &mut TestAppContext) {
+    let temp = Temp::new();
+    let (_view, cx, mut own) = page(cx, &temp, false);
+    click(cx, "database-query-0");
+    reply(&mut own, cx, SESSIONS, Ok(answer(&blocked())));
+    wait(cx, 60);
+    assert!(asked(&mut own).is_none(), "nobody sees it");
+    click(cx, "database-activity-0");
+    let all = [(700, "Facturas"), (701, "Clientes")];
+    reply(&mut own, cx, NAMES, Ok(names(&all)));
+    reply(&mut own, cx, HELD, Ok(held(&[700])));
+
+    // And what becomes of who was cut.
+    click(cx, "database-activity-cut");
+    reply(&mut own, cx, HELD, Ok(held(&[700])));
+    click(cx, "database-activity-yes");
+    click(cx, "database-query-0");
+    reply(&mut own, cx, "KILL 71;", Ok(ResultSet::default()));
+    wait(cx, 60);
+    assert!(asked(&mut own).is_none());
+    click(cx, "database-activity-0");
+    reply(&mut own, cx, CUT, Ok(after(Some(71), "", "")));
 }
 
 #[gpui_kit::test]

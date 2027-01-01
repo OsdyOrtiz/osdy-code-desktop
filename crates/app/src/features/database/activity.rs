@@ -8,8 +8,10 @@
 //! Without its connection it says so and waits for the person.
 
 use std::collections::HashMap;
+use std::rc::Rc;
 use std::time::Duration;
 
+use async_channel::Sender;
 use gentle_core::i18n::Language;
 use gentle_core::sql::activity::{
     self, Blocker, Cut, ObjectName, Resource, Session, State, activity_query, held_query,
@@ -96,7 +98,10 @@ enum Fate {
     Sent,
     /// It ran: what the server says since.
     Going(Cut),
+    /// Nothing was done.
     Refused(String),
+    /// The connection was lost before it was known.
+    Unknown,
 }
 
 struct CutOff {
@@ -116,7 +121,7 @@ pub(super) struct ActivityPage {
     pub(super) id: usize,
     pub(super) focus: FocusHandle,
     /// Its connection, with the task that follows it. `None` once it ended.
-    link: Option<(Driver, Task<()>)>,
+    link: Option<(Rc<Driver>, Task<()>)>,
     /// Its `@@SPID`.
     server_id: Option<i32>,
     trouble: Option<Problem>,
@@ -137,11 +142,15 @@ pub(super) struct ActivityPage {
     cuts: Vec<CutOff>,
     /// To say once it is seen.
     told: Vec<String>,
+    /// What comes next waits until the page is drawn.
+    drawn: Option<Sender<()>>,
     auto: bool,
     /// It is time to look, once it is drawn.
     due: bool,
     /// The answer on its way takes long.
     slow: bool,
+    /// Until it does.
+    late: Option<Task<()>>,
     wait: Duration,
     /// Dropping it ignores the answers.
     looking: Option<Task<()>>,
@@ -219,17 +228,43 @@ impl ActivityPage {
     }
 }
 
-/// What the page's connection answers to `sql`; `None` if it is gone.
+/// What the page's connection answers to `sql`, once the page is seen; `None`
+/// if it is gone.
 async fn ask(
     this: &WeakEntity<DatabaseView>,
     sql: String,
     cx: &mut AsyncApp,
 ) -> Option<Result<ResultSet, Message>> {
-    let answer = this.update(cx, |this, _| {
-        let (driver, _) = this.activity.as_ref()?.link.as_ref()?;
-        Some(driver.query(sql))
+    let (seen, drawn) = async_channel::bounded(1);
+    let page = this.update(cx, |this, cx| {
+        this.activity.as_mut()?.drawn = Some(seen);
+        cx.notify();
+        Some(())
     });
-    answer.ok()??.recv().await.ok()
+    page.ok()??;
+    drawn.recv().await.ok()?;
+    let answer = this.update(cx, |this, cx| {
+        let page = this.activity.as_mut()?;
+        let (driver, _) = page.link.as_ref()?;
+        let answer = driver.query(sql);
+        page.late = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(SLOW).await;
+            let _ = this.update(cx, |this, cx| {
+                if let Some(page) = &mut this.activity {
+                    page.slow = true;
+                    cx.notify();
+                }
+            });
+        }));
+        Some(answer)
+    });
+    let answer = answer.ok()??.recv().await.ok();
+    let _ = this.update(cx, |this, _| {
+        if let Some(page) = &mut this.activity {
+            page.late = None;
+        }
+    });
+    answer
 }
 
 /// Ask what `what` takes, one question after another.
@@ -352,9 +387,11 @@ impl DatabaseView {
             list: List::Chains,
             cuts: Vec::new(),
             told: Vec::new(),
+            drawn: None,
             auto: true,
             due: true,
             slow: false,
+            late: None,
             wait: EVERY,
             looking: None,
             again: None,
@@ -411,7 +448,9 @@ impl DatabaseView {
             }
         });
         // What is asked before it connects waits in the driver.
-        page.link = Some((driver, work));
+        page.link = Some((Rc::new(driver), work));
+        // What another connection showed can't be cut through this one.
+        page.found = None;
         page.server_id = None;
         page.trouble = None;
         page.failed = None;
@@ -426,6 +465,9 @@ impl DatabaseView {
         let Some(page) = &mut self.activity else {
             return;
         };
+        if let Some(drawn) = page.drawn.take() {
+            let _ = drawn.try_send(());
+        }
         for text in page.told.drain(..) {
             window.push_notification(Notification::success(text), cx);
         }
@@ -459,22 +501,8 @@ impl DatabaseView {
         let what = page.again.take().map_or(what, |again| again.max(what));
         (page.due, page.slow, page.timer) = (false, false, None);
         page.looking = Some(cx.spawn(async move |this, cx| {
-            let late = cx.spawn({
-                let this = this.clone();
-                async move |cx| {
-                    cx.background_executor().timer(SLOW).await;
-                    let _ = this.update(cx, |this, cx| {
-                        if let Some(page) = &mut this.activity {
-                            page.slow = true;
-                            cx.notify();
-                        }
-                    });
-                }
-            });
-            let whole = look(&this, what, cx).await;
-            drop(late);
-            // Its connection ended, and says so itself.
-            if whole.is_some() {
+            // Without it, its connection ended, and says so itself.
+            if look(&this, what, cx).await.is_some() {
                 let _ = this.update(cx, |this, cx| this.looked(cx));
             }
         }));
@@ -635,14 +663,12 @@ impl ActivityPage {
         self.link = None;
         self.trouble = Some(problem);
         self.looking = None;
+        self.late = None;
         self.again = None;
         self.timer = None;
         for cut in &mut self.cuts {
             if !matches!(cut.fate, Fate::Refused(_)) {
-                cut.fate = Fate::Refused(
-                    t("The connection was lost: it isn't known whether the session was cut.")
-                        .into(),
-                );
+                cut.fate = Fate::Unknown;
             }
         }
     }

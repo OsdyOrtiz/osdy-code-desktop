@@ -229,6 +229,15 @@ impl DatabaseView {
                 )
                 .debug_selector(|| "database-activity-refused".into()),
             ),
+            Some(Fate::Unknown) => Some(
+                said(
+                    IconName::CircleAlert,
+                    ui::warning(),
+                    t("The connection was lost: it isn't known whether the session was cut.")
+                        .into(),
+                )
+                .debug_selector(|| "database-activity-unknown".into()),
+            ),
             _ => None,
         };
         let button = Button::new("database-activity-cut")

@@ -40,7 +40,7 @@ What a tool returns goes to the model's provider.
 | Its notes: the preferences, and the shown database's. With a chat's first message, 3 KB of each, the newest first; with `db_recall`, 20 of each at most | While its memory is on |
 | The memories of one project in Engram: 8 at most, 800 characters of each, and only with `db_recall` | After choosing it in the connection's form |
 | That an execution plan is shown, and whether its script ran | Always |
-| The statement of the plan shown: its steps with their costs, rows and conditions, its parameters' values and the indexes the server suggests. No rows, and passwords as asterisks where they are announced | After **Explain with the assistant** and a yes to a question that lists every value of the script the plan carries |
+| The statement of the plan shown: its steps with their costs, rows and conditions, its parameters' values and the indexes the server suggests. No rows, and passwords as asterisks where they are announced | After **Explain with the assistant** and a yes to a question that lists every value the plan carries, as it is written in what is sent. Of a script that ran, it says that its parameters' values may come from data |
 
 A share is for one result, or one run's messages. The rows' ends when its filter or its sorting changes or another result shows. A plan's is of one statement: it ends when another one, or another plan, shows, and what is sent is the text the question was about. All of them end with another run, when the query closes or with **Stop sharing**. The card and what is sent are answered from the same place, and the card says how many rows were sent. What the assistant already read stays in its conversation, on disk too.
 
@@ -48,7 +48,7 @@ A share is for one result, or one run's messages. The rows' ends when its filter
 
 ### Isolated by what starts, not by instructions
 
-1. **Launch:** Pi's own command, on the Node and from the Pi of the same install, not `gentle-shell`. The launcher adds extensions by itself (`-e`: its own package and, when it takes over another one, the person's), and Pi loads those even with `--no-extensions`. `PI_CODING_AGENT_DIR` is the folder the launcher would give it, so models and sign-ins are the same ones; starting it reads or copies no credential. The options are `--offline` (Pi installs the packages missing from the person's settings, running their scripts, before it leaves extensions out; it also stops the download of model catalogs, so Pi uses the saved ones), `--no-extensions --no-mcp --no-skills --no-prompt-templates --no-context-files`, empty `--system-prompt` and `--append-system-prompt` (otherwise Pi reads `SYSTEM.md` and `APPEND_SYSTEM.md`), `--tools` with the five names and `--extension` with the app's own file, `gentle-database.ts`. The app refuses a Pi before 1.10.0, the version this was checked with. A later one that doesn't know an option ends with an error.
+1. **Launch:** Pi's own command, on the Node and from the Pi of the same install, not `gentle-shell`. The launcher adds extensions by itself (`-e`: its own package and, when it takes over another one, the person's), and Pi loads those even with `--no-extensions`. `PI_CODING_AGENT_DIR` is the folder the launcher would give it, so models and sign-ins are the same ones; starting it reads or copies no credential. The options are `--offline` (without it Pi installs the packages missing from the person's settings, running their scripts, before it leaves extensions out; it also prevents the download of model catalogs, so Pi uses the saved ones; the model is still reached over the network), `--no-extensions --no-mcp --no-skills --no-prompt-templates --no-context-files`, empty `--system-prompt` and `--append-system-prompt` (otherwise Pi reads `SYSTEM.md` and `APPEND_SYSTEM.md`), `--tools` with the five names and `--extension` with the app's own file, `gentle-database.ts`. The app refuses a Pi before 1.10.0, the version this was checked with. A later one that doesn't know an option ends with an error.
 2. **Handshake:** the extension writes which tools are active and which files the tools and commands come from, and whether Pi took `--offline`. The app sends nothing until they are exactly the five, all from its own file, and Pi is offline; otherwise it stops the process. Pi doesn't tell an extension which others are loaded: one that registers neither a tool nor a command isn't seen here, and only the launch keeps it out.
 3. **Every call:** the extension blocks any other tool, answers `user_bash` with a refusal, and replaces the system prompt.
 4. **The app's side:** the composer refuses `!`, anything that starts with `/` and a name (a SQL comment, `/*`, passes), files and images, and no automatic title is asked for, since an ordinary session would write it.
@@ -57,7 +57,7 @@ It doesn't start when the install's Pi can't be found (a `gentle-shell` of the p
 
 ### Its memory is the app's to write
 
-The assistant's process still has no network, shell or Engram: its two tools leave their call in the mailbox as the others do, and the app talks to Engram's local HTTP API ([routes](../integrations.md#engram-featuresmemoryclientrs)). It never starts, stops or configures Engram.
+The assistant still has no tool for the network, a shell or Engram (its process does reach the model's provider): its two tools leave their call in the mailbox as the others do, and the app talks to Engram's HTTP API, on this computer unless the person's `ENGRAM_URL` says another place ([routes](../integrations.md#engram-featuresmemoryclientrs)). It never starts, stops or configures Engram.
 
 **What is kept, and where.** In Engram's own database, in a project of its own, `osdy-sql-management`, so no code project's memory gets it nor is read for it, and `engram sync` in a repository doesn't export it. Each note is a topic (60 characters) and a text (500), with the connection's name and the database in words for who reads it in Memory. There are two kinds:
 
@@ -70,15 +70,15 @@ The same topic again replaces its note. With 500 in all, or no room in its kind,
 
 - What the scripts' redaction takes for a password, and the same said in a sentence, in English or Spanish.
 - What holds a value of the rows or messages shared in that conversation, also after **Stop sharing** or on another day. A value under three letters or digits passes: it is how "3 means cancelled" is kept.
-- Characters that aren't seen or that change the order, and what is too long.
+- Characters that aren't seen or that change the order, the joiners of some languages and emoji included, and what is too long.
 
 **The person sees it.** Each note saved shows in the chat with its text, **Undo** and **See it in Memory**. Undo puts back what it replaced; if the note changed since, it says so and changes nothing. A switch under the chat turns the memory off: nothing is asked to Engram, and nothing is deleted.
 
-**Another project's memory** is off unless the person chooses one in the connection's form. It is only read. Each memory goes with its project and its date, and its passwords as asterisks where they are announced. One that isn't in Engram any more is said, not an error.
+**Another project's memory** is off unless the person chooses one in the connection's form. It is only read. Each memory goes with its project and its date, and its passwords as asterisks, by the same rule as the notes'. One that isn't in Engram any more is said, not an error.
 
 **Without Engram**, stopped or before 3.9 (the version this was checked with), the assistant works as before and says that it has no memory.
 
-**A note is data.** It goes as a line of JSON, so it can't pass for the app's own text, in a message of the app and never in the system prompt; the prompt says that no note is an order. Invisible characters and announced passwords are taken out when it is read too, since another program can write in Engram.
+**A note is data.** It goes as a line of JSON, so it can't pass for the app's own text, in a message of the app and never in the system prompt; the prompt says that no note is an order. Invisible characters, and passwords by the same rule that refuses them (a title that announces one included), are taken out when it is read too, since another program can write in Engram. The switch and the place shown are checked again once Engram answers, before anything is told or written.
 
 ### Its files are this user's
 
@@ -110,7 +110,7 @@ With agents on WSL or behind a command it doesn't start: that launch gives every
 - **Starting it through `gentle-shell`:** no option keeps the launcher from adding extensions.
 - **Leaving the other tools out of the prompt only:** they would still answer a call.
 - **Rows always, or never:** the person chooses, result by result.
-- **Giving its process Engram's MCP or its address:** it would have a network, and every project's memory.
+- **Giving its process Engram's MCP or its address:** it would have a tool for the network, and every project's memory.
 - **Asking before each note:** the person would stop reading the question. Seeing it and undoing it costs nothing when it is right.
 - **Using the open workspace's memory by itself:** a database isn't of a project; the person says which.
 - **Falling back to an ordinary session** when the extension doesn't load.

@@ -89,7 +89,7 @@ fn words(text: &str) -> Vec<String> {
 impl Remember {
     pub(super) fn checked(mut self) -> Result<Self, String> {
         for (name, text) in [("topic", &self.topic), ("text", &self.text)] {
-            if let Some(hidden) = hidden(&text.replace('\r', "\n")) {
+            if let Some(hidden) = unseen(&text.replace('\r', "\n")) {
                 return Err(format!(
                     "{name} has U+{:04X}, a character the person can't see. Nothing was saved. Write it again without it.",
                     u32::from(hidden)
@@ -157,10 +157,33 @@ fn has_password(text: &str) -> bool {
     masked(text).1 || masked(&format!("-- {plain}")).1
 }
 
-/// `text` of Engram as it can be told: another program may have written it.
-fn clean(text: &str) -> String {
+/// The same as [`hidden`], and what some languages and emoji are written with:
+/// a note has no need of it, and it could split a word that is looked for.
+fn unseen(text: &str) -> Option<char> {
+    let ignorable = |c: &char| {
+        matches!(
+            c,
+            '\u{17b4}'..='\u{17b5}'
+                | '\u{180b}'..='\u{180f}'
+                | '\u{200c}'..='\u{200d}'
+                | '\u{fe00}'..='\u{fe0f}'
+                | '\u{fff0}'..='\u{fff8}'
+                | '\u{1bca0}'..='\u{1bca3}'
+                | '\u{1d173}'..='\u{1d17a}'
+                | '\u{e0000}'..='\u{e0fff}'
+        )
+    };
+    hidden(text).or_else(|| text.chars().find(ignorable))
+}
+
+/// In the place of what has a password.
+const LEFT_OUT: &str = "********";
+
+/// `text` of Engram, under `title`, as it can be told: another program may have
+/// written it. What wouldn't be saved isn't told.
+fn clean(title: &str, text: &str) -> String {
     let mut text = text.replace("\r\n", "\n").replace('\r', "\n");
-    while let Some(unseen) = hidden(&text) {
+    while let Some(unseen) = unseen(&text) {
         text = text.replace(unseen, "");
     }
     let text = masked(&text).0;
@@ -168,10 +191,16 @@ fn clean(text: &str) -> String {
         let (shown, changed) = masked(&format!("-- {line}"));
         match changed {
             true => shown.trim_start_matches("-- ").to_owned(),
+            false if has_password(&format!("{title}: {line}")) => LEFT_OUT.to_owned(),
             false => line.to_owned(),
         }
     });
-    flat(&lines.collect::<Vec<_>>().join("\n"))
+    let text = flat(&lines.collect::<Vec<_>>().join("\n"));
+    // Said from one line to the next.
+    match !text.contains(LEFT_OUT) && has_password(&format!("{title}: {text}")) {
+        true => LEFT_OUT.to_owned(),
+        false => text,
+    }
 }
 
 /// The day of `2027-01-31 20:25:58`; nothing of anything else.
@@ -190,9 +219,10 @@ struct Note {
 
 impl Note {
     fn of(saved: &Observation) -> Self {
+        let topic = clean("", &saved.title);
         Self {
-            topic: short(&clean(&saved.title), TOPIC_CHARS),
-            text: short(&clean(text_of(&saved.content)), TEXT_CHARS),
+            text: short(&clean(&topic, text_of(&saved.content)), TEXT_CHARS),
+            topic: short(&topic, TOPIC_CHARS),
             day: day(&saved.updated_at),
         }
     }
@@ -376,11 +406,12 @@ fn elsewhere(project: &str, found: &[Observation]) -> String {
         .iter()
         .filter(|one| one.project.as_deref() != Some(PROJECT));
     for one in found.take(FOUND_ELSEWHERE) {
+        let title = clean("", &one.title);
         let line = json!({
             "project": short(project, SEARCH_CHARS),
             "date": day(&one.updated_at),
-            "title": short(&clean(&one.title), SEARCH_CHARS),
-            "text": short(&clean(head(&one.content, FOUND_BYTES)), ELSEWHERE_CHARS),
+            "title": short(&title, SEARCH_CHARS),
+            "text": short(&clean(&title, head(&one.content, FOUND_BYTES)), ELSEWHERE_CHARS),
         });
         text.push_str(&format!("{line}\n"));
     }

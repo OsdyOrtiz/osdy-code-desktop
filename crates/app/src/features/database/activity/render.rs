@@ -264,7 +264,7 @@ impl DatabaseView {
                         .child(t("Reading the server's activity…")),
                 ),
         };
-        let watch = (page.due || page.asking || !page.told.is_empty())
+        let watch = (page.due || page.asking || page.drawn.is_some() || !page.told.is_empty())
             .then(|| when_drawn(cx.weak_entity(), Self::activity_drawn));
         v_flex()
             .debug_selector(|| "database-activity".into())

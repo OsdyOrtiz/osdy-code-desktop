@@ -110,8 +110,8 @@ pub(super) trait Page: Sized + 'static {
     /// The script ran without errors.
     fn done(_: &mut Runner<Self>, _: &mut Window, _: &mut Context<Runner<Self>>) {}
 
-    /// The script ended, however it did, with the connection still there:
-    /// stopped or failed too, it may have done a part.
+    /// The script ended, however it did: stopped, failed or with its connection
+    /// lost, it may have done a part.
     fn ran(_: &mut Runner<Self>, _: &mut Window, _: &mut Context<Runner<Self>>) {}
 
     fn fields(runner: &Runner<Self>, cx: &mut Context<Runner<Self>>) -> Div;
@@ -419,6 +419,11 @@ impl<F: Page> Runner<F> {
         finished.is_some_and(|finished| !finished.failed && !finished.cancelled)
     }
 
+    /// Its connection was refused or lost: nothing more can be asked.
+    pub(super) fn is_gone(&self) -> bool {
+        self.gone.is_some()
+    }
+
     pub(super) fn is_running(&self) -> bool {
         self.run.is_some()
     }
@@ -518,9 +523,12 @@ impl<F: Page> Runner<F> {
                     "The connection was lost. Changes made outside a transaction stay; an open transaction was undone."
                 };
                 self.disconnected(text, problem);
+                if ran {
+                    F::ran(self, window, cx);
+                }
             }
             // No form's script returns rows.
-            Event::Result(_) | Event::Batch { .. } => {}
+            Event::Result(_) | Event::Batch { .. } | Event::Database(_) => {}
             Event::Affected(rows) => self.said.push(Entry::Affected(rows)),
             Event::Message(message) if is_proof::<F>(&message) => self.written = true,
             Event::Message(message) => self.said.push(Entry::Said(message)),

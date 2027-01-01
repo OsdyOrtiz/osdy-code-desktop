@@ -43,8 +43,8 @@ const SHOWPLAN_OFF: &str = "SET SHOWPLAN_XML OFF;";
 const STATISTICS_ON: &str = "SET STATISTICS XML ON;";
 const STATISTICS_OFF: &str = "SET STATISTICS XML OFF;";
 /// Reads nothing and has a plan: how the session answers it says what it does
-/// with what comes next.
-const PROBE: &str = "SELECT 1 AS osdy FROM (VALUES (1)) AS v (one);";
+/// with what comes next, and where.
+const PROBE: &str = "SELECT DB_NAME() AS osdy FROM (VALUES (1)) AS v (one);";
 /// The plans that are kept of a run: a loop has one for each turn.
 pub(super) const MAX_PLANS: usize = 500;
 
@@ -67,6 +67,8 @@ pub enum Event {
         at: usize,
         database: String,
     },
+    /// The batch went to another database, as the server said on the way.
+    Database(String),
     Result(ResultSet),
     /// Rows a statement changed.
     Affected(u64),
@@ -257,7 +259,8 @@ impl Driver {
     }
 
     /// As a person's script, with its plans. The estimated ones run nothing of
-    /// it. The session ends as it was, or closed: never answering with plans.
+    /// it. The session ends as it was, or closed: never answering with plans. One
+    /// that answers no rows is refused, and stays as it is.
     pub fn run_with_plans(&self, batches: Vec<Batch>, plans: Plans) {
         self.send(batches, OnError::Continue, Some(plans));
     }
@@ -554,8 +557,16 @@ async fn run(
     let mut ending = Ending::default();
     let estimated = plans == Some(Plans::Estimated);
     let home = client.database().to_owned();
+    // Only what was turned on is turned off.
+    let mut on = false;
     let asked = match plans.filter(|_| !cancel.requested()) {
-        Some(plans) => ask_for_plans(client, plans, cancel).await,
+        Some(plans) => match answers_rows(client, cancel).await {
+            Ok(()) => {
+                on = true;
+                ask_for_plans(client, plans, cancel).await
+            }
+            refused => refused,
+        },
         None => Ok(()),
     };
     let started = Instant::now();
@@ -621,12 +632,26 @@ async fn run(
         break;
     }
     let elapsed = started.elapsed();
-    if plans.is_some() && ending.lost.is_none() {
+    let mut elsewhere = None;
+    if on && ending.lost.is_none() {
         // The server goes to the database of a `USE` also when it only plans it.
         let home = estimated.then_some(home.as_str());
-        if let Err(problem) = stop_plans(client, home).await {
-            ending.stop(NoPlans::Lost(problem), events);
+        match stop_plans(client, home).await {
+            Ok(left) => elsewhere = left,
+            Err(problem) => ending.stop(NoPlans::Lost(problem), events),
         }
+    }
+    if let Some(now) = &elsewhere {
+        let text = t("The plan left this query on the database “{now}”, and it was on “{before}”.");
+        let text = text.replace("{now}", now).replace("{before}", &home);
+        ending.failed = true;
+        emit(
+            events,
+            Event::Message(Message {
+                line: None,
+                ..own_error(text)
+            }),
+        );
     }
     let Ending {
         cancelled,
@@ -643,7 +668,7 @@ async fn run(
             // The driver follows what the server says of its transactions. A
             // dead connection's was undone.
             open_transaction: lost.is_none() && client.has_active_transaction(),
-            database: client.database().to_owned(),
+            database: elsewhere.unwrap_or_else(|| client.database().to_owned()),
         }),
     );
     lost
@@ -705,10 +730,23 @@ async fn own(
     }
 }
 
+/// Before anything is turned on: a session in `NOEXEC` or `PARSEONLY` would
+/// take the switch and do nothing, and couldn't be seen to leave it.
+async fn answers_rows(client: &mut TdsClient, cancel: &Cancel) -> Result<(), NoPlans> {
+    let sets = own(client, PROBE, cancel).await?;
+    if matches!(&sets[..], [set, ..] if !is_plan(set) && set.total == 1) {
+        return Ok(());
+    }
+    let text = "This query's session doesn't answer with rows, as with SET NOEXEC, PARSEONLY or SHOWPLAN_XML ON, so its plan wasn't asked for. Nothing was sent, and the session stays as it was.";
+    Err(NoPlans::Refused(Message {
+        line: None,
+        ..own_error(t(text).into())
+    }))
+}
+
 /// From now on the session answers with plans. `Ok` for the estimated ones
 /// means that it was seen: it gave the plan of a query instead of its row, so
-/// it runs nothing of what comes next. The switch alone doesn't prove it: a
-/// session in `NOEXEC` accepts it and does nothing.
+/// it runs nothing of what comes next. The switch alone doesn't prove it.
 async fn ask_for_plans(
     client: &mut TdsClient,
     plans: Plans,
@@ -733,9 +771,10 @@ async fn ask_for_plans(
     }))
 }
 
-/// The session answers with rows again, and is in `home` if one is given; else
-/// it is closed: one that only plans would seem to run what it doesn't.
-async fn stop_plans(client: &mut TdsClient, home: Option<&str>) -> Result<(), Problem> {
+/// The session answers with rows again; else it is closed: one that only plans
+/// would seem to run what it doesn't. It goes back to `home`, if one is given:
+/// the database it says it is on, when it is another.
+async fn stop_plans(client: &mut TdsClient, home: Option<&str>) -> Result<Option<String>, Problem> {
     // Its own: what stops the script doesn't stop this.
     let cancel = Cancel::default();
     for off in [SHOWPLAN_OFF, STATISTICS_OFF] {
@@ -743,13 +782,17 @@ async fn stop_plans(client: &mut TdsClient, home: Option<&str>) -> Result<(), Pr
             return Err(problem);
         }
     }
-    if let Some(home) = home.filter(|home| !home.is_empty() && *home != client.database())
+    let home = home.filter(|home| !home.is_empty());
+    if let Some(home) = home.filter(|home| *home != client.database())
         && let Err(NoPlans::Lost(problem)) = own(client, &use_database(home), &cancel).await
     {
         return Err(problem);
     }
     match own(client, PROBE, &cancel).await {
-        Ok(sets) if matches!(&sets[..], [set] if !is_plan(set) && set.total == 1) => Ok(()),
+        Ok(sets) if matches!(&sets[..], [set] if !is_plan(set) && set.total == 1) => {
+            let now = sets[0].rows[0][0].clone();
+            Ok(now.filter(|now| home.is_some_and(|home| home != now)))
+        }
         Err(NoPlans::Lost(problem)) => Err(problem),
         _ => {
             let _ = client.close_connection().await;
@@ -759,8 +802,15 @@ async fn stop_plans(client: &mut TdsClient, home: Option<&str>) -> Result<(), Pr
     }
 }
 
+/// By its text too: any result can have a column with that name.
 fn is_plan(set: &ResultSet) -> bool {
+    let xml = |value: &Option<String>| {
+        let text = value.as_deref().unwrap_or_default();
+        text.starts_with("<ShowPlanXML")
+    };
     matches!(&set.columns[..], [name] if name == SHOWPLAN)
+        && !set.rows.is_empty()
+        && set.rows.iter().flatten().all(xml)
 }
 
 /// How much of the plans of a run was given.
@@ -929,6 +979,8 @@ async fn execute(
                 Some(pass) => (None, pass.rows(client).await),
                 None => {
                     let (set, cut) = rows(client).await;
+                    #[cfg(test)]
+                    let set = tests::answered(sql, set);
                     (Some(Event::Result(set)), cut)
                 }
             },
@@ -940,7 +992,11 @@ async fn execute(
         };
         // "Changed database context" and "Changed language setting" are for
         // clients, as SSMS takes them.
-        let said = client.take_info_messages().into_iter();
+        let said = client.take_info_messages();
+        if said.iter().any(|info| info.number == 5701) {
+            out(Event::Database(client.database().to_owned()));
+        }
+        let said = said.into_iter();
         let said = said.filter(|info| !matches!(info.number, 5701 | 5703));
         let said = said.map(|info| (info, false));
         let Some(error) = error else {
@@ -1206,7 +1262,31 @@ mod tests {
         std::iter::from_fn(|| channel.try_recv().ok()).collect()
     }
 
-    /// A plan, whose XML the scripted server only has as a number.
+    /// The scripted server only has numbers: under a plan's column, any but 0
+    /// is the XML of one, and the probe's 1 is the database it starts on.
+    pub(super) fn answered(sql: &str, mut set: ResultSet) -> ResultSet {
+        let planned = set.columns == [SHOWPLAN];
+        for value in set.rows.iter_mut().flatten().flatten() {
+            if planned && value != "0" {
+                *value = xml(value);
+            } else if sql == PROBE && value == "1" {
+                *value = "master".into();
+            }
+        }
+        set
+    }
+
+    fn xml(number: &str) -> String {
+        format!("<ShowPlanXML n=\"{number}\"/>")
+    }
+
+    /// The connection answers with rows: what is asked before anything else.
+    fn rows_first(tokens: Vec<ScriptedToken>) -> Vec<ScriptedToken> {
+        let mut all = vec![col_metadata(int_columns(1)), done_select_no_more()];
+        all.extend(tokens);
+        all
+    }
+
     fn plan_columns() -> ScriptedToken {
         let mut columns = int_columns(1);
         columns[0].column_name = SHOWPLAN.into();
@@ -1240,18 +1320,19 @@ mod tests {
         tokens.extend(planned());
         tokens.extend([done_no_more(), done_no_more()]);
         tokens.extend([col_metadata(int_columns(1)), done_select_no_more()]);
-        let rows = [1, 7, 8, 9, 1].map(|value| vec![vec![value]]).to_vec();
-        let (driver, events, sent) = watched(tokens, rows, "");
+        let rows = [1, 1, 7, 8, 9, 1].map(|value| vec![vec![value]]).to_vec();
+        let (driver, events, sent) = watched(rows_first(tokens), rows, "");
         // A repeated batch has one plan.
         let script = vec![batch("SET SHOWPLAN_XML OFF", 0, 1), batch("DELETE a", 2, 9)];
         driver.run_with_plans(script, Plans::Estimated);
         let (seen, finished) = until_finished(&events);
-        assert_eq!(seen, [Event::Plan("7".into()), Event::Plan("9".into())]);
+        assert_eq!(seen, ["7", "9"].map(|plan| Event::Plan(xml(plan))));
         assert!(!finished.failed && !finished.cancelled && !finished.lost);
         let [off, statistics] = OFF;
         assert_eq!(
             all_of(&sent),
             [
+                PROBE,
                 SHOWPLAN_ON,
                 PROBE,
                 "SET SHOWPLAN_XML OFF",
@@ -1276,15 +1357,16 @@ mod tests {
             ]
         };
         let refused = |on: &str, answer: Vec<ScriptedToken>, rows: Vec<i32>, plans| {
-            let tokens = answer.into_iter().chain(clean()).collect();
-            let rows = rows.into_iter().map(|value| vec![vec![value]]).collect();
+            let tokens = rows_first(answer.into_iter().chain(clean()).collect());
+            let rows = [1].into_iter().chain(rows);
+            let rows = rows.map(|value| vec![vec![value]]).collect();
             let (driver, events, sent) = watched(tokens, rows, "");
             driver.run_with_plans(vec![batch("DELETE a", 0, 1)], plans);
             let (seen, finished) = until_finished(&events);
             assert!(finished.failed && !finished.lost);
             let sent = all_of(&sent);
             assert!(!sent.contains(&"DELETE a".to_owned()), "{sent:?}");
-            assert!(sent[0] == on && sent.ends_with(&[OFF[0], OFF[1], PROBE].map(String::from)));
+            assert!(sent[1] == on && sent.ends_with(&[OFF[0], OFF[1], PROBE].map(String::from)));
             let [Event::NoPlans(why)] = &seen[..] else {
                 panic!("{seen:?}");
             };
@@ -1315,11 +1397,76 @@ mod tests {
     }
 
     #[test]
+    fn a_session_that_answers_no_rows_is_refused_and_stays_as_it_was() {
+        // In `NOEXEC` or `PARSEONLY`, and with `SHOWPLAN_XML` its own.
+        for planning in [false, true] {
+            for plans in [Plans::Estimated, Plans::Actual] {
+                let mut tokens = vec![env_change_begin_transaction(7), done_no_more()];
+                let mut rows = Vec::new();
+                if planning {
+                    tokens.extend([plan_columns(), done_select_no_more()]);
+                    rows.push(vec![vec![1]]);
+                } else {
+                    tokens.push(done_no_more());
+                }
+                // Anything else that was sent would take this.
+                tokens.push(done_no_more());
+                let (driver, events, sent) = watched(tokens, rows, "");
+                driver.run(vec![batch("BEGIN TRAN", 0, 1)], OnError::Continue);
+                assert!(until_finished(&events).1.open_transaction);
+                driver.run_with_plans(vec![batch("DELETE a", 0, 1)], plans);
+                let (seen, finished) = until_finished(&events);
+                assert!(matches!(&seen[..], [Event::NoPlans(why)] if why.text.contains("NOEXEC")));
+                assert!(finished.failed && !finished.lost && finished.open_transaction);
+                driver.run(vec![batch("SET NOEXEC OFF", 0, 1)], OnError::Continue);
+                assert!(!until_finished(&events).1.failed);
+                assert_eq!(all_of(&sent), ["BEGIN TRAN", PROBE, "SET NOEXEC OFF"]);
+            }
+        }
+    }
+
+    #[test]
+    fn an_estimate_that_leaves_the_session_elsewhere_says_so() {
+        let mut tokens = vec![done_no_more(), plan_columns(), done_select_no_more()];
+        tokens.extend([plan_columns(), done_select_no_more()]);
+        tokens.extend([done_no_more(), done_no_more()]);
+        tokens.extend([col_metadata(int_columns(1)), done_select_no_more()]);
+        let rows = [1, 1, 7, 42].map(|value| vec![vec![value]]).to_vec();
+        let (driver, events, _sent) = watched(rows_first(tokens), rows, "");
+        driver.run_with_plans(vec![batch("a", 0, 1)], Plans::Estimated);
+        let (seen, finished) = until_finished(&events);
+        let [Event::Plan(_), Event::Message(why)] = &seen[..] else {
+            panic!("{seen:?}");
+        };
+        assert!(why.error && why.text.contains("“42”") && why.text.contains("“master”"));
+        assert!(finished.failed && !finished.lost);
+        assert_eq!(finished.database, "42");
+        assert_eq!(after(&events), None);
+    }
+
+    #[test]
+    fn a_result_is_a_plan_by_its_text_and_not_by_its_name() {
+        let mut tokens = vec![done_no_more(), plan_columns(), done_select_no_more()];
+        tokens.extend([plan_columns(), done_select_no_more()]);
+        tokens.extend([done_no_more(), done_no_more()]);
+        tokens.extend([col_metadata(int_columns(1)), done_select_no_more()]);
+        let rows = [1, 1, 0, 1].map(|value| vec![vec![value]]).to_vec();
+        let (driver, events, _sent) = watched(rows_first(tokens), rows, "");
+        driver.run_with_plans(vec![batch("a", 0, 1)], Plans::Actual);
+        let (seen, _) = until_finished(&events);
+        let [Event::Result(set)] = &seen[..] else {
+            panic!("{seen:?}");
+        };
+        assert_eq!(set.rows, [[Some("0".to_owned())]]);
+    }
+
+    #[test]
     fn plans_are_turned_off_after_an_error_a_stop_and_never_left_on() {
         let ready = || vec![done_no_more(), plan_columns(), done_select_no_more()];
         let run = |script: Vec<ScriptedToken>, rows: Vec<i32>, stops| {
-            let tokens = ready().into_iter().chain(script).collect();
-            let rows = rows.into_iter().map(|value| vec![vec![value]]).collect();
+            let tokens = rows_first(ready().into_iter().chain(script).collect());
+            let rows = [1].into_iter().chain(rows);
+            let rows = rows.map(|value| vec![vec![value]]).collect();
             let (driver, events, sent) = watched(tokens, rows, stops);
             let batches = vec![batch("a", 3, 1), batch("b", 5, 1)];
             driver.run_with_plans(batches, Plans::Estimated);
@@ -1392,20 +1539,20 @@ mod tests {
         tokens.extend(script);
         tokens.extend([done_no_more(), done_no_more()]);
         tokens.extend([col_metadata(int_columns(1)), done_select_no_more()]);
-        let rows = [1, 1, 4, 20, 21, 1].map(|value| vec![vec![value]]).to_vec();
-        let (driver, events, sent) = watched(tokens, rows, "");
+        let rows = [1, 1, 1, 4, 20, 21, 1].map(|value| vec![vec![value]]);
+        let (driver, events, sent) = watched(rows_first(tokens), rows.to_vec(), "");
         driver.run_with_plans(vec![batch("a", 6, 1)], Plans::Actual);
         let (mut seen, finished) = until_finished(&events);
         let plans: Vec<_> = seen
             .extract_if(.., |event| matches!(event, Event::Plan(_)))
             .collect();
-        assert_eq!(plans, ["20", "21"].map(|plan| Event::Plan(plan.into())));
+        assert_eq!(plans, ["20", "21"].map(|plan| Event::Plan(xml(plan))));
         assert_eq!(seen, plain.0);
         assert_eq!(finished.failed, plain.1.failed);
         let [off, statistics] = OFF;
         assert_eq!(
             all_of(&sent),
-            [STATISTICS_ON, PROBE, "a", off, statistics, PROBE]
+            [PROBE, STATISTICS_ON, PROBE, "a", off, statistics, PROBE]
         );
     }
 
@@ -1416,8 +1563,8 @@ mod tests {
         tokens.extend([done_no_more(), done_no_more()]);
         tokens.extend([col_metadata(int_columns(1)), done_select_no_more()]);
         let many = vec![vec![1]; MAX_PLANS + 3];
-        let rows = vec![vec![vec![1]], many, vec![vec![1]]];
-        let (driver, events, _sent) = watched(tokens, rows, "");
+        let rows = vec![vec![vec![1]], vec![vec![1]], many, vec![vec![1]]];
+        let (driver, events, _sent) = watched(rows_first(tokens), rows, "");
         driver.run_with_plans(vec![batch("a", 0, 1)], Plans::Actual);
         let (seen, _) = until_finished(&events);
         assert_eq!(seen.len(), MAX_PLANS + 1);
@@ -1425,12 +1572,30 @@ mod tests {
     }
 
     /// The events up to the end of one run, that end included.
+    #[test]
+    fn a_use_is_told_before_the_batch_ends() {
+        let (driver, events) = server(
+            vec![
+                info(5701, 0, "Changed database context to 'a'."),
+                done_more(),
+                info(0, 0, "after"),
+                done_no_more(),
+            ],
+            vec![],
+        );
+        driver.run(vec![batch("USE a", 0, 1)], OnError::Continue);
+        let next = || events.recv_blocking().unwrap();
+        assert!(matches!(next(), Event::Batch { .. }));
+        assert_eq!(next(), Event::Database("master".into()));
+        assert_eq!(next(), said("after", 0, 0, 0, false));
+    }
+
     fn until_finished(events: &Receiver<Event>) -> (Vec<Event>, Finished) {
         let mut seen = Vec::new();
         loop {
             match events.recv_blocking().expect("the run never finished") {
                 Event::Finished(finished) => return (seen, finished),
-                Event::Batch { .. } => {}
+                Event::Batch { .. } | Event::Database(_) => {}
                 event => seen.push(event),
             }
         }
@@ -2180,24 +2345,30 @@ SELECT * INTO ##osdy_plan_made FROM #osdy_plan;";
         assert_eq!(made, [[""]], "it ran");
         is_clean();
 
-        // A session that takes the switch and does nothing with it: the first
-        // batch would wake it up and run.
-        run("SET NOEXEC ON");
-        let waking = "SET NOEXEC OFF; DELETE #osdy_plan;";
-        driver.run_with_plans(split(waking), Plans::Estimated);
-        let (seen, finished) = until_finished(&events);
-        assert!(finished.failed, "{seen:?}");
-        // It can't be told from one that plans, so it was closed.
-        assert!(finished.lost);
-
-        let (driver, events, _) = real("tempdb");
-        let run = |script: &str| {
-            driver.run(split(script), OnError::Continue);
-            until_finished(&events)
-        };
-        let setup = "CREATE TABLE #osdy_plan (id int PRIMARY KEY, n int);
-INSERT #osdy_plan SELECT TOP (1000) ROW_NUMBER() OVER (ORDER BY (SELECT 1)), 1 FROM sys.all_columns;";
-        assert!(!run(setup).1.failed);
+        // A session that would take the switch and do nothing with it: the
+        // first batch would wake it up and run. It is refused, and goes on with
+        // its transaction.
+        for asleep in ["NOEXEC", "PARSEONLY"] {
+            assert!(run("BEGIN TRAN").1.open_transaction);
+            run(&format!("SET {asleep} ON"));
+            let waking = format!("SET {asleep} OFF; DELETE #osdy_plan;");
+            driver.run_with_plans(split(&waking), Plans::Estimated);
+            let (seen, finished) = until_finished(&events);
+            assert!(
+                matches!(&seen[..], [Event::NoPlans(_)]),
+                "{asleep}: {seen:?}"
+            );
+            assert!(finished.failed && !finished.lost && finished.open_transaction);
+            run(&format!("SET {asleep} OFF"));
+            assert_eq!(rows(), before, "{asleep}: it ran");
+            assert!(!run("ROLLBACK").1.open_transaction);
+        }
+        // What is called as a plan is, and isn't one.
+        let named = format!("SELECT 1 AS [{SHOWPLAN}]");
+        driver.run_with_plans(split(&named), Plans::Actual);
+        let (seen, _) = until_finished(&events);
+        let sets = seen.iter().filter(|e| matches!(e, Event::Result(_)));
+        assert_eq!(sets.count(), 1, "{seen:?}");
         // What the app asks opens no transaction.
         run("SET IMPLICIT_TRANSACTIONS ON");
         let script = "PRINT 'one';

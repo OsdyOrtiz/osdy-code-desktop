@@ -622,9 +622,11 @@ impl DatabaseView {
 
     pub(super) fn select(&mut self, connection: &Connection, cx: &mut Context<Self>) {
         // What only the app reads of it takes effect at once; the rest, when
-        // it connects again.
+        // it connects again. Sent to another server or login, all of it is
+        // theirs.
         if let Link::On { connection: on, .. } = &mut self.link
-            && on.id == connection.id
+            && (&on.id, &on.server, &on.auth)
+                == (&connection.id, &connection.server, &connection.auth)
         {
             on.name.clone_from(&connection.name);
             on.production = connection.production;

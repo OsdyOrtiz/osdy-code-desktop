@@ -347,6 +347,9 @@ impl Shrink {
                 Tied::Shipping => {
                     "Its log is shipped to another server, whose copy would stop: changing to SIMPLE recovery isn't offered."
                 }
+                Tied::Unseen => {
+                    "This login can't see whether its log is shipped to another server, whose copy would stop: changing to SIMPLE recovery isn't offered."
+                }
             };
             return Some(line(t(text), ui::muted()).debug_selector(|| "database-form-tied".into()));
         }
@@ -369,10 +372,6 @@ impl Shrink {
                 ui::warning(),
             ),
         });
-        if needs.shipping.is_none() {
-            let text = "This login can't see whether its log is shipped to another server.";
-            notes.push((t(text).into(), ui::warning()));
-        }
         if needs.replication {
             let text = "It has replication or change data capture. They go on, and keep the log until they read it.";
             notes.push((t(text).into(), ui::muted()));
@@ -458,7 +457,9 @@ impl Shrink {
                 .map(|f| f.kind)
                 == Some(kind)
         };
-        if short && is(FileKind::Log) {
+        // Changed to SIMPLE to empty it, something may keep it all the same.
+        let full = ran.files.is_empty() && self.is_simple() && self.wait() != Wait::Nothing;
+        if full || short && is(FileKind::Log) {
             return Some(kept(&self.wait()));
         }
         if short {
@@ -552,7 +553,7 @@ impl Page for Shrink {
         let form = &runner.form;
         let ran = form.ran.as_ref().filter(|_| !runner.is_running())?;
         if form.reading {
-            return Some(words::not_read(runner.unread.is_some()));
+            return Some(words::not_read(runner.unread.is_some() || runner.is_gone()));
         }
         let rows = ran.files.iter().filter_map(|file| {
             let of = |files: &[File]| {
@@ -565,7 +566,8 @@ impl Page for Shrink {
         });
         let model = ran.simple.then(|| {
             // Full, its log could only be emptied; now it can be shrunk.
-            let (text, tone) = match (form.is_simple(), ran.files.is_empty()) {
+            let emptied = ran.files.is_empty() && form.wait() == Wait::Nothing;
+            let (text, tone) = match (form.is_simple(), emptied) {
                 (true, false) => ("It is in SIMPLE recovery now.", ui::fg()),
                 (true, true) => (
                     "It is in SIMPLE recovery now, and its log empty. Run it again to shrink it.",
