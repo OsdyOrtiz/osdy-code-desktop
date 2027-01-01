@@ -260,11 +260,59 @@ pub(super) fn selects(database: &str, schema: &str, table: &str) -> Vec<String> 
 pub(super) struct Parts {
     /// What isn't in the others, in words that can have line breaks.
     pub skipped: Vec<String>,
-    /// With its primary key and its `UNIQUE`.
-    pub table: String,
-    pub indexes: Vec<String>,
+    /// Quoted.
+    name: String,
+    columns: Vec<String>,
+    /// The primary key and then the `UNIQUE`.
+    keys: Vec<Ordered>,
+    indexes: Vec<Ordered>,
     /// Foreign keys, and then checks.
     pub constraints: Vec<String>,
+}
+
+/// A key or an index.
+struct Ordered {
+    sql: String,
+    /// The rows are kept in its order.
+    clustered: bool,
+}
+
+impl Parts {
+    /// The table with its keys, and then its indexes.
+    pub fn whole(&self) -> Vec<String> {
+        let table = self.table(self.keys.iter());
+        let indexes = self.indexes.iter().map(|index| index.sql.clone());
+        [table].into_iter().chain(indexes).collect()
+    }
+
+    /// For a table that is filled before the rest: with its clustered key or
+    /// index alone, and then what adds the others.
+    pub fn apart(&self) -> (Vec<String>, Vec<String>) {
+        let mut first = vec![self.table(self.keys.iter().filter(|key| key.clustered))];
+        let mut later = Vec::new();
+        for key in self.keys.iter().filter(|key| !key.clustered) {
+            later.push(format!("ALTER TABLE {} ADD {}", self.name, key.sql));
+        }
+        for index in &self.indexes {
+            let goes = if index.clustered {
+                &mut first
+            } else {
+                &mut later
+            };
+            goes.push(index.sql.clone());
+        }
+        (first, later)
+    }
+
+    fn table<'a>(&'a self, keys: impl Iterator<Item = &'a Ordered>) -> String {
+        let lines = self.columns.iter().chain(keys.map(|key| &key.sql));
+        let lines: Vec<_> = lines.map(String::as_str).collect();
+        format!(
+            "CREATE TABLE {} (\n    {}\n)",
+            self.name,
+            lines.join(",\n    ")
+        )
+    }
 }
 
 /// The table's script from the rows of [`query`]. `None` when the server
@@ -275,8 +323,7 @@ pub fn create(database: &str, schema: &str, table: &str, rows: &ResultSet) -> Op
     for what in &parts.skipped {
         script.push_str(&format!("-- Not scripted: {}\n", one_line(what)));
     }
-    let statements = [parts.table].into_iter().chain(parts.indexes);
-    for statement in statements.chain(parts.constraints) {
+    for statement in parts.whole().into_iter().chain(parts.constraints) {
         script.push_str(&statement);
         script.push_str("\nGO\n");
     }
@@ -301,13 +348,18 @@ pub(super) fn parts(schema: &str, table: &str, rows: &ResultSet) -> Option<Parts
     if lines.is_empty() {
         return None;
     }
+    let ordered = |sql, rows: &[&Row]| Ordered {
+        sql,
+        clustered: clustered(rows[0]) == "CLUSTERED",
+    };
+    let mut keys = Vec::new();
     for (kind, words) in [("primary", "PRIMARY KEY"), ("unique", "UNIQUE")] {
         for (name, rows) in by_name(of(kind)) {
-            lines.push(key_constraint(words, name, &rows));
+            keys.push(ordered(key_constraint(words, name, &rows), &rows));
         }
     }
     let indexes = by_name(of("index")).into_iter();
-    let indexes = indexes.map(|(name, rows)| index(table, name, &rows));
+    let indexes = indexes.map(|(name, rows)| ordered(index(table, name, &rows), &rows));
 
     let mut constraints = Vec::new();
     for (name, rows) in by_name(of("foreign")) {
@@ -331,7 +383,9 @@ pub(super) fn parts(schema: &str, table: &str, rows: &ResultSet) -> Option<Parts
     }
     Some(Parts {
         skipped,
-        table: format!("CREATE TABLE {table} (\n    {}\n)", lines.join(",\n    ")),
+        name: table.clone(),
+        columns: lines,
+        keys,
         indexes: indexes.collect(),
         constraints,
     })
@@ -763,6 +817,42 @@ ALTER TABLE [dbo].[t's] NOCHECK CONSTRAINT [CK_b]
 GO
 "
         );
+    }
+
+    #[test]
+    fn a_table_to_fill_has_only_its_clustered_index_and_the_rest_comes_after() {
+        let key = |kind, name, order| [kind, name, "id", "0", "0", order, "1", "NULL"];
+        let apart = |primary, unique, index| {
+            let keys = [
+                key("primary", "PK", primary),
+                key("unique", "UQ", unique),
+                key("index", "IX", index),
+            ];
+            let rows = set(&[ID, &keys[0], &keys[1], &keys[2]]);
+            parts("dbo", "t]", &rows).unwrap().apart()
+        };
+        let (first, later) = apart("CLUSTERED", "NONCLUSTERED", "NONCLUSTERED");
+        assert_eq!(
+            first,
+            ["CREATE TABLE [dbo].[t]]] (\n    [id] int NOT NULL,\n    \
+              CONSTRAINT [PK] PRIMARY KEY CLUSTERED ([id])\n)"]
+        );
+        assert_eq!(
+            later,
+            [
+                "ALTER TABLE [dbo].[t]]] ADD CONSTRAINT [UQ] UNIQUE NONCLUSTERED ([id])",
+                "CREATE UNIQUE NONCLUSTERED INDEX [IX] ON [dbo].[t]]] ([id])"
+            ]
+        );
+        let (first, later) = apart("NONCLUSTERED", "NONCLUSTERED", "CLUSTERED");
+        assert_eq!(
+            first,
+            [
+                "CREATE TABLE [dbo].[t]]] (\n    [id] int NOT NULL\n)",
+                "CREATE UNIQUE CLUSTERED INDEX [IX] ON [dbo].[t]]] ([id])"
+            ]
+        );
+        assert_eq!(later.len(), 2);
     }
 
     #[test]

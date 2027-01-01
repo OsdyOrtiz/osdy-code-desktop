@@ -5,6 +5,7 @@
 
 pub mod activity;
 pub mod agent;
+pub mod anonymize;
 pub mod batches;
 pub mod catalog;
 pub mod chart;
