@@ -367,17 +367,8 @@ pub(super) fn head(pen: &mut Pen, head: Head) {
     });
 }
 
-/// The finished composition, as every Database opening ends.
-pub(super) fn rest(pen: &mut Pen, config: BannerConfig, width: f32, now: Moment) {
-    let lockup = Lockup::new(config, width);
-    if config.show_rose {
-        head(pen, lockup.head(now));
-    }
-    if config.show_text_logo {
-        for one in &lockup.letters {
-            letter(pen, one, one.pose());
-        }
-        let color = amber().opacity(now.pulse(now.t));
-        pen.layer(|pen| pen.rect(lockup.cursor, px(0.), color));
-    }
+/// What a letter or a line flashes to: white, except on a light theme, where
+/// that would hide it.
+pub(super) fn flash() -> Hsla {
+    if night().l > 0.5 { ui::fg() } else { white() }
 }
