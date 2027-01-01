@@ -3,6 +3,7 @@
 //! write, the object explorer's queries and tree, saved connections and the
 //! results' text forms. The app connects and runs.
 
+pub mod activity;
 pub mod agent;
 pub mod batches;
 pub mod catalog;
@@ -18,6 +19,7 @@ pub mod guard;
 pub mod import;
 pub mod library;
 pub mod plan;
+pub mod properties;
 pub mod results;
 pub mod rows;
 pub mod schema;
