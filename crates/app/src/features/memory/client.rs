@@ -1,61 +1,152 @@
-//! Engram's local HTTP API: where it listens, blocking GETs and the two
+//! Engram's local HTTP API: where it listens, blocking requests and the two
 //! queries the browser needs. Runs on the background executor.
 
 use std::time::Duration;
 
 use crate::shared::i18n::Message;
 use gentle_core::engram::{Observation, encode, parse_observations, recent_page};
+use gpui_kit::App;
+use serde_json::Value;
 
-/// `ENGRAM_URL`, else `ENGRAM_PORT` on loopback, else Engram's default port.
-fn base_url() -> String {
-    if let Ok(url) = std::env::var("ENGRAM_URL")
-        && !url.trim().is_empty()
-    {
-        return url.trim_end_matches('/').to_string();
-    }
-    let port = std::env::var("ENGRAM_PORT")
-        .ok()
-        .filter(|p| p.parse::<u16>().is_ok())
-        .unwrap_or_else(|| "7437".into());
-    format!("http://127.0.0.1:{port}")
+/// The server, and how long an answer may take.
+#[derive(Clone)]
+pub(crate) struct Engram {
+    /// Empty: none, which is what every test has unless it plays one.
+    base: String,
+    wait: Duration,
 }
 
-fn get(path: &str) -> Result<serde_json::Value, Message> {
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .max_redirects(0)
-        .http_status_as_error(false)
-        .timeout_global(Some(Duration::from_secs(8)))
-        .build()
-        .into();
-    let mut request = agent.get(format!("{}{path}", base_url()));
-    if let Ok(token) = std::env::var("ENGRAM_HTTP_TOKEN")
-        && !token.is_empty()
-    {
-        request = request.header("Authorization", format!("Bearer {token}"));
+/// Why there is no answer to use.
+#[derive(Debug)]
+pub(crate) enum Refusal {
+    Down,
+    Unread(String),
+    NoJson(u16),
+    /// What it says of the error, when it says something.
+    Status(u16, Value),
+}
+
+impl From<Refusal> for Message {
+    fn from(refusal: Refusal) -> Self {
+        let status = |text, status: u16| Message::with(text, [("{status}", status.to_string())]);
+        match refusal {
+            Refusal::Down => Message::new(DOWN),
+            Refusal::Unread(error) => Message::raw(error),
+            Refusal::NoJson(code) => status("Engram answered {status} without JSON", code),
+            Refusal::Status(code, said) => match said["error"].as_str() {
+                Some(error) => Message::raw(error),
+                None => status("Engram answered {status}", code),
+            },
+        }
     }
-    let mut response = request.call().map_err(|_| {
-        Message::new("Engram is not running. Gentle Shell starts it with the first session.")
-    })?;
-    let status = response.status().as_u16();
-    let body = response
-        .body_mut()
-        .read_to_string()
-        .map_err(|e| Message::raw(e.to_string()))?;
-    let json: serde_json::Value = serde_json::from_str(&body).map_err(|_| {
-        Message::with(
-            "Engram answered {status} without JSON",
-            [("{status}", status.to_string())],
-        )
-    })?;
-    if !(200..300).contains(&status) {
-        return Err(json["error"].as_str().map(Message::raw).unwrap_or_else(|| {
-            Message::with(
-                "Engram answered {status}",
-                [("{status}", status.to_string())],
-            )
-        }));
+}
+
+pub(crate) const DOWN: &str =
+    "Engram is not running. Gentle Shell starts it with the first session.";
+
+impl Engram {
+    /// `ENGRAM_URL`, else `ENGRAM_PORT` on loopback, else Engram's default port.
+    pub(crate) fn here() -> Self {
+        let url = std::env::var("ENGRAM_URL").unwrap_or_default();
+        let base = if url.trim().is_empty() {
+            let port = std::env::var("ENGRAM_PORT")
+                .ok()
+                .filter(|p| p.parse::<u16>().is_ok())
+                .unwrap_or_else(|| "7437".into());
+            format!("http://127.0.0.1:{port}")
+        } else {
+            url.trim_end_matches('/').to_string()
+        };
+        Self {
+            base,
+            wait: Duration::from_secs(8),
+        }
     }
-    Ok(json)
+
+    /// The one the Database screen's assistant uses, whose calls wait less.
+    /// Never the person's in a test.
+    pub(crate) fn of(cx: &App) -> Self {
+        #[cfg(test)]
+        return (cx.try_global::<Self>().cloned()).unwrap_or_else(|| Self::at(String::new()));
+        #[cfg(not(test))]
+        {
+            let _ = cx;
+            Self {
+                wait: BRIEF,
+                ..Self::here()
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn at(base: String) -> Self {
+        Self { base, wait: BRIEF }
+    }
+
+    pub(super) fn get(&self, path: &str) -> Result<Value, Refusal> {
+        self.send("GET", path, None)
+    }
+
+    /// Blocking.
+    pub(super) fn send(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<Value>,
+    ) -> Result<Value, Refusal> {
+        if self.base.is_empty() {
+            return Err(Refusal::Down);
+        }
+        let agent: ureq::Agent = ureq::Agent::config_builder()
+            .max_redirects(0)
+            .http_status_as_error(false)
+            .timeout_global(Some(self.wait))
+            .build()
+            .into();
+        let mut request = ureq::http::Request::builder()
+            .method(method)
+            .uri(format!("{}{path}", self.base));
+        if let Ok(token) = std::env::var("ENGRAM_HTTP_TOKEN")
+            && !token.is_empty()
+        {
+            request = request.header("Authorization", format!("Bearer {token}"));
+        }
+        let sent = match body {
+            Some(body) => {
+                let request = request.header("Content-Type", "application/json");
+                let request = request.body(body.to_string());
+                let request = request.map_err(|e| Refusal::Unread(e.to_string()))?;
+                agent.run(request)
+            }
+            None => {
+                let request = request.body(());
+                let request = request.map_err(|e| Refusal::Unread(e.to_string()))?;
+                agent.run(request)
+            }
+        };
+        let mut response = sent.map_err(|_| Refusal::Down)?;
+        let status = response.status().as_u16();
+        let body = response
+            .body_mut()
+            .read_to_string()
+            .map_err(|e| Refusal::Unread(e.to_string()))?;
+        let json = serde_json::from_str(&body).map_err(|_| Refusal::NoJson(status))?;
+        match status {
+            200..300 => Ok(json),
+            _ => Err(Refusal::Status(status, json)),
+        }
+    }
+}
+
+/// The Database screen's assistant waits 10 s for an answer that takes some
+/// calls.
+const BRIEF: Duration = Duration::from_millis(1500);
+
+#[cfg(test)]
+impl gpui_kit::Global for Engram {}
+
+fn get(path: &str) -> Result<Value, Message> {
+    Engram::here().get(path).map_err(Into::into)
 }
 
 /// The project Engram assigns to `cwd` (`GET /project/current`).

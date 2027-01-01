@@ -269,6 +269,7 @@ mod tests {
             production: true,
             environment: None,
             color: None,
+            memory_project: None,
         }
     }
 

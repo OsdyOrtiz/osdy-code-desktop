@@ -12,6 +12,8 @@ use gpui_kit::component::WindowExt as _;
 use gpui_kit::{Entity, TestAppContext, VisualTestContext, px, size};
 use serde_json::{Value, json};
 
+mod memory;
+
 use super::{DatabaseAgent, EXPLAIN, MAILBOX_ENV, POLL, extension, install, own, sessions};
 use crate::features::database::driver::{Driver, Event, Plans};
 use crate::features::database::names::tests::tell_names;
@@ -691,6 +693,7 @@ fn its_owner_hears_only_what_concerns_it(cx: &mut TestAppContext) {
             tell.borrow_mut().push(match event {
                 super::AgentEvent::Changed => "changed",
                 super::AgentEvent::OpenProviders => "providers",
+                super::AgentEvent::OpenMemory(_) => "memory",
                 super::AgentEvent::Notice { .. } => "notice",
                 super::AgentEvent::Alert(_) => "alert",
             });
@@ -987,7 +990,7 @@ fn the_extension_refuses_the_shell_and_other_tools_and_sets_its_prompt() {
     put(
         "run.mjs",
         r#"
-import { readFileSync } from "node:fs";
+import { readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 process.env.GENTLE_DATABASE_DIR = "mail";
 process.env.PI_OFFLINE = "1";
 const { default: load } = await import("./gentle-database.ts");
@@ -1000,12 +1003,27 @@ load({
 	getCommands: () => [{ name: "other", sourceInfo: { path: "/other.ts" } }],
 });
 await on.session_start?.({});
+// The app, answering what the first message asks.
+const asked = [];
+const answering = setInterval(() => {
+	for (const name of readdirSync("mail").filter((name) => name.endsWith(".req.json"))) {
+		const { tool, params } = JSON.parse(readFileSync(`mail/${name}`, "utf8"));
+		asked.push({ tool, params });
+		rmSync(`mail/${name}`);
+		writeFileSync(`mail/${name.replace(".req.", ".res.")}`, JSON.stringify({ ok: true, text: "THE NOTES" }));
+	}
+}, 20);
+const first = await on.before_agent_start?.({ systemPrompt: "another" });
+clearInterval(answering);
 console.log(JSON.stringify({
 	ready: JSON.parse(readFileSync("mail/ready.json", "utf8")),
 	shell: on.user_bash?.({ command: "id" }) ?? null,
 	other: on.tool_call?.({ toolName: "bash" }) ?? null,
 	own: tools.map((toolName) => on.tool_call?.({ toolName }) ?? null),
-	prompt: on.before_agent_start?.({ systemPrompt: "another" })?.systemPrompt ?? null,
+	prompt: first?.systemPrompt ?? null,
+	notes: first?.message ?? null,
+	again: await on.before_agent_start({ systemPrompt: "another" }),
+	asked,
 	umask: process.umask(),
 }));
 "#,
@@ -1018,7 +1036,13 @@ console.log(JSON.stringify({
     let said = String::from_utf8_lossy(&ran.stderr);
     assert!(ran.status.success(), "{said}");
     let told: Value = serde_json::from_slice(&ran.stdout).unwrap();
-    let own = ["db_screen", "db_schema", "db_write"];
+    let own = [
+        "db_screen",
+        "db_schema",
+        "db_write",
+        "db_recall",
+        "db_remember",
+    ];
     assert_eq!(
         told["ready"],
         json!({"tools": own, "sources": ["/own.ts", "/other.ts"], "offline": true})
@@ -1027,8 +1051,13 @@ console.log(JSON.stringify({
     assert_eq!(shell["exitCode"], 1, "the shell would run: {told}");
     assert!(shell["output"].as_str().unwrap().contains("nothing ran"));
     assert_eq!(told["other"]["block"], true, "{told}");
-    assert_eq!(told["own"], json!([null, null, null]));
+    assert_eq!(told["own"], json!([null, null, null, null, null]));
     assert_eq!(told["prompt"], PROMPT);
+    // Its notes come once, and not in the instructions.
+    let notes = json!({"customType": "database-notes", "content": [{"type": "text", "text": "THE NOTES"}], "display": false});
+    assert_eq!(told["notes"], notes);
+    assert_eq!(told["again"], json!({ "systemPrompt": PROMPT }));
+    assert_eq!(told["asked"], json!([{"tool": "start", "params": {}}]));
     #[cfg(unix)]
     assert_eq!(told["umask"], 0o077, "its transcripts would be readable");
 }
@@ -1038,7 +1067,7 @@ fn its_files_are_its_own() {
     let temp = Temp::new();
     let data = folder(&temp);
     let (home, isolated, mailbox) = install(&data).unwrap();
-    assert_eq!(isolated.tools, ["db_screen", "db_schema", "db_write"]);
+    assert_eq!(isolated.tools, gentle_core::sql::agent::TOOLS);
     assert_eq!(isolated.mailbox_env, MAILBOX_ENV);
     #[cfg(unix)]
     {

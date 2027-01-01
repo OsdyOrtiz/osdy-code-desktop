@@ -1,6 +1,7 @@
 //! Memory: browse and search Engram, Gentle Shell's persistent memory, over
 //! its local HTTP API (`gentle-engram` talks to the same server). Browsing is
-//! read-only: the agent owns writes through `mem_save` / `mem_update`. The
+//! read-only: the agents own writes through `mem_save` / `mem_update`, and the
+//! Database screen's assistant through `notes`, in a project of its own. The
 //! header's sync button runs `engram sync` in the workspace folder, exporting
 //! the project's new memories to its `.engram/` (as from a terminal there),
 //! and offers to stop git ignoring that folder when it does (`sync`).
@@ -9,7 +10,8 @@
 //! decoding live in `gentle_core::engram`. The title-bar button can open
 //! directly to the active session's Engram project and memory ([`MemoryTarget`]).
 
-mod client;
+pub(crate) mod client;
+pub(crate) mod notes;
 pub(crate) mod remote;
 mod sync;
 mod view;

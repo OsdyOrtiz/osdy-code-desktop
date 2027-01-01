@@ -79,6 +79,40 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
         "The connection has no mark. Only asks before what can't be undone, like a DROP or a DELETE without WHERE." => {
             "La conexión queda sin marca. Solo pregunta ante lo irreversible, como un DROP o un DELETE sin WHERE."
         }
+        // The assistant's memory, in the form and in its card.
+        "Also use the memory of the project…" => "Usar también la memoria del proyecto…",
+        "The assistant can read that project's memories while it is on this connection, and what it reads goes to your model's provider. It never writes in it." => {
+            "El asistente podrá leer las memorias de ese proyecto mientras esté en esta conexión, y lo que lee va al proveedor de tu modelo. Nunca escribe en él."
+        }
+        "“{project}” isn't in Engram any more, so the assistant finds nothing there." => {
+            "“{project}” ya no está en Engram, así que el asistente no encuentra nada ahí."
+        }
+        "The projects can't be read: {why}" => "No se pueden leer los proyectos: {why}",
+        "It keeps decisions and preferences in Engram. Those it uses go to your model's provider." => {
+            "Guarda decisiones y preferencias en Engram. Las que usa van al proveedor de tu modelo."
+        }
+        "It has no memory: {why}" => "No tiene memoria: {why}",
+        "Its memory is off." => "Su memoria está apagada.",
+        "Turn memory on" => "Activar memoria",
+        "Turn memory off" => "Apagar memoria",
+        "This Engram is too old: it needs 3.9 or later." => {
+            "Este Engram es muy antiguo: se necesita la versión 3.9 o posterior."
+        }
+        "Engram didn't answer as expected." => "Engram no respondió como se esperaba.",
+        "The choice wasn't saved: {error}" => "No se guardó la elección: {error}",
+        "Saved in its memory" => "Guardado en su memoria",
+        "Changed in its memory" => "Cambiado en su memoria",
+        "Undone: the note is as it was" => "Deshecho: la nota quedó como estaba",
+        "Undone: it isn't kept" => "Deshecho: no se guarda",
+        "Engram stopped answering: this may have been saved" => {
+            "Engram dejó de responder: puede que esto se haya guardado"
+        }
+        "It wasn't undone: {why}" => "No se deshizo: {why}",
+        "The note changed since: look at it in Memory." => {
+            "La nota cambió después: mírala en Memoria."
+        }
+        "For any database" => "Para cualquier base de datos",
+        "See it in Memory" => "Ver en Memoria",
         "Turquoise" => "Turquesa",
         "No color" => "Sin color",
         "Production is always red, and nothing else can be." => {

@@ -1,6 +1,7 @@
 //! Saved connections: everything about a server except its password, which
 //! only ever goes to the system's credential store.
 
+use super::agent::memory::PROJECT;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer, Serialize};
 
@@ -38,6 +39,14 @@ pub struct Connection {
         skip_serializing_if = "Option::is_none"
     )]
     pub color: Option<Tone>,
+    /// The Engram project whose memory the assistant may also read here; see
+    /// [`Self::memory_project`].
+    #[serde(
+        default,
+        deserialize_with = "known",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub memory_project: Option<String>,
 }
 
 /// What a server is for.
@@ -116,6 +125,12 @@ impl Connection {
         } else {
             &self.name
         }
+    }
+
+    /// Never the assistant's own, whose notes are each of one database.
+    pub fn memory_project(&self) -> Option<&str> {
+        let project = self.memory_project.as_deref()?.trim();
+        (!project.is_empty() && !project.eq_ignore_ascii_case(PROJECT)).then_some(project)
     }
 
     pub fn environment(&self) -> Option<Environment> {
@@ -244,6 +259,7 @@ mod tests {
             production: false,
             environment: None,
             color: None,
+            memory_project: None,
         }
     }
 
@@ -341,6 +357,31 @@ mod tests {
         // Production wins, whatever else it says.
         let both = r#""production":true,"environment":"testing","color":"teal""#;
         assert_eq!(read(both), (Some(Environment::Production), Tone::None));
+    }
+
+    #[test]
+    fn a_memory_project_is_only_saved_when_chosen_and_an_older_app_ignores_it() {
+        let none = connection("db");
+        let json = serde_json::to_string(&none).unwrap();
+        assert!(!json.contains("memory_project"), "{json}");
+        let chosen = Connection {
+            memory_project: Some("mi app".into()),
+            ..none.clone()
+        };
+        let json = serde_json::to_string(&[&chosen]).unwrap();
+        let read = parse(&json).unwrap();
+        assert_eq!(read, std::slice::from_ref(&chosen));
+        assert_eq!(read[0].memory_project(), Some("mi app"));
+        assert!(serde_json::from_str::<Vec<Before>>(&json).is_ok());
+        // A value of another kind doesn't cost the connection; its own project
+        // isn't one to choose.
+        let of = |value: &str| {
+            let json = json.replace("\"mi app\"", value);
+            parse(&json).unwrap()[0].memory_project().map(str::to_owned)
+        };
+        for value in ["7", "\" \"", "\"Osdy-SQL-Management\""] {
+            assert_eq!(of(value), None, "{value}");
+        }
     }
 
     #[test]

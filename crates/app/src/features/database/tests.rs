@@ -62,6 +62,7 @@ pub(super) fn connection(production: bool) -> Connection {
         production,
         environment: None,
         color: None,
+        memory_project: None,
     }
 }
 

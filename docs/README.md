@@ -42,6 +42,6 @@ crates/
 | [0008](adr/0008-local-network-access.md) | The bridge can listen on the local network instead, unencrypted, when the user picks that route. |
 | [0010](adr/0010-internet-relay-on-cloudflare.md) | Phones can reach the computer over the internet through a relay on Cloudflare that can't read what passes. |
 | [0011](adr/0011-native-sql-server-client.md) | A native SQL Server screen on Microsoft's Rust driver, script first, with a connection per job and no access for phones or ordinary agents |
-| [0012](adr/0012-isolated-database-assistant.md) | One assistant on the Database screen, isolated: it reads structure and script, rows only when shared, and never runs SQL |
+| [0012](adr/0012-isolated-database-assistant.md) | One assistant on the Database screen, isolated: it reads structure and script, rows only when shared, keeps short notes in Engram, and never runs SQL |
 
 For an AI agent or someone new, the short entry point is [`../AGENTS.md`](../AGENTS.md).

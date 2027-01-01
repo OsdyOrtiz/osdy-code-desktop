@@ -1,13 +1,16 @@
 //! The Database screen's assistant: a conversation in a card over the screen,
-//! in a session that has only three tools (`gentle-database.ts`): reading the
-//! screen, reading the schema and writing in the editor. It runs nothing, and
-//! sees rows, messages and plans only once the person shares them.
+//! in a session that has only five tools (`gentle-database.ts`): reading the
+//! screen, reading the schema, writing in the editor, and reading and saving its
+//! notes. It runs nothing, and sees rows, messages and plans only once the person
+//! shares them.
 //!
 //! `DatabaseAgent` is what the screen holds: `mailbox` carries the tools' calls,
-//! `desk` answers them on the view shown and `shares` keeps what was shared.
+//! `desk` answers them on the view shown, `memory` keeps its notes in Engram and
+//! `shares` what was shared.
 
 mod desk;
 mod mailbox;
+mod memory;
 mod shares;
 #[cfg(test)]
 mod tests;
@@ -16,9 +19,10 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Once};
 use std::time::Duration;
 
+use gentle_core::engram::MemoryTarget;
 use gentle_core::notifications::Alert;
 use gentle_core::quit::Running;
-use gentle_core::sql::agent::{PROMPT, TOOLS};
+use gentle_core::sql::agent::{PROMPT, Request, TOOLS};
 use gentle_core::transcript::NoticeLevel;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{Sizable as _, h_flex};
@@ -27,6 +31,7 @@ use gpui_kit::*;
 
 use self::desk::Seen;
 use self::mailbox::Mailbox;
+use self::memory::Memory;
 use self::shares::{Share, Shares};
 use super::query::Query;
 use super::results::rows_label;
@@ -60,6 +65,8 @@ pub enum AgentEvent {
     /// Its conversation's file, or whether it works, may have changed.
     Changed,
     OpenProviders,
+    /// The Memory screen, on its notes.
+    OpenMemory(MemoryTarget),
     Notice {
         level: NoticeLevel,
         message: String,
@@ -88,6 +95,7 @@ pub struct DatabaseAgent {
     /// The conversation to go on with when it opens.
     resume: Option<PathBuf>,
     shares: Shares,
+    memory: Memory,
 }
 
 struct Chat {
@@ -172,6 +180,7 @@ impl DatabaseAgent {
     ) -> Self {
         Self {
             screen,
+            memory: Memory::new(data.as_deref()),
             window: window.window_handle(),
             data,
             focus: cx.focus_handle(),
@@ -303,6 +312,8 @@ impl DatabaseAgent {
         });
         let floating = FloatingAgent::new(session.clone(), true);
         floating.focus(window, cx);
+        self.memory.clear();
+        self.check_memory(cx);
         self.chat = Some(Chat {
             floating,
             conversation: session.read(cx).conversation(),
@@ -333,34 +344,44 @@ impl DatabaseAgent {
                     let answer = cx.update_window(window, |_, window, cx| {
                         this.update(cx, |this, cx| this.answer(request, window, cx))
                     });
-                    let gone = || Err("The Database screen's window was closed.".into());
+                    let gone =
+                        || Task::ready(Err("The Database screen's window was closed.".into()));
                     answers.push((id, answer.ok().and_then(Result::ok).unwrap_or_else(gone)));
                 }
-                let to = dir.clone();
-                cx.background_spawn(async move {
-                    for (id, answer) in answers {
-                        mailbox::answer(&to, &id, answer);
-                    }
-                })
-                .await;
+                // They are all being looked for by now.
+                for (id, answer) in answers {
+                    let (to, answer) = (dir.clone(), answer.await);
+                    cx.background_spawn(async move { mailbox::answer(&to, &id, answer) })
+                        .await;
+                }
             }
         })
     }
 
     fn answer(
         &mut self,
-        request: Result<gentle_core::sql::agent::Request, String>,
+        request: Result<Request, String>,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> Result<String, String> {
-        let request = request?;
+    ) -> Task<Result<String, String>> {
+        let request = match request {
+            Ok(Request::Start) => return self.start_memory(cx),
+            Ok(Request::Recall(recall)) => return self.recall(recall, cx),
+            Ok(Request::Remember(note)) => return self.remember(note, cx),
+            Ok(request) => request,
+            Err(why) => return Task::ready(Err(why)),
+        };
         let (Some(screen), Some(chat)) = (self.screen.upgrade(), &mut self.chat) else {
-            return Err("The Database screen was closed.".into());
+            return Task::ready(Err("The Database screen was closed.".into()));
         };
         let view = screen.read(cx).view();
+        let reads = request == Request::Screen;
         let answer = desk::answer(&view, request, &self.shares, &mut chat.seen, window, cx);
+        if let (true, Ok(told)) = (reads, &answer) {
+            self.memory.shared.read(told);
+        }
         cx.notify();
-        answer
+        Task::ready(answer)
     }
 
     fn on_event(
@@ -407,6 +428,7 @@ impl DatabaseAgent {
         if let Some(chat) = self.chat.take() {
             chat.floating.close_window(cx);
             chat.floating.session.read(cx).shutdown_backend();
+            self.memory.clear();
         }
         cx.emit(AgentEvent::Changed);
         cx.notify();
@@ -640,7 +662,8 @@ impl DatabaseAgent {
                     let text = "Your usual model isn't available in this chat, which loads no extensions. Choose another one above.";
                     strip.child(div().pb_1().text_color(ui::warning()).child(t(text)))
                 })
-                .child(line),
+                .child(line)
+                .child(self.render_memory(cx)),
         )
     }
 }
@@ -651,7 +674,22 @@ impl Render for DatabaseAgent {
             .map(|chat| &chat.floating)
             .filter(|floating| floating.shown)
         else {
-            return div().absolute().into_any_element();
+            // Hidden or in its own window, its notes are still to be seen.
+            let notes = self.render_notes(cx).map(|notes| {
+                notes
+                    .absolute()
+                    .right_3()
+                    .bottom_3()
+                    .w(px(AGENT_W))
+                    .pt_2()
+                    .rounded_xl()
+                    .bg(ui::popover_bg())
+                    .occlude()
+            });
+            return match notes {
+                Some(notes) => notes.into_any_element(),
+                None => div().absolute().into_any_element(),
+            };
         };
         let lacks_model = floating.session.read(cx).lacks_model();
         floating
@@ -673,6 +711,7 @@ impl Render for DatabaseAgent {
             )
             .debug_selector(|| "database-agent-card".into())
             .track_focus(&self.focus)
+            .children(self.render_notes(cx))
             .children(self.render_sharing(lacks_model, cx))
             .absolute()
             .top_3()

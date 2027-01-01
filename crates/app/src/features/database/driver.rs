@@ -1917,6 +1917,7 @@ mod tests {
             production: false,
             environment: None,
             color: None,
+            memory_project: None,
         };
         Driver::connect(connection, "s3cret-word".into())
     }
@@ -1976,6 +1977,7 @@ mod tests {
             production: false,
             environment: None,
             color: None,
+            memory_project: None,
         };
         let (driver, events) = Driver::connect(connection, var("OSDY_SQL_PASSWORD"));
         let Event::Connected(session) = events.recv_blocking().unwrap() else {

@@ -12,6 +12,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use super::environment;
+use super::memory_project::MemoryProject;
 use super::store;
 use super::tabs::tab_frame;
 use super::view::{DatabaseView, Link, ViewEvent, connecting_line, sign_in, trouble_card, warn};
@@ -100,6 +101,7 @@ pub(super) struct Form {
     /// Keep the password in the credential store.
     pub(super) remember: bool,
     pub(super) wrong: Option<(Field, String)>,
+    pub(super) memory: MemoryProject,
     _submit: Vec<Subscription>,
 }
 
@@ -161,6 +163,7 @@ impl Form {
             tone: of.map_or(Tone::None, |c| c.tone()),
             remember: true,
             wrong: None,
+            memory: MemoryProject::new(of, cx),
             _submit: submit.into(),
         })
     }
@@ -184,6 +187,7 @@ impl Form {
             production: false,
             environment: None,
             color: None,
+            memory_project: self.memory.chosen.clone(),
         };
         typed.mark(self.environment, self.tone);
         typed
@@ -703,6 +707,7 @@ impl DatabaseView {
                     .child(line(t("Encryption"), ui::muted()))
                     .child(h_flex().child(encryption)),
             )
+            .child(form.memory.render(&view))
             .child(
                 v_flex()
                     .gap_1()
@@ -759,7 +764,7 @@ impl DatabaseView {
     }
 }
 
-fn line(text: impl Into<SharedString>, color: Hsla) -> Div {
+pub(super) fn line(text: impl Into<SharedString>, color: Hsla) -> Div {
     div().text_xs().text_color(color).child(text.into())
 }
 

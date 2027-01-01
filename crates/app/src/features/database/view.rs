@@ -601,6 +601,7 @@ impl DatabaseView {
             on.production = connection.production;
             on.environment = connection.environment;
             on.color = connection.color;
+            on.memory_project.clone_from(&connection.memory_project);
         }
         self.selected = Some(connection.id.clone());
         self.connection = Some(connection.clone());
