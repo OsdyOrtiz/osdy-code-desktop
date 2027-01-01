@@ -304,7 +304,18 @@ pub fn set_motion(motion: Motion, cx: &mut App) {
 
 /// The backdrop layer for the window, or `None` when the active theme has none.
 pub fn layer(window: &mut Window, cx: &mut App) -> Option<AnyElement> {
-    render_layer(None, window, cx)
+    let layer = render_layer(None, window, cx)?;
+    let ground = crate::shared::themes::palette(|p| p.scene_ground);
+    Some(
+        div()
+            .absolute()
+            .inset_0()
+            .child(layer)
+            .when(ground.a > 0., |d| {
+                d.child(div().absolute().inset_0().bg(ground))
+            })
+            .into_any_element(),
+    )
 }
 
 /// On Welcome, the shipped raccoon scene holds its rose until the entrance.

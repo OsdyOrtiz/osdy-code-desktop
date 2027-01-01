@@ -715,7 +715,7 @@ pub fn read_persisted(path: &Path) -> Option<String> {
 }
 
 /// The persisted Appearance sliders. Each key is read on its own and
-/// clamped to 0–1; a missing or unreadable one (a settings file from
+/// kept in its range; a missing or unreadable one (a settings file from
 /// before the slider existed) takes its default.
 pub fn read_glass(path: &Path) -> Glass {
     let settings = read_settings(path);
@@ -723,14 +723,16 @@ pub fn read_glass(path: &Path) -> Glass {
         settings
             .as_ref()
             .and_then(|s| s.get(name)?.as_f64())
-            .map_or(default, |v| (v as f32).clamp(0., 1.))
+            .map_or(default, |v| v as f32)
     };
     let d = Glass::DEFAULT;
     Glass {
         transparency: key(Glass::TRANSPARENCY, d.transparency),
         blur: key(Glass::BLUR, d.blur),
         opacity: key(Glass::OPACITY, d.opacity),
+        color: key(Glass::COLOR, d.color),
     }
+    .in_range()
 }
 
 /// The persisted interface size in percent (`interfaceScale` holds the
@@ -814,17 +816,19 @@ pub fn write_persisted(path: &Path, name: &str) -> std::io::Result<()> {
     write_key(path, "theme", Value::String(name.to_string()))
 }
 
-/// Set the three Appearance sliders in the app's settings file, keeping
+/// Set the four Appearance sliders in the app's settings file, keeping
 /// every other key.
 pub fn write_glass(path: &Path, glass: Glass) -> std::io::Result<()> {
     // Two decimals: the sliders' step, and no float noise in the file.
-    let rounded = |v: f32| Value::from((f64::from(v.clamp(0., 1.)) * 100.).round() / 100.);
+    let rounded = |v: f32| Value::from((f64::from(v) * 100.).round() / 100.);
+    let glass = glass.in_range();
     write_keys(
         path,
         [
             (Glass::TRANSPARENCY, rounded(glass.transparency)),
             (Glass::BLUR, rounded(glass.blur)),
             (Glass::OPACITY, rounded(glass.opacity)),
+            (Glass::COLOR, rounded(glass.color)),
         ],
     )
 }
@@ -986,7 +990,8 @@ impl Resolved {
 /// glass starts nearly solid.
 pub const DEFAULT_TRANSPARENCY: f32 = if cfg!(target_os = "linux") { 0.15 } else { 0.4 };
 
-/// The Appearance sliders, each 0–1 (shown as 0–100 %).
+/// The Appearance sliders, each from 0 to 1 (shown as 0–100 %) unless it says
+/// otherwise.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Glass {
     /// How much shows through the glass: the chrome (title bar, the gaps
@@ -1000,12 +1005,17 @@ pub struct Glass {
     /// How opaque the areas that always hold text are, from the clearest
     /// the transparency allows (0) to opaque (1).
     pub opacity: f32,
+    /// How much of the theme's color tells the panels apart: 0 tints them
+    /// all alike, 1 gives each zone its own, up to [`Glass::MAX_COLOR`].
+    pub color: f32,
 }
 
 impl Glass {
     pub const TRANSPARENCY: &str = "transparency";
     pub const BLUR: &str = "blur";
     pub const OPACITY: &str = "opacity";
+    pub const COLOR: &str = "panelColor";
+    pub const MAX_COLOR: f32 = 1.5;
 
     /// Out of the box: AA holds at any Opacity (the floor sees to it), so
     /// the default only adds a margin over the bare minimum; the theme's
@@ -1014,7 +1024,17 @@ impl Glass {
         transparency: DEFAULT_TRANSPARENCY,
         blur: 0.,
         opacity: 0.25,
+        color: 1.,
     };
+
+    fn in_range(self) -> Self {
+        Self {
+            transparency: self.transparency.clamp(0., 1.),
+            blur: self.blur.clamp(0., 1.),
+            opacity: self.opacity.clamp(0., 1.),
+            color: self.color.clamp(0., Self::MAX_COLOR),
+        }
+    }
 }
 
 /// The resolved active theme; [`DEFAULT_THEME`] until [`init`] runs.
@@ -1447,16 +1467,17 @@ pub fn select(index: usize, cx: &mut App) {
 /// re-blurring the theme's picture); `persist` writes them to the settings
 /// file (the sliders persist on release, not on every drag).
 pub fn set_glass(glass: Glass, persist: bool, cx: &mut App) {
-    let glass = Glass {
-        transparency: glass.transparency.clamp(0., 1.),
-        blur: glass.blur.clamp(0., 1.),
-        opacity: glass.opacity.clamp(0., 1.),
-    };
+    let glass = glass.in_range();
     let themes = cx.global_mut::<Themes>();
     let before = themes.glass;
     themes.glass = glass;
     // Blur only changes the backdrop, not the palette.
-    if (before.transparency, before.opacity) != (glass.transparency, glass.opacity) {
+    if before
+        != (Glass {
+            blur: before.blur,
+            ..glass
+        })
+    {
         let theme = themes.active_theme().clone();
         install(&theme, glass);
         ui::apply_theme(cx);
@@ -1990,23 +2011,26 @@ mod tests {
             transparency: 0.456_7,
             blur: 0.3,
             opacity: 0.8,
+            color: 1.256,
         };
         write_glass(&path, glass).unwrap();
         write_persisted(&path, "Nord").unwrap();
         assert_eq!(read_persisted(&path).as_deref(), Some("Nord"));
         let read = read_glass(&path);
         assert_eq!(
-            (read.transparency, read.blur, read.opacity),
-            (0.46, 0.3, 0.8)
+            (read.transparency, read.blur, read.opacity, read.color),
+            (0.46, 0.3, 0.8, 1.26)
         );
-        // Out-of-range values clamp; a file from before Blur and Opacity
-        // existed keeps its transparency and takes their defaults.
+        // Out-of-range values clamp; a file from before Blur, Opacity and
+        // Panel color existed keeps its transparency and takes their defaults.
+        std::fs::write(&path, r#"{"panelColor": 7}"#).unwrap();
+        assert_eq!(read_glass(&path).color, Glass::MAX_COLOR);
         std::fs::write(&path, r#"{"transparency": 7}"#).unwrap();
         let read = read_glass(&path);
         assert_eq!(read.transparency, 1.);
         assert_eq!(
-            (read.blur, read.opacity),
-            (Glass::DEFAULT.blur, Glass::DEFAULT.opacity)
+            (read.blur, read.opacity, read.color),
+            (Glass::DEFAULT.blur, Glass::DEFAULT.opacity, 1.)
         );
         assert_eq!(read_glass(&dir.join("missing.json")), Glass::DEFAULT);
         // The interface size shares it too, stored as a factor.
@@ -2035,6 +2059,7 @@ mod tests {
             transparency: 0.5,
             blur: 0.5,
             opacity: 0.5,
+            color: 0.5,
         };
         assert!(write_glass(&path, glass).is_err());
         assert!(write_fonts(&path, &Fonts::default()).is_err());

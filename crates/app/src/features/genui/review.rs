@@ -533,7 +533,7 @@ impl PanelView {
                             .whitespace_normal()
                             .child(summary)
                     }))
-                    .child(div().flex_1().min_h_0().child(diff)),
+                    .child(div().flex_1().min_h_0().bg(ui::diff_bg()).child(diff)),
             )
             .into_any_element()
     }

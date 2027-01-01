@@ -68,18 +68,24 @@ All are argument-less functions in `crate::shared::ui` that return `Hsla`.
 | --- | --- | --- |
 | `fg()` | `fg` | Main text, titles, values. |
 | `muted()` | `muted` | Secondary text, subtitles, header icons, card bodies, loading states. |
-| `faint()` | `faint` | Metadata, hints, icons inside fields, `section_label`, "N more" counters. |
+| `faint()` | `faint` | Metadata, hints, icons inside fields, "N more" counters. `section_label` uses the accent. |
 | `accent()` | `accent` | Interactive things: links, focus, selection, the current session, running jobs. |
 | `petal()` | `accent` (the same color) | The brand: live dot, pixel paw, focused panel, glows, effects. |
 | `petal_active()` | `accent_active` | Stronger variant of `petal`. |
 | `champagne()` | `heading` | Tool card titles, Settings section icons, highlighted code. |
 | `info()` | `info` | Models, tool chips, "running" state. |
 | `success()` / `danger()` / `warning()` | same names | States; also on card borders with `.opacity(0.35)`. |
-| `panel()` | background tinted 4.5 % | Panels, sidebar. |
-| `surface()` | background tinted 9 % | Cards (`card`), keys (`kbd`), secondary buttons. |
-| `surface_hover()` | background tinted 15 % (22 % on dark themes, `raised` lifted 8 % toward `fg` on OLED) | Hover on rows and collapsible headers; active row in menus. |
-| `raised()` | `raised` | User messages, selected row, active option of `segmented`. |
-| `well()` | barely tinted background | Sunken: code, outputs, text fields, `segmented` frame. |
+| `panel()` | background tinted 7.5 % or more, until the ground stands off it (light: 60 % white) | The panes in the middle, and any panel without a side. |
+| `leading()` | background leaned 16 % toward `accent` (light: 10 %) | The panel at the window's leading side: the sidebar, Database's explorer. |
+| `trailing()` | background leaned 13 % toward the theme's second color (light: 11 %) | The panel at the trailing side: the files. |
+| `top_bar()` | background leaned 20 % toward `accent` (light: 24 %) | The title bar, over the ground. |
+| `header()` | background leaned 13 % toward `accent`, alpha 0.75 | A panel's head or tab strip, over the panel (round its top corners: GPUI clips to rectangles). |
+| `selected()` | background leaned up to 36 % toward `accent` (light: 24 %) | The row or tab chosen in a list. |
+| `status_bar()` | background leaned 24 % toward `accent` (light: 20 %) | The bar at a panel's foot. Database's takes its connection's color when it has one. |
+| `surface()` | background tinted 13 % (light: 9 %) | Cards (`card`), keys (`kbd`), secondary buttons. |
+| `surface_hover()` | background leaned 24 % toward `accent` (light: 17 %) | Hover on rows and collapsible headers; active row in menus. |
+| `raised()` | `raised` | User messages, the current workspace, active option of `segmented`. |
+| `well()` | background 25 % darker (light: leaned 5 % toward `fg`) | Sunken: code, outputs, text fields, `segmented` frame. |
 | `border()` | background tinted 20 %, alpha 0.69 (dark) / 0.8 (light) | Card borders and thin lines in screens. |
 | `border_strong()` | `border`, opaque | Keys, frame of screens and islands, vertical separators. |
 | `input()` | `border`, nudged to 3:1 | Text fields (`ui::field`, the Kit's `Input` border). |
@@ -87,13 +93,23 @@ All are argument-less functions in `crate::shared::ui` that return `Hsla`.
 | `popover_bg()` | background tinted 6.5 %, opaque | Islands, menus, floating cards. |
 | `backdrop()` | black, alpha 0.44 (dark) / 0.25 (light) | Veil behind screens (`scrim`) and shadow color of `island`. |
 
-"Tinted" is `mix(bg, mix(fg, accent, 0.6), amount)`: the background leaned toward the text with a touch of the accent. `Palette` also has fields without a public function (`window_bg`, `accent_deep`, `on_accent`, `danger_hover`, `danger_active`, `selection`, `scrollbar_hover`) that only `apply_theme` uses.
+"Tinted" is `mix(bg, mix(fg, accent, 0.6), amount)`: the background leaned toward the text with a touch of the accent; "leaned toward" a color is `mix(bg, color, amount)`. The amounts are those at 100 % [Panel color](#panel-color). `Palette` also has fields without a public function (`window_bg`, `scene_ground`, `section`, `accent_deep`, `on_accent`, `danger_hover`, `danger_active`, `selection`, `scrollbar_hover`) that only `apply_theme` uses.
+
+### Panel color
+
+Each zone of a window has its own color, so panels are told apart without lines: the top bar and the leading side take the accent, the trailing side the theme's second color (`ui::second_color`: its `info` or, in the many themes whose `info` is the accent, the terminal's cyan), the middle stays neutral, and the ground between them is dark (light themes: leaned toward the accent). In every built-in theme the ground stands off each pane by at least 1.2:1 (`ui::tests::the_ground_stands_off_every_pane`): where the theme's background is too near black for that, the panes lean further. Over a scene or a picture the ground is a layer of its own (`scene_ground`, drawn by `backdrop::layer`), as solid as `window_bg`, and there what is behind also counts.
+
+**Panel color** (`Glass::color`, key `panelColor`, default 1, up to `Glass::MAX_COLOR` = 1.5) is how far each zone goes from the one neutral tint all had (0 %: panels tinted 4.5 %, cards 9 %, no top bar, head or scene ground; `ui/plain.tsv` holds those bytes for every theme) to its own color (100 %), or past it.
+
+While the top bar has a color, the panels stand off it by the gap between panels (`ROW_GAP`, 6 px; `workspace::render::bar_gap`); at 0 % they start right below it.
+
+Choose the token by where the panel is drawn, not by what it holds; a panel that can be at either side asks for the one it is at.
 
 ### Transparency, Blur and Opacity
 
-Configuration › Appearance › Theme has three sliders, 0–100 % each, saved as `transparency`, `blur` and `opacity` (0–1) in the app's `settings.json` (`themes::Glass`, `read_glass`/`write_glass`; a missing key takes its default, so an older file keeps its transparency). Dragging applies live; the file is written on release.
+Configuration › Appearance › Theme has these three sliders, 0–100 % each, beside Panel color, saved as `transparency`, `blur` and `opacity` (0–1) in the app's `settings.json` (`themes::Glass`, `read_glass`/`write_glass`; a missing key takes its default, so an older file keeps its transparency). Dragging applies live; the file is written on release.
 
-- **Transparency** (default `DEFAULT_TRANSPARENCY = 0.6`, or `0.15` on Linux, where the compositor usually doesn't blur behind the window and a sharp desktop would show through): how much the desktop or the theme's backdrop shows through. `Palette::new(theme, glass)` fades each glass role from a solid alpha toward a floor (`fade(solid, floor)`): `window_bg` 0.9 → 0.3, `panel` 0.93 → 0.16, `surface` 0.94 → 0.4, `surface_hover` 0.96 → 0.55 (0.65 on dark themes), `well` 0.92 → 0.45. The chrome (the window's ground: title bar, the gaps between panes) follows it fully. Above 80 %, the extreme stretch trades contrast for clearer glass: it ramps the window and text-area alphas down to 20 % of what they'd otherwise be, before Opacity. `popover_bg` and `screen_bg` do not change.
+- **Transparency** (default `DEFAULT_TRANSPARENCY = 0.6`, or `0.15` on Linux, where the compositor usually doesn't blur behind the window and a sharp desktop would show through): how much the desktop or the theme's backdrop shows through. `Palette::new(theme, glass)` fades each glass role from a solid alpha toward a floor (`fade(solid, floor)`): `window_bg` 0.9 → 0.3, `panel` 0.93 → 0.16, `surface` 0.94 → 0.4, `surface_hover` 0.96 → 0.55 (0.65 on dark themes), `selected` as `raised` 0.96 → 0.7, `status_bar` as `surface`, `well` 0.92 → 0.45. At 100 % Panel color a zone keeps more of its own: `window_bg` and `scene_ground` 0.95 → 0.45, `leading`, `trailing` and `top_bar` 0.97 → 0.6, so a scene shows mostly through the middle. The chrome (the window's ground: title bar, the gaps between panes) follows it fully. Above 80 %, the extreme stretch trades contrast for clearer glass: it ramps the window and text-area alphas down to 20 % of what they'd otherwise be, before Opacity. `popover_bg` and `screen_bg` do not change.
 - **Opacity** (default 0.2): how solid the **text areas** are — `panel` (panes, sidebars, the conversation, terminals), and on it `surface` (composer, cards), `surface_hover`, `raised` (selected rows, user messages) and `well` (code, diffs, the editor). Each starts from the transparency's fade, held at its **AA floor** (below) up to 80 % Transparency and relaxed beyond. Opacity takes the resulting `low` alpha toward opaque: `alpha = low + (1 − low) × opacity`.
 - **Blur** (default 0): softens the theme's own backdrop, not the desktop (the window keeps GPUI's `Blurred` background as it was; no private APIs). A picture is blurred for real (`backdrop::blurred_picture`): GPUI has no blur shader, so the decoded frames are shrunk and blurred once on a background thread (`gentle_core::glass::PictureBlur`: sigma up to 2 % of the picture's longer side, at least half size so a GIF's blurred copy adds at most a quarter of its frames' memory; in 5 % steps, `blur_percent`), drawn instead of the sharp picture once ready, and dropped from the atlas (`drop_image`) when the strength or the theme changes. Picture effects work on the same blurred picture. An animated scene is redrawn every frame, so it is faded toward the theme's background instead (`scene_fade`, up to 50 %): no per-frame CPU blur. Themes without a picture or scene have nothing to blur; the slider is disabled with a note.
 
@@ -111,12 +127,12 @@ Through 80 % Transparency (`ui::SAFE_TRANSPARENCY`), glass text areas target **W
 
 Two corrections in `Palette::new`, in this order:
 
-1. **Ink**: each color above is nudged toward white or black, whichever gets there with less, by the least amount, until it meets its target on every backing text sits on (`popover`, `screen`, and `panel`, `surface`, `surface_hover`, `raised`, `well` at `INK_COVERAGE = 0.92` over black and white). Colors that already read are untouched, so most themes keep their own `fg`; dim `muted`/`faint` picks are what usually move. 0.92 is a balance: lower keeps more glass but recolors more (at 0.85 Solarized's blue and Gruvbox's orange turned pale), 1 only fixes colors that fail on the theme's own background but leaves panes nearly opaque.
+1. **Ink**: each color above is nudged toward white or black, whichever gets there with less, by the least amount, until it meets its target on every backing text sits on (`popover`, `screen`, and `panel`, `leading`, `trailing`, `surface`, `surface_hover`, `raised`, `well` at `INK_COVERAGE = 0.92` over black and white; `top_bar`, `header`, `status_bar` and `selected`, which are small and can be solid, as they are). `selected` gives way before the ink does: it takes the most accent, from 36 % down to 28 % (light: 24 to 18), on which the text already reads. Colors that already read are untouched, so most themes keep their own `fg`; dim `muted`/`faint` picks are what usually move. 0.92 is a balance: lower keeps more glass but recolors more (at 0.85 Solarized's blue and Gruvbox's orange turned pale), 1 only fixes colors that fail on the theme's own background but leaves panes nearly opaque.
 2. **Floor**: `min_alpha` finds the least alpha that keeps all of those colors at their targets. With a sky and no picture, it checks the theme's sky stops plus its background color, so scenes can show through clearer panes. Pictures and backdrops without a sky fall back to black and white, as does the desktop under `window_bg`. Cards and wells account for the `panel` beneath them.
 
-The chrome (title bar, gaps) follows Transparency without a contrast floor. `ui::tests::every_builtin_theme_meets_aa_over_its_backings_in_the_safe_range` checks every built-in theme at the defaults, at 0 %, and at the 80 % safe limit.
+The gaps follow Transparency without a contrast floor; the title bar has one once it has its color (100 % Panel color). `ui::tests::every_builtin_theme_meets_aa_over_its_backings_in_the_safe_range` checks every built-in theme, on each zone, at the defaults, at 0 %, and at the 80 % safe limit, with Panel color at 0, 100 and 150 %.
 
-**OLED themes** (`Theme::oled`, today only *OLED Black*) ignore transparency and opacity: `window_bg`, `panel`, `well` and `screen` are opaque `#000000` so an OLED panel turns those pixels off, and cards, menus and user messages are opaque layers just above black. Don't add tints or glows that would light large areas in that theme.
+**OLED themes** (`Theme::oled`, today only *OLED Black*) ignore transparency and opacity: `window_bg`, `panel`, `well` and `screen` are opaque `#000000` so an OLED panel turns those pixels off, and cards, menus and user messages are opaque layers just above black. Don't add tints or glows that would light large areas in that theme. In every theme on true black (`bg` `#000000`: *OLED Tokyo Night* and *Neural Horizon* too) the panes, wells and ground are black, and Panel color shows only in the top bar, heads, chosen rows and status bar; the scene, if any, keeps the gaps.
 
 **Solid themes** (`Theme::solid`, set with `"solid": true` in the theme file — today *Studio*, *Studio Light*, *Clay* and *Clay Light*) ignore Transparency and Opacity the same way, but in the theme's own colors: every glass role (`window_bg`, `panel`, `well`, `screen`, cards, user messages, borders) renders opaque, so the whole palette is the same whatever the sliders say. The floating layers (`popover_bg`, `screen_bg`) are unchanged; text colors still get the AA nudge, against the opaque backings.
 
@@ -129,7 +145,7 @@ The chrome (title bar, gaps) follows Transparency without a contrast floor. `ui:
 | `primary`, `button_primary`, `ring`, `link`, `progress_bar`, `slider_bar` | `accent` (hover: `accent_active`; text: `on_accent`) |
 | `button`, `secondary`, `muted` | `surface` (hover `surface_hover`, active `raised`) |
 | `danger`, `button_danger` | `danger` |
-| `list_hover` / `list_active` / `tab_active` | `surface_hover` / `raised` / `raised` |
+| `list_hover` / `list_active` / `tab_active` | `surface_hover` / `selected` / `selected` |
 | `popover` | `popover_bg` |
 | `input`, `window_border`, `scrollbar_thumb` | `border_strong` |
 | `title_bar`, `title_bar_border`, `tab_bar`, `tab`, `list`, `scrollbar` | transparent |

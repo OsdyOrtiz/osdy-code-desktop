@@ -72,7 +72,8 @@ impl Render for DatabaseWindow {
         let column = act(|screen, _, cx| screen.toggle_column(cx));
         v_flex()
             .size_full()
-            .bg(ui::popover_bg())
+            // The panels' ground, on a window that is never glass.
+            .bg(ui::popover_bg().blend(crate::shared::themes::palette(|p| p.scene_ground)))
             .text_color(ui::fg())
             // What the workspace gives to the screen while it shows there.
             .on_action(move |_: &NewTab, window, cx| new(window, cx))
@@ -86,7 +87,7 @@ impl Render for DatabaseWindow {
                     TitleBar::new()
                         .on_close_window(|_, window, cx| Self::close(window, cx))
                         .h(rems(render::TITLE_BAR_HEIGHT / 16.))
-                        .bg(gpui_kit::transparent_black())
+                        .bg(ui::top_bar())
                         .child(
                             h_flex()
                                 .flex_1()
@@ -126,6 +127,7 @@ impl Render for DatabaseWindow {
                     .flex_1()
                     .min_h_0()
                     .px_1p5()
+                    .pt(rems(render::bar_gap() / 16.))
                     .pb_1p5()
                     .child(self.screen.clone()),
             )

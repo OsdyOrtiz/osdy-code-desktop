@@ -244,7 +244,7 @@ impl SettingsView {
 
     /// Tern-style theme grid: a card per theme drawn in its own colors;
     /// clicking applies it to every window and remembers it. Above it, the
-    /// Transparency, Blur and Opacity sliders set the glass and a stepper
+    /// Transparency, Blur, Opacity and Panel color sliders set the glass and a stepper
     /// sets the interface size.
     pub(super) fn theme_section(&self, cx: &mut Context<Self>) -> Div {
         let state = cx.global::<themes::Themes>();
@@ -290,6 +290,13 @@ impl SettingsView {
                 &self.glass.opacity,
                 glass.opacity,
                 t("How solid the areas with text are. Up to 80% transparency, text always stays readable (WCAG AA)."),
+                true,
+            ))
+            .child(glass_row(
+                t("Panel color"),
+                &self.glass.color,
+                glass.color,
+                t("How much of the theme's color tells the panels apart. At 0% they all share one tint."),
                 true,
             ))
             .child(interface_size_row(size))
@@ -478,40 +485,45 @@ impl SettingsView {
     }
 }
 
-/// The Appearance sliders, 0–100 % each (`themes::Glass`).
+/// The Appearance sliders (`themes::Glass`).
 pub(super) struct GlassSliders {
     transparency: Entity<SliderState>,
     blur: Entity<SliderState>,
     opacity: Entity<SliderState>,
-    _changes: [Subscription; 3],
+    color: Entity<SliderState>,
+    _changes: [Subscription; 4],
 }
 
 impl GlassSliders {
     pub(super) fn new(cx: &mut Context<SettingsView>) -> Self {
         let glass = cx.global::<themes::Themes>().glass;
-        let (transparency, a) = glass_slider(glass.transparency, |g, v| g.transparency = v, cx);
-        let (blur, b) = glass_slider(glass.blur, |g, v| g.blur = v, cx);
-        let (opacity, c) = glass_slider(glass.opacity, |g, v| g.opacity = v, cx);
+        let (transparency, a) = glass_slider(glass.transparency, 1., |g, v| g.transparency = v, cx);
+        let (blur, b) = glass_slider(glass.blur, 1., |g, v| g.blur = v, cx);
+        let (opacity, c) = glass_slider(glass.opacity, 1., |g, v| g.opacity = v, cx);
+        let most = themes::Glass::MAX_COLOR;
+        let (color, d) = glass_slider(glass.color, most, |g, v| g.color = v, cx);
         Self {
             transparency,
             blur,
             opacity,
-            _changes: [a, b, c],
+            color,
+            _changes: [a, b, c, d],
         }
     }
 }
 
-/// One Appearance slider at `value` (0–1), setting its part of the glass
+/// One Appearance slider at `value` (0 to `most`), setting its part of the glass
 /// with `set`. Dragging applies live; the file is written once, on release.
 fn glass_slider(
     value: f32,
+    most: f32,
     set: fn(&mut themes::Glass, f32),
     cx: &mut Context<SettingsView>,
 ) -> (Entity<SliderState>, Subscription) {
     let slider = cx.new(|_| {
         SliderState::new()
             .min(0.)
-            .max(100.)
+            .max(most * 100.)
             .step(1.)
             .default_value((value * 100.).round())
     });
@@ -527,7 +539,7 @@ fn glass_slider(
     (slider, subscription)
 }
 
-/// A labelled 0–100 % slider with a line saying what it does.
+/// A labelled slider in percent with a line saying what it does.
 fn glass_row(
     label: &'static str,
     slider: &Entity<SliderState>,

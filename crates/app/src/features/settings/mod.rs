@@ -83,7 +83,7 @@ pub struct SettingsView {
     _load: Task<()>,
     /// Shared task for package, Gentle Shell and Pi commands.
     _job: Task<()>,
-    /// The Appearance sliders: transparency, blur, opacity.
+    /// The Appearance sliders: transparency, blur, opacity, panel color.
     glass: theme::GlassSliders,
     typing_preview: Entity<typing_preview::TypingPreview>,
     /// Pending background-helper policy command and its feedback.

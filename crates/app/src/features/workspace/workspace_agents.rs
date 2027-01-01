@@ -239,7 +239,7 @@ impl WorkspaceAgentsView {
             let id = format!("workspace-agent-row-{}-{}", target.0, target.1);
             row.debug_selector(move || id)
                 .cursor_pointer()
-                .when(is_selected, |d| d.bg(ui::raised()))
+                .when(is_selected, |d| d.bg(ui::selected()))
                 .when(!is_selected, |d| d.hover(|d| d.bg(ui::surface_hover())))
                 .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
                     this.selected = Some(target.clone());
@@ -298,7 +298,7 @@ impl WorkspaceAgentsView {
                             .gap_2()
                             .rounded_md()
                             .cursor_pointer()
-                            .when(selected, |row| row.bg(ui::raised()))
+                            .when(selected, |row| row.bg(ui::selected()))
                             .hover(|row| row.bg(ui::surface_hover()))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.selected = Some(target.clone());

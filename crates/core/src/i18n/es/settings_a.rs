@@ -439,6 +439,10 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
         "How solid the areas with text are. Up to 80% transparency, text always stays readable (WCAG AA)." => {
             "Qué tan opacas son las zonas con texto. Hasta el 80 % de transparencia, el texto siempre se puede leer (WCAG AA)."
         }
+        "Panel color" => "Color de paneles",
+        "How much of the theme's color tells the panels apart. At 0% they all share one tint." => {
+            "Cuánto color del tema distingue los paneles. Con 0 %, todos comparten el mismo tono."
+        }
         "Fonts" => "Fuentes",
         "Scene motion" => "Movimiento de las escenas",
         "Typing paws & notes" => "Huellas y notas al escribir",

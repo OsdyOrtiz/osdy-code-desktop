@@ -255,7 +255,7 @@ impl DatabaseView {
             .rounded_b_xl()
             .overflow_hidden()
             .text_size(rems(11. / 16.))
-            .bg(surface.unwrap_or_else(ui::surface))
+            .bg(surface.unwrap_or_else(ui::status_bar))
             .text_color(ink(ui::muted()))
             .child(left)
             .map(|bar| match fit.one_line {

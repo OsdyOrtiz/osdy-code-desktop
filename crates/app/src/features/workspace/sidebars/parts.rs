@@ -206,7 +206,7 @@ impl Workspace {
             // Every row keeps the ring's width so none shifts when selected.
             .border_1()
             .border_color(gpui_kit::transparent_black())
-            .when(tab.shown || selected, |d| d.bg(ui::raised()))
+            .when(tab.shown || selected, |d| d.bg(ui::selected()))
             .when(selected, |d| d.border_color(ui::petal().opacity(0.45)))
             .when(!tab.shown && !selected, |d| {
                 d.hover(|s| s.bg(ui::surface_hover()))
@@ -334,7 +334,7 @@ impl Workspace {
                     .gap_1p5()
                     .rounded_md()
                     .cursor_pointer()
-                    .when(selected, |d| d.bg(ui::raised()))
+                    .when(selected, |d| d.bg(ui::selected()))
                     .hover(|d| d.bg(ui::surface_hover()))
                     .child(Icon::new(kind.icon()).small().text_color(color))
                     .child(

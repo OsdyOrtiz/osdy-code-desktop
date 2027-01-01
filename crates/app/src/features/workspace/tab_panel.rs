@@ -2186,6 +2186,22 @@ pub(super) mod tests {
     }
 
     #[gpui::test]
+    fn the_panels_and_their_grips_stand_off_a_colored_title_bar(cx: &mut TestAppContext) {
+        let (workspace, cx, _, second) = rendered_split(cx);
+        let gap = gpui_kit::px(super::super::render::bar_gap());
+        for layout in [TabLayout::Horizontal, TabLayout::Vertical] {
+            workspace.update(cx, |ws, cx| ws.set_tab_layout(layout, cx));
+            cx.run_until_parked();
+            let bar = cx.debug_bounds("title-bar").unwrap();
+            let body = cx.debug_bounds("sidebar-adjacent-body").unwrap();
+            assert_eq!(body.top() - bar.bottom(), gap);
+            let close = Box::leak(format!("pane-close-{second}").into_boxed_str());
+            let close = cx.debug_bounds(close).unwrap();
+            assert!(gap == gpui_kit::px(0.) || close.top() >= bar.bottom());
+        }
+    }
+
+    #[gpui::test]
     fn pane_close_button_closes_only_its_pane(cx: &mut TestAppContext) {
         let (workspace, cx, first, second) = rendered_split(cx);
         let button = cx

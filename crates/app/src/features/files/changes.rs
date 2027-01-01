@@ -641,7 +641,7 @@ impl ChangesView {
                 .justify_center()
                 .rounded_md()
                 .cursor_pointer()
-                .when(active, |d| d.bg(ui::raised()))
+                .when(active, |d| d.bg(ui::selected()))
                 .when(!active, |d| d.hover(|s| s.bg(ui::surface_hover())))
                 .child(Icon::new(icon).xsmall().text_color(if active {
                     ui::fg()
@@ -952,7 +952,7 @@ impl ChangesView {
             .gap_2()
             .rounded_md()
             .cursor_pointer()
-            .when(selected, |d| d.bg(ui::raised()))
+            .when(selected, |d| d.bg(ui::selected()))
             .when(!selected, |d| d.hover(|s| s.bg(ui::surface_hover())))
             .child(check)
             .child(status_badge(badge))

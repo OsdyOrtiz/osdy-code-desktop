@@ -91,7 +91,7 @@ fn shell(id: SharedString, depth: usize, selected: bool) -> Stateful<Div> {
         .gap_1p5()
         .rounded_md()
         .text_size(rems(13. / 16.))
-        .when(selected, |d| d.bg(ui::raised()))
+        .when(selected, |d| d.bg(ui::selected()))
         .when(!selected, |d| d.hover(|s| s.bg(ui::surface_hover())))
 }
 
@@ -165,6 +165,7 @@ impl DatabaseView {
     /// The server, and its objects while there is a connection.
     fn render_column(&self, cx: &mut Context<Self>) -> Div {
         panel()
+            .bg(ui::leading())
             .debug_selector(|| "database-explorer".into())
             .flex_none()
             .flex()

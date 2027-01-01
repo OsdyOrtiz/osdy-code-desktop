@@ -1435,6 +1435,7 @@ impl Render for FileView {
                 // unwrapped, the widest line sets both columns and pushes
                 // the new side out of view.
                 .soft_wrap(self.diff_wraps())
+                .bg(ui::diff_bg())
                 .size_full()
                 .into_any_element(),
             Body::Notice {
@@ -1493,7 +1494,13 @@ impl Render for FileView {
             .on_action(cx.listener(Self::save))
             .size_full()
             .min_h_0()
-            .child(self.render_header(window, cx))
+            .child(
+                div()
+                    .flex_none()
+                    .rounded_t_xl()
+                    .bg(ui::header())
+                    .child(self.render_header(window, cx)),
+            )
             .when_some(banner, |d, banner| {
                 d.child(ui::appear("file-view-banner", banner))
             })
