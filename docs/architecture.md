@@ -287,6 +287,7 @@ database/
 ├── chart.rs                           # the grid's rows as a chart: what is drawn of them; chart/ has the layout (plot.rs) and the controls (view.rs)
 ├── plan.rs                            # a query's execution plan: its states; plan/ has the diagram, the tab and its sentences
 ├── diagram.rs, design.rs              # tabs beside the queries that aren't one
+├── properties.rs, activity.rs         # two more: a database's page, and the server's sessions; cutting one is in activity/cut.rs
 ├── library.rs                         # history and favorites
 ├── memory_project.rs                  # the connection form's choice of a project whose memory the assistant reads
 ├── agent/                             # the assistant: desk (answers), memory (its notes), shares, mailbox, gentle-database.ts
@@ -302,6 +303,10 @@ The plot is a list of shapes, painted in the window (`paint`) or written as SVG 
 **The results pane** can be hidden, in each query (`Query::results_hidden`), which leaves its height to the editor. What needs it to be seen shows it again: a run, a plan, an error and a question about changes to rows that would be lost.
 
 **Two ways of running.** A query's script is the person's: it runs on the query's connection and goes on after an error, as in Management Studio. A form's script is the app's: it runs on a connection of the form's own and stops at the first error.
+
+**The server's activity** (`activity.rs`) asks one thing at a time on a connection of its own, in `master`. Drawing is what makes it ask: a timer only marks the page as due, and an element of the page, which runs only when the page is drawn, looks if it is. So a page behind another tab, server or workspace asks nothing and no list of ways of being hidden has to be kept. The next look waits 5 s after an answer, twice as long (up to a minute) after each one that failed or took more than 2 s, and none starts while the question before cutting is open. That question keeps the session as it was on the page: a look that ends meanwhile can't put another in its place, and the script (`Session::kill_script`) checks the login time again on the server. What was cut is asked about every 2 s until it is gone, also while the page is paused.
+
+**A database's page** (`properties.rs`) asks its parts one by one on a short connection in `master`, and each has its own state (`Slot`): one that fails, or isn't allowed (`Part`), takes only its place. A form that changed the server marks the pages as due, and each is read again when it is seen.
 
 **Execution plans** are asked on the query's own connection, the estimated ones too: only there do its temporary tables, its `SET` options and its current database exist, and a second connection would wait for what an open transaction of the first one blocks. The price is a session that could be left planning, so the driver (`ask_for_plans`, `stop_plans`) doesn't trust the switch:
 

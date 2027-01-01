@@ -434,11 +434,12 @@ enum Choice {
     Search,
     Copy,
     Refresh,
+    Properties,
 }
 
 /// A database's menu, by groups. What it doesn't take as it is now isn't
 /// there, which may leave a group empty.
-fn choices(node: &Node, system: bool) -> [Vec<Choice>; 6] {
+fn choices(node: &Node, system: bool) -> [Vec<Choice>; 7] {
     use Choice::*;
     let open = node.use_script().is_some();
     let mut first = vec![Open("New database…", Form::CreateDatabase)];
@@ -461,7 +462,15 @@ fn choices(node: &Node, system: bool) -> [Vec<Choice>; 6] {
     } else {
         vec![]
     };
-    [first, vec![Tasks], look, people, vec![Copy], vec![Refresh]]
+    [
+        first,
+        vec![Tasks],
+        look,
+        people,
+        vec![Copy],
+        vec![Refresh],
+        vec![Properties],
+    ]
 }
 
 /// The "Tasks" of a database, by groups, and whether it takes each as it is
@@ -638,6 +647,7 @@ impl DatabaseView {
 
     /// A form changed the server: read the open folders again.
     pub(super) fn explorer_changed(&mut self, cx: &mut Context<Self>) {
+        self.properties_changed(cx);
         self.refresh_explorer(None, cx);
     }
 
@@ -744,8 +754,21 @@ impl DatabaseView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.reveal_object(database, Kind::Table, schema, name, window, cx);
+    }
+
+    /// The same, to a table or a view.
+    pub(super) fn reveal_object(
+        &mut self,
+        database: String,
+        kind: Kind,
+        schema: String,
+        name: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let object = Object {
-            kind: Kind::Table,
+            kind,
             schema,
             name,
             parent: None,

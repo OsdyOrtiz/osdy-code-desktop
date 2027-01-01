@@ -44,6 +44,10 @@ impl Backup {
             can_compress: true,
         }
     }
+
+    pub(super) fn of(self, kind: BackupKind) -> Self {
+        Self { kind, ..self }
+    }
 }
 
 impl Page for Backup {

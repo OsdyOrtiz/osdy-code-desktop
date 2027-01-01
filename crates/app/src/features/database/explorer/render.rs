@@ -267,6 +267,7 @@ impl DatabaseView {
             .py_2()
             .child(filter)
             .child(self.render_search_button(cx))
+            .child(self.render_activity_button(cx))
             .child(refresh)
     }
 
@@ -638,6 +639,12 @@ fn database_menu(
                 }
                 Choice::Copy => menu.item(item("Copy name", copy_name(node))),
                 Choice::Refresh => menu.item(item("Refresh", refresh(entry)).disabled(unread)),
+                Choice::Properties => {
+                    let act: Act = Box::new(move |this, window, cx| {
+                        this.open_properties(database.clone(), window, cx);
+                    });
+                    menu.item(item("Properties…", act))
+                }
             };
         }
     }

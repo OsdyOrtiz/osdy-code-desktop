@@ -692,6 +692,7 @@ fn a_databases_menu_is_in_groups_and_hides_what_does_not_apply() {
         ],
         vec![Copy],
         vec![Refresh],
+        vec![Properties],
     ];
     assert_eq!(found, expected);
     // Nothing of a system database is written to from here.
@@ -702,6 +703,7 @@ fn a_databases_menu_is_in_groups_and_hides_what_does_not_apply() {
         vec![],
         vec![Copy],
         vec![Refresh],
+        vec![Properties],
     ];
     assert_eq!(choices(&database("master", "ONLINE", "1"), true), expected);
     for (state, open) in [("OFFLINE", "0"), ("RESTORING", "0"), ("ONLINE", "0")] {
@@ -712,6 +714,7 @@ fn a_databases_menu_is_in_groups_and_hides_what_does_not_apply() {
             vec![],
             vec![Copy],
             vec![Refresh],
+            vec![Properties],
         ];
         let found = choices(&database("vieja", state, open), false);
         assert_eq!(found, expected, "{state}");
@@ -814,7 +817,7 @@ fn a_databases_refresh_reads_its_state_and_what_is_open_in_it(cx: &mut TestAppCo
     click(cx, "database-node-Views");
     dialed.answer(cx, "sys.views", &[]);
     click(cx, "database-node-Views");
-    // The last one.
+    // The one before the last.
     pick(cx, "database-node-ventas", 11);
     dialed.answer(cx, "sys.databases", DATABASES);
     dialed.answer(cx, "sys.tables", &[&["dbo", "nueva"]]);

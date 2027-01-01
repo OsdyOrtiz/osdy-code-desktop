@@ -1120,8 +1120,10 @@ fn problem(error: &Error) -> Problem {
 mod tests {
     use std::panic::resume_unwind;
 
+    use gentle_core::sql::activity::{self, Blocker, Cut, Refused};
     use gentle_core::sql::batches::split;
     use gentle_core::sql::plan::Plan;
+    use gentle_core::sql::properties::{self, FileKind, Issue, Part};
     use gentle_core::sql::scripts::{
         Attach, AttachTrouble, Detach, SetState, attach_trouble, attached_files_query,
         database_files_query, file_exists_query, folder_query, folder_way, instance_query,
@@ -2502,5 +2504,187 @@ IF EXISTS (SELECT 1 FROM sys.databases WHERE name = {text} AND user_access_desc 
             assert_eq!(state(&driver, &name), OPEN);
             assert_eq!(files(), before);
         });
+    }
+
+    /// A small table that two connections fight for, gone with it.
+    struct Fought {
+        database: String,
+    }
+
+    impl Fought {
+        const NAME: &str = "osdy_activity";
+
+        fn run(&self, script: &str) {
+            let (driver, events, _) = real(&self.database);
+            driver.run(split(script), OnError::Stop);
+            let (seen, finished) = until_finished(&events);
+            assert!(!finished.failed, "{:?}", errors(&seen));
+        }
+
+        /// Fails if there is one already, which isn't this test's.
+        fn make(database: &str) -> Self {
+            let this = Self {
+                database: database.to_owned(),
+            };
+            let name = Self::NAME;
+            let fields = "(id int PRIMARY KEY, n int)";
+            let script =
+                format!("CREATE TABLE dbo.{name} {fields};\nGO\nINSERT dbo.{name} VALUES (1, 1);");
+            let made = std::mem::ManuallyDrop::new(this);
+            made.run(&script);
+            std::mem::ManuallyDrop::into_inner(made)
+        }
+    }
+
+    impl Drop for Fought {
+        fn drop(&mut self) {
+            let drop = format!("DROP TABLE dbo.{};", Self::NAME);
+            let dropped = catch_unwind(AssertUnwindSafe(|| self.run(&drop)));
+            if dropped.is_err() {
+                eprintln!("and its table is still there: {drop}");
+            }
+        }
+    }
+
+    /// What a database's page and the server's activity ask, on the database
+    /// named by `OSDY_SQL_DISPOSABLE` and under the conditions of
+    /// `real_detach`. Two connections of its own block each other in a table it
+    /// makes there, and the script of the app cuts one of them and nobody else;
+    /// then the database is offline for a moment. Its login has to see
+    /// everyone's sessions: `… cargo test -p gentle-shell-gpui real_pages --
+    /// --ignored --nocapture`.
+    #[test]
+    #[ignore = "needs a SQL Server with a database to take offline"]
+    fn real_pages() {
+        let name = var("OSDY_SQL_DISPOSABLE");
+        let set_state = |offline| {
+            let state = SetState {
+                database: name.clone(),
+                offline,
+                close_connections: offline,
+            };
+            // Refuses a system database, before anything is sent.
+            state.script().unwrap()
+        };
+        let (take_offline, bring_online) = (set_state(true), set_state(false));
+        let disposable = Disposable::read(name.clone());
+        disposable.lend(|| {
+            let (driver, events, _) = real("master");
+            let query = |sql: String| driver.query(sql).recv_blocking().unwrap().unwrap();
+            let facts = || {
+                let facts = properties::parse_facts(&query(properties::facts_query(&name)));
+                facts.expect("its facts")
+            };
+            let space = || match properties::parse_space(&query(properties::space_query(&name))) {
+                Part::Known(space) => space,
+                other => panic!("{other:?}"),
+            };
+            let tables = || properties::parse_tables(&query(properties::tables_query(&name)));
+            let backups = || properties::parse_backups(&query(properties::backups_query(&name)));
+
+            let about = facts();
+            assert_eq!((about.name.as_str(), about.open), (name.as_str(), true));
+            assert_eq!(about.state, properties::State::Online);
+            let files = space().files;
+            assert!(files.iter().any(|file| file.kind == FileKind::Log));
+            assert!(files.iter().all(|file| file.used.is_some()));
+            assert!(!matches!(backups(), Part::Unknown | Part::Closed));
+            let Part::Known(found) = tables() else {
+                panic!("its tables");
+            };
+            let named: u64 = found.largest.iter().map(|table| table.total).sum();
+            assert_eq!(named + found.other_tables() + found.system(), found.used);
+
+            fight(&name, &query);
+
+            let run = |script: &str| {
+                driver.run(split(script), OnError::Stop);
+                let (seen, finished) = until_finished(&events);
+                assert!(!finished.failed, "{:?}", errors(&seen));
+            };
+            run(&take_offline);
+            let about = facts();
+            assert_eq!(about.state, properties::State::Offline);
+            assert!(!about.open);
+            let (files, copies) = (space(), backups());
+            assert!(files.files.iter().all(|file| file.used.is_none()));
+            assert!(!matches!(copies, Part::Unknown | Part::Closed));
+            assert_eq!(tables(), Part::Closed);
+            let issues = properties::issues(&about, &Part::Known(files), &copies);
+            assert_eq!(issues, [Issue::NotOnline(properties::State::Offline)]);
+            run(&bring_online);
+            assert_eq!(facts().state, properties::State::Online);
+        });
+    }
+
+    /// Someone blocks someone in `database`, and is cut off. `query` is the
+    /// page's connection.
+    fn fight(database: &str, query: &dyn Fn(String) -> ResultSet) {
+        let _table = Fought::make(database);
+        let (holder, holder_events, holds) = real(database);
+        let (waiter, waiter_events, waits) = real(database);
+        let (other, _other_events, _) = real(database);
+        let table = Fought::NAME;
+        let update = |to: u32| format!("UPDATE dbo.{table} SET n = {to} WHERE id = 1;");
+        holder.run(split(&format!("BEGIN TRAN;\n{}", update(2))), OnError::Stop);
+        let (seen, held) = until_finished(&holder_events);
+        assert!(held.open_transaction, "{:?}", errors(&seen));
+        waiter.run(split(&update(3)), OnError::Stop);
+
+        // For what the server takes to tell it or to do it.
+        let until = |done: &mut dyn FnMut() -> bool| {
+            let started = Instant::now();
+            while !done() {
+                assert!(started.elapsed() < Duration::from_secs(30), "it took long");
+                std::thread::sleep(Duration::from_millis(250));
+            }
+        };
+        let mut found = activity::Activity::default();
+        until(&mut || {
+            let answer = query(activity::activity_query());
+            found = activity::parse_activity(&answer).expect("the activity");
+            assert!(found.complete, "this login doesn't see everyone's");
+            let blocker = found.session(waits.id).and_then(|one| one.blocker());
+            blocker == Some(Blocker::Session(holds.id))
+        });
+        let chains = found.chains();
+        let chain = chains
+            .iter()
+            .find(|chain| chain.head == Blocker::Session(holds.id))
+            .expect("its chain");
+        assert!(chain.present && !chain.cycle);
+        let behind: Vec<_> = chain.lines.iter().map(|line| line.session).collect();
+        assert_eq!(behind, [waits.id]);
+        let is_named = |resources: &[activity::Resource]| {
+            let sql = activity::objects_query(resources).expect("something to name");
+            let names = activity::parse_objects(&query(sql));
+            names.values().any(|object| object.name == table)
+        };
+        assert!(is_named(&found.resources()));
+        let held = activity::parse_held(&query(activity::held_query(holds.id)));
+        assert!(is_named(&held), "{held:?}");
+
+        // It is this app's, and so never cut; as if it weren't:
+        let session = found.session(holds.id).unwrap().clone();
+        assert_eq!(session.kill_script(), Err(Refused::OfThisApp));
+        let session = activity::Session {
+            own: false,
+            ..session
+        };
+        let cut = || activity::parse_cut(&query(session.cut_query().unwrap()));
+        let earlier = activity::Session {
+            login_time: "2001-01-01T00:00:00.000".into(),
+            ..session.clone()
+        };
+        query(earlier.kill_script().unwrap());
+        assert_eq!(cut(), Cut::StillThere, "another with its number was cut");
+        query(session.kill_script().unwrap());
+        until(&mut || cut() == Cut::Gone);
+
+        // Only that one: the other two go on, and what it did was undone.
+        let (seen, finished) = until_finished(&waiter_events);
+        assert!(!finished.failed, "{:?}", errors(&seen));
+        let value = format!("SELECT n FROM dbo.{table};");
+        assert_eq!(ask(&other, value), [["3"]]);
     }
 }

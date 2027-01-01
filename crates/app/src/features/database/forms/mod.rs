@@ -23,7 +23,7 @@ mod user;
 
 use gentle_core::sql::catalog::Node;
 use gentle_core::sql::connection::Connection;
-use gentle_core::sql::scripts::Securable;
+use gentle_core::sql::scripts::{BackupKind, Securable};
 use gpui_kit::{Context, Window};
 
 use self::attach::Attach;
@@ -143,6 +143,22 @@ impl DatabaseView {
                 import::open(self, database, table, window, cx);
             }
         }
+    }
+
+    /// The form of a backup with its kind chosen.
+    pub(super) fn open_backup(
+        &mut self,
+        database: String,
+        kind: BackupKind,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        open(
+            self,
+            |w, cx| Backup::new(database, w, cx).of(kind),
+            window,
+            cx,
+        );
     }
 
     /// For a form that closes or opens a database: the login's own may be it.

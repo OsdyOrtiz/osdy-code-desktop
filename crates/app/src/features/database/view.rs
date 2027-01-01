@@ -15,6 +15,7 @@ use gpui_kit::component::{Icon, Sizable as _, WindowExt as _, h_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use super::activity::{self, ActivityPage};
 use super::agent::{DatabaseAgent, Shared};
 use super::connections::{Connections, Secret};
 use super::databases::{self, Databases};
@@ -24,6 +25,7 @@ use super::driver::{Driver, Event, Plans, Problem, ProblemKind, Session};
 use super::explorer::{self, Explorer};
 use super::library::{self, Library};
 use super::names::AllNames;
+use super::properties::Properties;
 use super::query::{LOST_CHANGES, Query};
 use super::search::{self, CodeSearch};
 use super::servers::ServerPicker;
@@ -85,6 +87,7 @@ pub fn bind_keys(cx: &mut App) {
     edits::bind_keys(cx);
     diagram::bind_keys(cx);
     design::bind_keys(cx);
+    activity::bind_keys(cx);
     library::bind_keys(cx);
     search::bind_keys(cx);
 }
@@ -247,7 +250,11 @@ pub struct DatabaseView {
     pub(super) diagrams: Vec<Diagram>,
     /// Tabs after those, one for each table.
     pub(super) designs: Vec<TableDesign>,
-    /// The diagram or the design over the active query.
+    /// Tabs after those, one for each database.
+    pub(super) properties: Vec<Properties>,
+    /// The last tab.
+    pub(super) activity: Option<ActivityPage>,
+    /// The one of those tabs over the active query.
     pub(super) shown_page: Option<usize>,
     pub(super) next_page: usize,
     pub(super) dial: Dial,
@@ -302,6 +309,8 @@ impl DatabaseView {
             next_query: 1,
             diagrams: Vec::new(),
             designs: Vec::new(),
+            properties: Vec::new(),
+            activity: None,
             shown_page: None,
             next_page: 0,
             dial: Rc::new(Driver::connect),
@@ -662,6 +671,8 @@ impl DatabaseView {
         self.search.clear();
         self.diagrams.clear();
         self.designs.clear();
+        self.properties.clear();
+        self.activity = None;
         self.shown_page = None;
         for query in &mut self.queries {
             query.disconnect();
@@ -802,6 +813,7 @@ impl Render for DatabaseView {
         self.databases.sync_language(window, cx);
         self.library.sync_language(window, cx);
         self.search.sync_language(window, cx);
+        self.sync_activity(window, cx);
         self.draw_diagrams(window, cx);
         self.prepare_plan(window, cx);
         self.prepare_chart(window, cx);

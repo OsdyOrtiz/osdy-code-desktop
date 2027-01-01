@@ -1097,6 +1097,367 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
         "{title}. {count} values. The arrows read them one by one." => {
             "{title}. {count} valores. Con las flechas se leen uno por uno."
         }
+        // A database's page.
+        "Properties · {database}" => "Propiedades · {database}",
+        "{server} · read on {when}" => "{server} · leída el {when}",
+        "The database's properties couldn't be read." => {
+            "No se pudieron leer las propiedades de la base de datos."
+        }
+        "The server doesn't show this database: it may be gone or have another name, or this login may not see it." => {
+            "El servidor no muestra esta base de datos: puede que ya no esté, que tenga otro nombre o que este inicio de sesión no la vea."
+        }
+        "The server's answer isn't one this app knows." => {
+            "Esta app no conoce la respuesta del servidor."
+        }
+        "Reading…" => "Leyendo…",
+        "This part couldn't be read" => "No se pudo leer esta parte",
+        "This login needs {permission}." => "Este inicio de sesión necesita {permission}.",
+        "not known" => "no se sabe",
+        "Offline" => "Fuera de línea",
+        "Restoring" => "Restaurando",
+        "Recovering" => "Recuperando",
+        "Recovery pending" => "Recuperación pendiente",
+        "Suspect" => "Sospechosa",
+        "Emergency" => "Emergencia",
+        // Its sizes, dates and ages.
+        "{count} min" => "{count} min",
+        "{count} hour" => "{count} hora",
+        "{count} hours" => "{count} horas",
+        "{amount} ago" => "hace {amount}",
+        "today, {time}" => "hoy, {time}",
+        // Its files.
+        "Space" => "Espacio",
+        "{size} in {count} file, {free} free inside" => {
+            "{size} en {count} archivo, {free} libres dentro"
+        }
+        "{size} in {count} files, {free} free inside" => {
+            "{size} en {count} archivos, {free} libres dentro"
+        }
+        "{size} in {count} file" => "{size} en {count} archivo",
+        "{size} in {count} files" => "{size} en {count} archivos",
+        "In use" => "En uso",
+        "Free inside" => "Libre dentro",
+        "Free in the disk" => "Libre en el disco",
+        "Grows by" => "Crece de a",
+        "{used} of {size}" => "{used} de {size}",
+        "of {size} in {disk}" => "de {size} en {disk}",
+        "Nearly full:" => "Casi lleno:",
+        "Other" => "Otro",
+        "no longer grows" => "ya no crece",
+        "doesn't grow" => "no crece",
+        "fixed size" => "tamaño fijo",
+        "limit of {size}" => "límite de {size}",
+        "up to {size}" => "hasta {size}",
+        "without a limit" => "sin límite",
+        "{size} don't fit in the disk" => "no caben {size} en el disco",
+        "Its files can't be seen" => "No se pueden ver sus archivos",
+        "Its files can't be seen while it isn't open" => {
+            "No se pueden ver sus archivos mientras no está abierta"
+        }
+        "To see the room in the disks, this login needs {permission}." => {
+            "Para ver el espacio de los discos, este inicio de sesión necesita {permission}."
+        }
+        // Its backups.
+        "Backups" => "Copias de seguridad",
+        "It can be recovered up to {when}" => "Se puede recuperar hasta: {when}",
+        "{ago}, if the files of its backups are well" => {
+            "{ago}, si los archivos de sus copias están bien"
+        }
+        "By the server's history of backups" => "Según el historial de copias del servidor",
+        "{amount} of changes would be lost today" => "Hoy se perderían {amount} de cambios",
+        "It can only be recovered up to {when}" => "Solo se puede recuperar hasta: {when}",
+        "It was never backed up" => "Nunca se hizo una copia",
+        "By this server's history" => "Según el historial de este servidor",
+        "Copy only" => "Solo copia",
+        "never" => "nunca",
+        "no backup" => "ninguna",
+        "since the last full one" => "desde la última completa",
+        "nothing could bring it back" => "nada podría recuperarla",
+        "with simple recovery there aren't any" => "con recuperación simple no hay",
+        "its recovery model needs them" => "su modelo de recuperación las necesita",
+        "Back it up…" => "Hacer copia de seguridad…",
+        "To be backed up it has to be online." => "Para copiarla tiene que estar en línea.",
+        "This kind of database isn't backed up." => {
+            "De este tipo de base de datos no se hacen copias."
+        }
+        "It can't be known whether it has backups" => "No se puede saber si tiene copias",
+        "The service makes its backups by itself" => "El servicio hace sus copias por su cuenta",
+        "This server keeps no history of them to read." => {
+            "Este servidor no guarda un historial de ellas que se pueda leer."
+        }
+        // Its facts.
+        "General facts" => "Datos generales",
+        "State" => "Estado",
+        "Compatibility" => "Compatibilidad",
+        "Owner" => "Propietario",
+        "Created" => "Creada",
+        // Its tables.
+        "Largest tables" => "Tablas más grandes",
+        "{first} takes {percent} % of what is in use" => {
+            "{first} ocupa el {percent} % de lo que está en uso"
+        }
+        "{first} and {second} take {percent} % of what is in use" => {
+            "{first} y {second} ocupan el {percent} % de lo que está en uso"
+        }
+        "It has no tables" => "No tiene tablas",
+        "Rows" => "Filas",
+        "Total" => "Total",
+        "Part of the database" => "Parte de la base",
+        "Show it in the explorer" => "Mostrarla en el explorador",
+        "{count} other table" => "Otra tabla",
+        "{count} other tables" => "Otras {count} tablas",
+        "The server's own and set aside" => "Del servidor y apartado",
+        "The server's own, and tables this login can't see" => {
+            "Del servidor, y tablas que este inicio de sesión no ve"
+        }
+        "Its tables can't be seen" => "No se pueden ver sus tablas",
+        "This login can't open {name}." => "Este inicio de sesión no puede abrir {name}.",
+        "Its tables can't be read while it isn't online" => {
+            "Sus tablas no se pueden leer mientras no está en línea"
+        }
+        "Once it is, here is what each one takes." => {
+            "Cuando lo esté, aquí se ve cuánto ocupa cada una."
+        }
+        "It can't be seen what its tables take" => "No se puede ver cuánto ocupan sus tablas",
+        // What needs attention in it.
+        "Full backup…" => "Copia completa…",
+        "Log backup…" => "Copia del registro…",
+        "See the activity" => "Ver la actividad",
+        "{name} is offline" => "{name} está fuera de línea",
+        "Nobody can use it. Its files are still on the server; here is what can be known without opening it." => {
+            "Nadie puede usarla. Sus archivos siguen en el servidor; aquí se ve lo que se puede saber sin abrirla."
+        }
+        "{name} isn't online: {state}" => "{name} no está en línea: {state}",
+        "A backup is being restored in it, or more are expected. Until that ends nobody can use it." => {
+            "Se está restaurando una copia en ella, o se esperan más. Hasta que termine nadie puede usarla."
+        }
+        "The server is getting it ready. It opens by itself when it ends." => {
+            "El servidor la está preparando. Se abre sola cuando termina."
+        }
+        "The server couldn't start to open it: a file or memory is missing. Its error log says why." => {
+            "El servidor no pudo empezar a abrirla: falta un archivo o memoria. Su registro de errores dice por qué."
+        }
+        "The server couldn't open it and it may be damaged. Its error log says why." => {
+            "El servidor no pudo abrirla y puede estar dañada. Su registro de errores dice por qué."
+        }
+        "Only an administrator can read it, to repair it." => {
+            "Solo un administrador puede leerla, para repararla."
+        }
+        "Nobody can use it as it is now." => "Nadie puede usarla como está ahora.",
+        "The log is {percent} % full" => "El registro está lleno al {percent} %",
+        "It can't pass {limit}: once full, the database stops taking changes. Only a log backup empties it, and there was never one." => {
+            "No puede pasar de {limit}: cuando se llene, la base deja de aceptar cambios. Solo una copia del registro lo vacía, y nunca se hizo una."
+        }
+        "It can't pass {limit}: once full, the database stops taking changes. Only a log backup empties it." => {
+            "No puede pasar de {limit}: cuando se llene, la base deja de aceptar cambios. Solo una copia del registro lo vacía."
+        }
+        "It can't pass {limit}: once full, the database stops taking changes. An open transaction keeps it from being emptied." => {
+            "No puede pasar de {limit}: cuando se llene, la base deja de aceptar cambios. Una transacción abierta impide vaciarlo."
+        }
+        "It can't pass {limit}: once full, the database stops taking changes. Nothing keeps the server from reusing its room." => {
+            "No puede pasar de {limit}: cuando se llene, la base deja de aceptar cambios. Nada impide que el servidor reutilice su espacio."
+        }
+        "It can't pass {limit}: once full, the database stops taking changes. The server says that it waits for {wait}." => {
+            "No puede pasar de {limit}: cuando se llene, la base deja de aceptar cambios. El servidor dice que espera por {wait}."
+        }
+        "The file {files} is {percent} % full" => "El archivo {files} está lleno al {percent} %",
+        "The files {files} are {percent} % full" => {
+            "Los archivos {files} están llenos al {percent} %"
+        }
+        "It can't pass {limit}: once full, nothing more can be written in its tables. It takes a larger limit, room in the disk or another file." => {
+            "No puede pasar de {limit}: cuando se llene, no se podrá escribir más en sus tablas. Hace falta un límite mayor, espacio en el disco u otro archivo."
+        }
+        "If the database were lost, everything in it would be. This server's history has no full backup of it." => {
+            "Si se perdiera la base, se pierde todo. El historial de este servidor no tiene ninguna copia completa de ella."
+        }
+        "The last backup is {amount} old" => "La última copia tiene {amount}",
+        "If the database were lost, everything written since {when} would be too." => {
+            "Si se perdiera la base, se pierde todo lo escrito desde: {when}."
+        }
+        "To bring the database back it would take every log backup since {when}, and none can be missing." => {
+            "Para recuperar la base harían falta todas las copias del registro desde {when}, sin que falte ninguna."
+        }
+        "Its log was never backed up" => "Nunca se hizo una copia de su registro",
+        "The last log backup is {amount} old" => "La última copia del registro tiene {amount}",
+        "With {recovery} recovery it needs them, and the server takes none until there is a full backup." => {
+            "Con recuperación {recovery} hacen falta, y el servidor no acepta ninguna hasta que haya una copia completa."
+        }
+        "With {recovery} recovery it needs them: without them the log only grows, and what was written since the last backup can't be recovered." => {
+            "Con recuperación {recovery} hacen falta: sin ellas el registro solo crece, y lo escrito desde la última copia no se puede recuperar."
+        }
+        "The disk {disk} is nearly full" => "El disco {disk} está casi lleno",
+        "{free} are left of {total}. If it fills up, its files can't grow." => {
+            "Quedan {free} de {total}. Si se llena, sus archivos no pueden crecer."
+        }
+        // The server's activity: how it is read.
+        "The server's activity" => "Actividad del servidor",
+        "Activity of {server}" => "Actividad de {server}",
+        "Reading the server's activity…" => "Leyendo la actividad del servidor…",
+        "Every {count} s" => "Cada {count} s",
+        "Every {count} s, as the server is slow or fails" => {
+            "Cada {count} s, porque el servidor tarda o falla"
+        }
+        "updated at {time}" => "actualizado a las {time}",
+        "Paused" => "En pausa",
+        "Paused while you decide" => "En pausa mientras confirmas",
+        "Not being updated" => "Sin actualizar",
+        "The server is taking long to answer…" => "El servidor está tardando en responder…",
+        "The server's activity couldn't be read." => "No se pudo leer la actividad del servidor.",
+        "The activity has no connection to the server. The queries keep their own." => {
+            "La actividad no tiene conexión con el servidor. Las consultas conservan la suya."
+        }
+        // Who blocks whom.
+        "Blocking" => "Bloqueos",
+        "Blocks {count}" => "Bloquea a {count}",
+        "1 session waits for another one." => "1 sesión espera por otra.",
+        "{count} sessions wait for another one." => "{count} sesiones esperan por otra.",
+        "{count} sessions wait for {others} others." => {
+            "{count} sesiones esperan por otras {others}."
+        }
+        "The longest wait is {time}." => "La espera más larga lleva {time}.",
+        "Nobody waits for another session." => "Nadie espera por otra sesión.",
+        "If someone blocks, it shows here." => "Si alguien bloquea, aparece aquí.",
+        "Waits for" => "Espera",
+        "to read" => "para leer",
+        "to change" => "para modificar",
+        "for its structure" => "por su estructura",
+        "an object without a name here" => "un objeto sin nombre aquí",
+        "something the server doesn't name" => "algo que el servidor no nombra",
+        "It is no longer in the list: it may have just left" => {
+            "Ya no está en la lista: puede que acabe de irse"
+        }
+        "This login can't see it" => "Este inicio de sesión no la ve",
+        "A distributed transaction that no session has any more" => {
+            "Una transacción distribuida que ya no tiene ninguna sesión"
+        }
+        "A transaction that is undone when its database recovers" => {
+            "Una transacción que se deshace cuando su base se recupere"
+        }
+        "The server can't say right now who it is" => "El servidor no puede decir ahora quién es",
+        "They wait for each other. The server cuts one of them by itself in a few seconds." => {
+            "Se esperan entre ellas. El servidor corta a una por su cuenta en unos segundos."
+        }
+        "You only see the sessions of your own login" => {
+            "Solo ves las sesiones de tu propio inicio de sesión"
+        }
+        "{login} lacks the VIEW SERVER STATE permission. There may be blocking that doesn't show here." => {
+            "A {login} le falta el permiso VIEW SERVER STATE. Puede haber bloqueos que aquí no aparecen."
+        }
+        "Whoever manages the server runs it. It lets this login see what everyone runs." => {
+            "Lo ejecuta quien administra el servidor. Da acceso a ver lo que ejecutan todos."
+        }
+        // The sessions.
+        "Active sessions" => "Sesiones activas",
+        "Filter sessions" => "Filtrar sesiones",
+        "Clear the filter" => "Borrar el filtro",
+        "No session has “{text}”." => "Ninguna sesión contiene “{text}”.",
+        "{shown} of {count}" => "{shown} de {count}",
+        "{count} · running, waiting or with an open transaction, and this app's" => {
+            "{count} · en ejecución, en espera o con una transacción abierta, y las de esta app"
+        }
+        "{count}, all of this app" => "{count}, todas de esta app",
+        "{count}, all of your own login" => "{count}, todas de tu inicio de sesión",
+        "Wait" => "Espera",
+        "What it runs" => "Qué ejecuta",
+        "Computer" => "Equipo",
+        "Program" => "Programa",
+        "For session {id}" => "A la sesión {id}",
+        "For another transaction" => "A otra transacción",
+        "Idle" => "Inactiva",
+        "Idle, with an open transaction" => "Inactiva, con transacción abierta",
+        "Running, with an open transaction" => "En ejecución, con transacción abierta",
+        "Undoing" => "Deshaciendo",
+        "Undoing its changes" => "Deshaciendo sus cambios",
+        "Undoing its changes · {done} %" => "Deshaciendo sus cambios · {done} %",
+        "This app" => "Esta app",
+        "Explorer" => "Explorador",
+        // One session.
+        "Session {id}" => "Sesión {id}",
+        "session {id}" => "la sesión {id}",
+        "This session ended. Select another one to see its details." => {
+            "Esta sesión ya terminó. Selecciona otra para ver sus detalles."
+        }
+        "It is this app's: it is stopped from its tab." => {
+            "Es de esta app: se detiene desde su pestaña."
+        }
+        "It is this app's and isn't cut from here." => "Es de esta app y no se corta desde aquí.",
+        "It is this app's and isn't cut from here. The object explorer uses it." => {
+            "Es de esta app y no se corta desde aquí. La usa el explorador de objetos."
+        }
+        "It is this app's and isn't cut from here. It reads what you see on this page." => {
+            "Es de esta app y no se corta desde aquí. Lee lo que ves en esta página."
+        }
+        "It is one of the server's own: it isn't cut." => {
+            "Es una de las del propio servidor: no se corta."
+        }
+        "Go to {query}" => "Ir a {query}",
+        "It has waited for {time}" => "Espera hace {time}",
+        "It wants {object} {want}." => "Quiere {object} {want}.",
+        "Who has it is" => "La tiene",
+        "Transaction open for {time}" => "Transacción abierta hace {time}",
+        "It has an open transaction" => "Tiene una transacción abierta",
+        "It began at {time}." => "Empezó a las {time}.",
+        "It has {size} of changes not committed." => "Lleva {size} de cambios sin confirmar.",
+        "It holds {tables}." => "Retiene {tables}.",
+        "It finished running and nobody committed or rolled back." => {
+            "Terminó de ejecutar y nadie hizo COMMIT ni ROLLBACK."
+        }
+        "Without an open transaction." => "Sin transacción abierta.",
+        "The last thing it ran" => "Lo último que ejecutó",
+        "Open in a new query, without running it" => "Abrir en una consulta nueva, sin ejecutarla",
+        "Session opened" => "Conectada",
+        "for {time}" => "hace {time}",
+        "since {time}" => "desde {time}",
+        // Cutting one off.
+        "Cut session…" => "Cortar sesión…",
+        "Cut session {id} of {login}?" => "¿Cortar la sesión {id} de {login}?",
+        "Cut session {id}" => "Cortar la sesión {id}",
+        "database {name}" => "base de datos {name}",
+        "{server} is marked as production" => "{server} está marcada como producción",
+        "What it didn't commit is lost." => "Se pierde lo que no confirmó.",
+        "{size} of changes are undone in {tables}." => "Se deshacen {size} de cambios en {tables}.",
+        "{size} of changes are undone." => "Se deshacen {size} de cambios.",
+        "Its changes in {tables} are undone." => "Se deshacen sus cambios en {tables}.",
+        "Everything it did since it began its transaction is undone." => {
+            "Se deshace todo lo que hizo desde que empezó su transacción."
+        }
+        "Undoing can take as long as doing it did." => {
+            "Deshacer puede tardar tanto como tardó en hacerse."
+        }
+        "Until it ends it goes on blocking, and it can't be stopped." => {
+            "Hasta que termine sigue bloqueando, y no se puede cancelar."
+        }
+        "It has no open transaction." => "No tiene una transacción abierta.",
+        "If it is changing data, what that statement did is undone." => {
+            "Si está modificando datos, se deshace lo de esa instrucción."
+        }
+        "Its connection closes." => "Se cierra su conexión.",
+        "{login} will see an error in {program}." => "{login} verá un error en {program}.",
+        "its program" => "su programa",
+        "Then the session that waits can go on." => "Después puede seguir la sesión que espera.",
+        "Then the {count} sessions that wait can go on." => {
+            "Después pueden seguir las {count} sesiones que esperan."
+        }
+        "Cutting it off…" => "Cortándola…",
+        "The server took the script, and the session is still there." => {
+            "El servidor recibió el script, y la sesión todavía está."
+        }
+        "Cut off." => "Cortada.",
+        "The server is undoing its changes." => "El servidor deshace sus cambios.",
+        "The server is undoing its changes: {done} %." => {
+            "El servidor deshace sus cambios: {done} %."
+        }
+        "It wasn't cut: {error}" => "No se cortó: {error}",
+        "Session {id} is no longer connected." => "La sesión {id} ya no está conectada.",
+        "Session {id} finished undoing its changes. The ones that waited for it can go on." => {
+            "La sesión {id} terminó de deshacer sus cambios. Las que esperaban por ella ya pueden seguir."
+        }
+        "The server took the script for session {id}, but this login can't see what became of it." => {
+            "El servidor recibió el script de la sesión {id}, pero este inicio de sesión no puede ver qué fue de ella."
+        }
+        "The connection was lost: it isn't known whether the session was cut." => {
+            "Se perdió la conexión: no se sabe si la sesión se cortó."
+        }
         _ => return None,
     })
 }
