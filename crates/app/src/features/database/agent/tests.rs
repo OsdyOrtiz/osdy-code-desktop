@@ -272,6 +272,18 @@ fn a_share_has_the_rows_the_grid_shows_and_ends_with_its_filter(cx: &mut TestApp
     // The same filter again is another one.
     filter(cx, "eva", true);
     assert_eq!(sent(cx), nothing);
+
+    // Sorting changes which rows are the first ones.
+    filter(cx, "", true);
+    click(cx, "database-agent-share-result");
+    assert_eq!(said(cx), says("3 rows"));
+    click(cx, "database-header-1");
+    assert_eq!(sent(cx), nothing);
+    click(cx, "database-header-1");
+    click(cx, "database-agent-share-result");
+    let told = desk.screen(cx);
+    let rows = told.find("[\"Luis\"]").unwrap();
+    assert!(told[rows..].starts_with("[\"Luis\"]\n[\"Eva\"]\n[\"Ana\"]"));
 }
 
 #[gpui_kit::test]

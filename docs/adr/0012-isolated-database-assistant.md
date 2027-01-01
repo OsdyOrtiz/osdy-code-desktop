@@ -33,10 +33,10 @@ What a tool returns goes to the model's provider.
 | The shown query's name, script and selection, and the other open queries' names | Always |
 | Tables, views, procedures and functions, with their columns, types, keys and foreign keys | Always |
 | How the last run ended: time, error number, count of messages, and each result's row count and column names | Always |
-| Rows of the result shown, as the grid has them when **Share** is pressed (its filter, and changes not written yet, included): the first 50 at most | After **Share** |
+| Rows of the result shown, as the grid has them when **Share** is pressed (its filter, its order and changes not written yet, included): the first 50 at most | After **Share** |
 | The server's messages, which can quote values | After **Share** |
 
-A share is for one result, or one run's messages. The rows' ends when its filter changes or another result shows. Both end with another run, when the query closes or with **Stop sharing**. The card and what is sent are answered from the same place, and the card says how many rows were sent. What the assistant already read stays in its conversation, on disk too.
+A share is for one result, or one run's messages. The rows' ends when its filter or its sorting changes or another result shows. Both end with another run, when the query closes or with **Stop sharing**. The card and what is sent are answered from the same place, and the card says how many rows were sent. What the assistant already read stays in its conversation, on disk too.
 
 "Script" means everything in the editor. A value written in a `WHERE`, or a script with data sent to the editor, is read without Share; the form that generates it says so. Passwords go as asterisks where the script announces them. One that nothing announces can't be told from any other text.
 

@@ -248,6 +248,8 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
         "Copy all with headers" => "Copiar todo con encabezados",
         "Export CSV…" => "Exportar CSV…",
         "Export Excel…" => "Exportar Excel…",
+        "Ascending" => "Ascendente",
+        "Descending" => "Descendente",
         "Copy every row with the headers" => "Copiar todas las filas con los encabezados",
         "{shown} of {count} rows" => "{shown} de {count} filas",
         "No rows contain “{text}”" => "Ninguna fila contiene “{text}”",

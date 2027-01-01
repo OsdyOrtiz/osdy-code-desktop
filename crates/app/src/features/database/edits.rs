@@ -597,7 +597,8 @@ impl DatabaseView {
                 edits.wrong = Some((row, column));
             }
             if let Some(at) = grid.delegate().find(row) {
-                grid.set_selected_cell(at, column.map_or(0, |column| column + 1), cx);
+                let column = column.and_then(|column| grid.delegate().view_column(column));
+                grid.set_selected_cell(at, column.unwrap_or(0), cx);
             }
             cx.notify();
         });
@@ -749,14 +750,14 @@ impl DatabaseView {
         drawn.grid.clone().update(cx, |grid, cx| {
             let grid = grid.delegate_mut();
             grid.set = set;
-            // Its places are of the rows before.
-            grid.leave(None);
+            grid.forget_places();
             if let Some(edits) = &mut grid.edits {
                 *edits = Edits::new(edits.editable.clone());
             }
             cx.notify();
         });
         self.look_for_rows(query_id, at, cx);
+        self.sort_rows(query_id, at, cx);
         self.focus_grid(window, cx);
     }
 }

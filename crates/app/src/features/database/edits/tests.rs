@@ -10,7 +10,7 @@ use gpui_kit::component::WindowExt as _;
 use gpui_kit::{Entity, Modifiers, MouseButton, TestAppContext, VisualTestContext};
 
 use crate::features::database::driver::{Asked, Event, Message, OnError, Session};
-use crate::features::database::query::tests::{Dialed, ended, key, lost, start};
+use crate::features::database::query::tests::{Dialed, drag_header, ended, key, lost, start};
 use crate::features::database::tests::{
     Server, Temp, asks, click, disconnect, error, finished, run, session, write,
 };
@@ -697,6 +697,95 @@ fn the_filter_and_the_copies_see_the_changes(cx: &mut TestAppContext) {
     press(cx, "down down enter");
     let copied = cx.read_from_clipboard().and_then(|item| item.text());
     assert_eq!(copied.as_deref(), Some("3\tZoe\tNULL\t30"));
+}
+
+#[gpui_kit::test]
+fn what_is_typed_goes_to_its_column_once_moved_and_sorted(cx: &mut TestAppContext) {
+    let temp = Temp::new();
+    let (view, cx, mut server, dialed) = start(cx, &temp);
+    ran(&view, cx, &mut server, SELECT);
+    editing(&view, cx, &dialed);
+    // One change from before.
+    type_over(cx, "database-cell-0-2", "Eva");
+    // Moved with a cell open: what was typed is its column's.
+    click(cx, "database-cell-2-4");
+    cx.simulate_input("31");
+    drag_header(cx, "database-header-4", "database-header-1");
+    assert!(shown(cx, "database-cell-input"));
+    press(cx, "enter");
+    assert_eq!(
+        grid(&view, cx),
+        [
+            ["10", "1", "Eva", "0"],
+            ["NULL", "2", "NULL", "1"],
+            ["31", "3", "Luis", "NULL"],
+        ]
+    );
+    // By name, down. The values are the result's: Luis, Ana (Eva now), NULL.
+    click(cx, "database-header-3");
+    click(cx, "database-header-3");
+    let names = |cx: &mut VisualTestContext| -> Vec<_> {
+        let rows = grid(&view, cx).into_iter();
+        rows.map(|row| row[2].clone()).collect()
+    };
+    assert_eq!(names(cx), ["Luis", "Eva", "NULL"]);
+    // Its row stays as it is typed in, and new ones go last.
+    type_over(cx, "database-cell-0-3", "Aarón");
+    assert_eq!(names(cx), ["Aarón", "Eva", "NULL"]);
+    click(cx, "database-edit-add");
+    // Its first cell that takes a value, as the grid has them.
+    cx.simulate_input("44");
+    press(cx, "tab tab");
+    // Over the key, which the server gives.
+    cx.simulate_input("Nora");
+    press(cx, "enter");
+    assert_eq!(grid(&view, cx)[3], ["44", "", "Nora", ""]);
+    click(cx, "database-header-1");
+    assert_eq!(names(cx), ["NULL", "Eva", "Aarón", "Nora"]);
+    click(cx, "database-row-0");
+    press(cx, "delete");
+
+    let mut own = review(cx, &dialed);
+    click(cx, "database-form-run");
+    let script = sent(&mut own);
+    let flat = script.split_whitespace().collect::<Vec<_>>().join(" ");
+    let holds = |part: &str| assert!(flat.contains(part), "{part}: {script}");
+    holds("SET [nombre] = N'Eva' WHERE [id] = 1");
+    holds("SET [nombre] = N'Aarón', [total] = 31 WHERE [id] = 3");
+    holds("[id] = 2");
+    holds("([nombre], [total])");
+    holds("N'Nora', 44");
+
+    // The rows read again keep the order of both.
+    own.answer(cx, [Event::Affected(1), written(), finished(false)]);
+    let new: Values = &[
+        &[Some("1"), Some("Eva"), Some("0"), Some("10")],
+        &[Some("3"), Some("Aarón"), None, Some("31")],
+        &[Some("4"), Some("Nora"), None, Some("1")],
+    ];
+    reply(&mut own, cx, "SELECT", Ok(result(new)));
+    assert_eq!(names(cx), ["Nora", "Eva", "Aarón"]);
+}
+
+#[gpui_kit::test]
+fn a_problem_is_shown_at_its_cell_once_moved_and_sorted(cx: &mut TestAppContext) {
+    let temp = Temp::new();
+    let (view, cx, mut server, dialed) = start(cx, &temp);
+    ran(&view, cx, &mut server, SELECT);
+    editing(&view, cx, &dialed);
+    drag_header(cx, "database-header-4", "database-header-1");
+    click(cx, "database-header-2");
+    click(cx, "database-header-2");
+    type_over(cx, "database-cell-0-1", "treinta");
+    click(cx, "database-cell-2-2");
+    click(cx, "database-edit-review");
+    assert!(!asks(cx) && shown(cx, "database-edit-note"));
+    let at = view.read_with(cx, |view, cx| {
+        let grid = view.query().results.grid().unwrap().read(cx);
+        (grid.selected_cell(), view.selected_cell(cx))
+    });
+    let cell = (gentle_core::sql::rows::Row::Shown(2), Some(3));
+    assert_eq!(at, (Some((0, 1)), Some(cell)));
 }
 
 #[gpui_kit::test]

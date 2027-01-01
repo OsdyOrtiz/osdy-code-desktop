@@ -44,11 +44,15 @@ impl Format {
     }
 }
 
-/// A result, or some of its rows.
+/// A result as its grid has it.
 pub(super) struct Part {
     pub(super) set: Arc<ResultSet>,
-    /// By their place; `None`: all of them.
+    /// By their place, in the grid's order; `None`: all of them, in their own.
     pub(super) rows: Option<Arc<Vec<usize>>>,
+    /// Whether a filter left only those.
+    pub(super) filtered: bool,
+    /// All of them, by their place, in the grid's order.
+    pub(super) columns: Vec<usize>,
     /// Not written yet.
     pub(super) changes: Option<Changes>,
 }
@@ -60,8 +64,12 @@ impl Part {
             return Cow::Owned(self.changed(changes));
         }
         match &self.rows {
-            Some(rows) => Cow::Owned(self.set.only(rows)),
-            None => Cow::Borrowed(&self.set),
+            Some(rows) => Cow::Owned(self.set.only(rows, &self.columns)),
+            None if self.columns.is_sorted() => Cow::Borrowed(&self.set),
+            None => {
+                let rows: Vec<_> = (0..self.set.rows.len()).collect();
+                Cow::Owned(self.set.only(&rows, &self.columns))
+            }
         }
     }
 }
@@ -69,8 +77,7 @@ impl Part {
 impl Part {
     /// The rows with their changes, the deleted ones out and the new ones last.
     fn changed(&self, changes: &Changes) -> ResultSet {
-        let mut set = ResultSet::new(self.set.columns.clone());
-        set.numbers.clone_from(&self.set.numbers);
+        let mut set = self.set.only(&[], &self.columns);
         let shown: Vec<_> = match &self.rows {
             Some(rows) => rows.iter().copied().map(Row::Shown).collect(),
             None => (0..self.set.rows.len()).map(Row::Shown).collect(),
@@ -84,7 +91,7 @@ impl Part {
                 (None, Row::Shown(at)) => self.set.rows[at][column].clone(),
                 (None, Row::Added(_)) => None,
             };
-            set.push((0..self.set.columns.len()).map(value).collect());
+            set.push(self.columns.iter().copied().map(value).collect());
         }
         set
     }
@@ -94,10 +101,10 @@ impl Part {
 const COPIED: Duration = Duration::from_millis(1500);
 
 /// What of the result the file doesn't have, in words.
-fn missing(Part { set, rows, .. }: &Part, cut: usize) -> Vec<String> {
+fn missing(Part { set, filtered, .. }: &Part, cut: usize) -> Vec<String> {
     let mut lines = Vec::new();
     if set.truncated() {
-        let text = t(if rows.is_some() {
+        let text = t(if *filtered {
             "The filter only saw the first {shown} of {total} rows."
         } else {
             "Only the first {shown} of {total} rows were exported."

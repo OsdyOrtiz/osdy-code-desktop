@@ -83,10 +83,11 @@ fn is_text(column: &Column) -> bool {
 
 impl DatabaseView {
     /// The row and the result's column the grid has selected.
-    pub(super) fn selected_cell(&self, cx: &App) -> Option<(Row, Option<usize>)> {
+    pub(in super::super) fn selected_cell(&self, cx: &App) -> Option<(Row, Option<usize>)> {
         let grid = self.query().results.grid()?.read(cx);
         let (row, column) = grid.selected_cell()?;
-        Some((grid.delegate().row(row)?, column.checked_sub(1)))
+        let grid = grid.delegate();
+        Some((grid.row(row)?, grid.data_column(column)))
     }
 
     pub(in super::super) fn edit_cell(
@@ -394,17 +395,22 @@ impl DatabaseView {
     /// A row at the end, with its first cell selected.
     pub(super) fn add_row(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.leave_cell(true, window, cx);
-        let mut first = 0;
         self.edit_with(cx, |edits, _| {
             edits.changes.add();
-            let columns = &edits.editable.columns;
-            first = columns.iter().position(|c| c.editable).unwrap_or_default();
         });
         if let Some(grid) = self.query().results.grid().cloned() {
             grid.update(cx, |grid, cx| {
-                if let Some(last) = grid.delegate().count().checked_sub(1) {
+                let rows = grid.delegate();
+                let takes_values = |column: &usize| {
+                    let edits = rows.edits.as_ref();
+                    (edits.zip(rows.data_column(*column)))
+                        .and_then(|(edits, at)| edits.editable.columns.get(at))
+                        .is_some_and(|column| column.editable)
+                };
+                let first = (1..=rows.set.columns.len()).find(takes_values);
+                if let Some(last) = rows.count().checked_sub(1) {
                     grid.scroll_to_row(last, cx);
-                    grid.set_selected_cell(last, first + 1, cx);
+                    grid.set_selected_cell(last, first.unwrap_or(1), cx);
                 }
             });
         }

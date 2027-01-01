@@ -20,6 +20,7 @@ use gpui_kit::component::{Disableable as _, Icon, Selectable as _, Sizable as _,
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use self::sort::{Sort, follow_column};
 use super::agent::Shared;
 use super::driver::{self, Finished};
 use super::edits::{
@@ -31,6 +32,8 @@ use super::filter::{ClearFilter, Filter, Left};
 use super::view::{CopyCell, DatabaseView, GRID, ViewEvent};
 use crate::shared::i18n::t;
 use crate::shared::ui;
+
+mod sort;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Tab {
@@ -106,6 +109,8 @@ pub(super) struct Results {
 pub(super) struct Drawn {
     pub(super) grid: Entity<TableState<Grid>>,
     pub(super) filter: Filter,
+    /// Its rows are being sorted. Dropping it ignores the answer.
+    sorting: Option<Task<()>>,
     pub(super) mode: Mode,
     /// The cell being typed in.
     pub(super) typing: Option<Typing>,
@@ -246,7 +251,8 @@ impl Results {
         Some(self.grid()?.read(cx).delegate().sample())
     }
 
-    /// Tells what the shown result's filter leaves from what it left before.
+    /// Tells what the shown result's filter leaves, and how it is sorted, from
+    /// what was before.
     pub(super) fn filtering(&self) -> Option<usize> {
         Some(self.drawn.get(&self.shown)?.filter.changes)
     }
@@ -280,15 +286,25 @@ pub(super) fn preview(value: &str) -> String {
     text
 }
 
-/// The grid's rows. Its first column is the row's number, so the result's
-/// column `n` is the grid's `n + 1`.
+/// The grid's rows and columns. The kit counts both as they are seen; what is
+/// theirs (values, types, changes) goes by the result's. [`Grid::row`] and
+/// [`Grid::data_column`] go from one to the other, and [`Grid::find`] and
+/// [`Grid::view_column`] back.
 pub(super) struct Grid {
     pub(super) set: Arc<ResultSet>,
+    /// The row number's and then the result's, in its order.
     columns: Vec<Column>,
+    /// The result's columns in the order they are seen, after the row's number.
+    order: Vec<usize>,
     /// Whether the cells being drawn are the header's.
     in_header: bool,
     /// What the filter leaves; `None`: every row.
     left: Option<Left>,
+    sort: Option<Sort>,
+    /// Every row as `sort` has them, once found out.
+    sorted: Option<Arc<Vec<usize>>>,
+    /// What both leave, in the order it is seen; `None`: the result's own.
+    rows: Option<Arc<Vec<usize>>>,
     /// While its rows can be changed.
     pub(super) edits: Option<Edits>,
     view: WeakEntity<DatabaseView>,
@@ -315,6 +331,7 @@ impl Grid {
         let mut columns = vec![
             column("#".into(), "#".into(), digits.max(2))
                 .fixed_left()
+                .movable(false)
                 .resizable(false)
                 .selectable(false),
         ];
@@ -326,8 +343,8 @@ impl Grid {
                         .as_deref()
                         .map_or(4, |v| v.chars().take(100).count())
                 })
-                // Its header also has the kit's room for a sort icon.
-                .chain([name.chars().count() + 1])
+                // Its header also has an arrow when it is sorted.
+                .chain([name.chars().count() + 3])
                 .max();
             let (least, most) = COLUMN_CHARS;
             let chars = chars.unwrap_or_default().clamp(least, most);
@@ -339,10 +356,14 @@ impl Grid {
             }
         }));
         Self {
+            order: (0..set.columns.len()).collect(),
             set,
             columns,
             in_header: false,
             left: None,
+            sort: None,
+            sorted: None,
+            rows: None,
             edits: None,
             view,
         }
@@ -351,16 +372,27 @@ impl Grid {
     /// What isn't written yet stays, whatever the filter looks for.
     pub(super) fn leave(&mut self, left: Option<Left>) {
         self.left = left;
-        let (Some(left), Some(edits)) = (&mut self.left, &self.edits) else {
-            return;
-        };
-        let all: BTreeSet<usize> = left.rows.iter().copied().chain(edits.changed()).collect();
-        left.rows = Arc::new(all.into_iter().collect());
+        if let (Some(left), Some(edits)) = (&mut self.left, &self.edits) {
+            let all: BTreeSet<usize> = left.rows.iter().copied().chain(edits.changed()).collect();
+            left.rows = Arc::new(all.into_iter().collect());
+        }
+        self.arrange();
+    }
+
+    /// The result's column that the grid has at `column`; `None` for the row's
+    /// number.
+    pub(super) fn data_column(&self, column: usize) -> Option<usize> {
+        self.order.get(column.checked_sub(1)?).copied()
+    }
+
+    /// Where the grid has the result's `column`.
+    pub(super) fn view_column(&self, column: usize) -> Option<usize> {
+        Some(self.order.iter().position(|at| *at == column)? + 1)
     }
 
     /// The result's rows that are shown.
     fn shown(&self) -> usize {
-        (self.left.as_ref()).map_or(self.set.rows.len(), |left| left.rows.len())
+        (self.rows.as_ref()).map_or(self.set.rows.len(), |rows| rows.len())
     }
 
     fn added(&self) -> impl Iterator<Item = Row> {
@@ -378,16 +410,16 @@ impl Grid {
         if at >= shown {
             return self.added().nth(at - shown);
         }
-        Some(Row::Shown(match &self.left {
-            Some(left) => *left.rows.get(at)?,
+        Some(Row::Shown(match &self.rows {
+            Some(rows) => *rows.get(at)?,
             None => at,
         }))
     }
 
     /// Where the grid has `row`.
     pub(super) fn find(&self, row: Row) -> Option<usize> {
-        match (row, &self.left) {
-            (Row::Shown(at), Some(left)) => left.rows.binary_search(&at).ok(),
+        match (row, &self.rows) {
+            (Row::Shown(at), Some(rows)) => rows.iter().position(|row| *row == at),
             (Row::Shown(at), None) => Some(at),
             (Row::Added(_), _) => {
                 let at = self.added().position(|added| added == row)?;
@@ -419,7 +451,9 @@ impl Grid {
     pub(super) fn part(&self) -> Part {
         Part {
             set: self.set.clone(),
-            rows: self.left.as_ref().map(|left| left.rows.clone()),
+            rows: self.rows.clone(),
+            filtered: self.left.is_some(),
+            columns: self.order.clone(),
             changes: None,
         }
     }
@@ -431,8 +465,9 @@ impl Grid {
             filtered: self.left.is_some(),
             unwritten: (self.edits.as_ref()).is_some_and(|edits| !edits.changes.is_empty()),
         };
-        agent::share_rows(&self.set.columns, shown, |row, column| {
-            self.current(self.row(row)?, column)
+        let names = self.order.iter().map(|at| self.set.columns[*at].clone());
+        agent::share_rows(&names.collect::<Vec<_>>(), shown, |row, at| {
+            self.current(self.row(row)?, self.order[at])
         })
     }
 
@@ -444,33 +479,32 @@ impl Grid {
         }
     }
 
-    /// A row as text to paste.
-    fn line(&self, row: usize) -> Option<String> {
-        let row = self.row(row)?;
-        let mut line = ResultSet::new(self.set.columns.clone());
-        let columns = 0..self.set.columns.len();
-        line.push(
-            columns
-                .map(|at| self.current(row, at).map(str::to_owned))
-                .collect(),
-        );
+    /// A row as text to paste, while the grid has it.
+    fn line(&self, row: Row) -> Option<String> {
+        self.find(row)?;
+        let mut line = ResultSet::default();
+        let value = |at: &usize| self.current(row, *at).map(str::to_owned);
+        line.push(self.order.iter().map(value).collect());
         Some(line.tsv(0..1, false))
     }
 
     /// A cell of `column`, whose text ends where its numbers do.
     fn cell(&self, column: usize) -> Div {
-        let numbers = column == 0 || self.set.is_number(column - 1);
+        let numbers = (self.data_column(column)).is_none_or(|at| self.set.is_number(at));
         cell().when(numbers, |cell| cell.justify_end())
     }
 
-    /// The whole value of the grid's cell; `None` for the row's number.
+    /// The whole value of a cell, by the result's column.
+    fn text(&self, row: Row, column: usize) -> Option<&str> {
+        Some(match self.cell_of(row, column)? {
+            Shown::Value(value) => value.unwrap_or("NULL"),
+            Shown::Default => "",
+        })
+    }
+
+    /// The same of the grid's cell; `None` for the row's number.
     pub(super) fn value(&self, row: usize, column: usize) -> Option<&str> {
-        Some(
-            match self.cell_of(self.row(row)?, column.checked_sub(1)?)? {
-                Shown::Value(value) => value.unwrap_or("NULL"),
-                Shown::Default => "",
-            },
-        )
+        self.text(self.row(row)?, self.data_column(column)?)
     }
 
     fn export(&self, format: Format, window: &mut Window, cx: &mut App) {
@@ -478,8 +512,8 @@ impl Grid {
         let _ = (self.view).update(cx, |view, cx| view.export(part, format, window, cx));
     }
 
-    pub(super) fn copy(&self, row: usize, column: usize, cx: &mut App) {
-        if let Some(value) = self.value(row, column) {
+    fn copy(&self, row: Row, column: usize, cx: &mut App) {
+        if let Some(value) = self.text(row, column) {
             cx.write_to_clipboard(ClipboardItem::new_string(value.to_owned()));
         }
     }
@@ -505,18 +539,33 @@ impl TableDelegate for Grid {
     }
 
     fn column(&self, column: usize, _: &App) -> Column {
-        self.columns[column].clone()
+        let at = self.data_column(column).map_or(0, |at| at + 1);
+        self.columns[at].clone()
+    }
+
+    /// The kit keeps the row's number, which is fixed, out of it.
+    fn move_column(
+        &mut self,
+        from: usize,
+        to: usize,
+        _: &mut Window,
+        _: &mut Context<TableState<Self>>,
+    ) {
+        if let (Some(from), Some(to)) = (from.checked_sub(1), to.checked_sub(1)) {
+            let column = self.order.remove(from);
+            self.order.insert(to, column);
+        }
     }
 
     fn render_th(
         &mut self,
         column: usize,
         _: &mut Window,
-        _: &mut Context<TableState<Self>>,
+        cx: &mut Context<TableState<Self>>,
     ) -> impl IntoElement {
         self.in_header = true;
-        // The kit leaves room after it for a sort icon, in its own color: the
-        // header's goes over it, up to the column's edge, which clips it.
+        // The kit leaves room after it for its own sort icon, in its own color:
+        // the header's goes over it, up to the column's edge, which clips it.
         let ground = div()
             .absolute()
             .top_0()
@@ -524,12 +573,15 @@ impl TableDelegate for Grid {
             .left_0()
             .right(rems(-1.))
             .bg(ui::popover_bg());
+        let from = self.data_column(column);
         let locked = self.edits.as_ref().and_then(|edits| {
-            let to = edits.editable.columns.get(column.checked_sub(1)?)?;
+            let to = edits.editable.columns.get(from?)?;
             (!to.editable).then(|| read_only(to, &edits.editable.table))
         });
+        let name = self.column(column, cx).name;
         self.cell(column)
             .id(("database-column", column))
+            .debug_selector(move || format!("database-header-{column}"))
             .relative()
             .text_color(ui::muted())
             .child(ground)
@@ -537,12 +589,8 @@ impl TableDelegate for Grid {
                 cell.italic()
                     .tooltip(move |window, cx| ui::tooltip(why.clone()).build(window, cx))
             })
-            .child(
-                div()
-                    .relative()
-                    .truncate()
-                    .child(self.columns[column].name.clone()),
-            )
+            .child(div().relative().truncate().child(name.clone()))
+            .when_some(from, |cell, from| self.sortable(cell, from, &name))
     }
 
     fn render_td(
@@ -560,7 +608,7 @@ impl TableDelegate for Grid {
         let select = cx.listener(move |table, _: &MouseDownEvent, _, cx| {
             table.set_selected_cell(row, column, cx);
         });
-        let Some(from) = column.checked_sub(1) else {
+        let Some(from) = self.data_column(column) else {
             let mark = self.edits.as_ref().and_then(|edits| mark(edits, at));
             let number = match at {
                 Row::Shown(place) => (place + 1).to_string(),
@@ -641,7 +689,7 @@ impl TableDelegate for Grid {
             .child(div().truncate().child(text))
             .on_mouse_down(MouseButton::Right, select)
             .context_menu(move |menu, _, cx| {
-                let menu = cell_menu(menu, state.clone(), row, column);
+                let menu = cell_menu(menu, state.clone(), at, from);
                 row_menu(menu, &state, row, Some(from), cx)
             })
             .into_any_element()
@@ -696,8 +744,10 @@ impl TableDelegate for Grid {
 
 type Menu = gpui_kit::component::menu::PopupMenu;
 
-fn cell_menu(menu: Menu, state: WeakEntity<TableState<Grid>>, row: usize, column: usize) -> Menu {
-    let item = |label: &'static str, act: fn(&Grid, usize, usize, &mut Window, &mut App)| {
+/// Of a row, whatever place it has when something is chosen, and the result's
+/// column.
+fn cell_menu(menu: Menu, state: WeakEntity<TableState<Grid>>, row: Row, column: usize) -> Menu {
+    let item = |label: &'static str, act: fn(&Grid, Row, usize, &mut Window, &mut App)| {
         let state = state.clone();
         PopupMenuItem::new(t(label)).on_click(move |_, window, cx| {
             if let Some(state) = state.upgrade() {
@@ -706,8 +756,12 @@ fn cell_menu(menu: Menu, state: WeakEntity<TableState<Grid>>, row: usize, column
                 let grid = Grid {
                     set: grid.set.clone(),
                     columns: Vec::new(),
+                    order: grid.order.clone(),
                     in_header: false,
                     left: grid.left.clone(),
+                    sort: grid.sort,
+                    sorted: grid.sorted.clone(),
+                    rows: grid.rows.clone(),
                     edits: grid.edits.clone(),
                     view: grid.view.clone(),
                 };
@@ -878,21 +932,24 @@ impl DatabaseView {
                     .row_header(false)
                     .row_selectable(false)
                     .col_selectable(false)
-                    .col_movable(false)
             });
             let filter = Filter::new(id, at, window, cx);
-            let events = cx.subscribe_in(&grid, window, |this, grid, event, window, cx| {
-                let TableEvent::DoubleClickedCell(at, column) = event else {
-                    return;
-                };
-                let row = grid.read(cx).delegate().row(*at);
-                if let (Some(row), Some(column)) = (row, column.checked_sub(1)) {
-                    this.open_cell(row, column, None, window, cx);
-                }
-            });
+            let events =
+                cx.subscribe_in(&grid, window, |this, grid, event, window, cx| match event {
+                    TableEvent::DoubleClickedCell(at, column) => {
+                        let grid = grid.read(cx).delegate();
+                        let cell = (grid.row(*at), grid.data_column(*column));
+                        if let (Some(row), Some(column)) = cell {
+                            this.open_cell(row, column, None, window, cx);
+                        }
+                    }
+                    TableEvent::MoveColumn(from, to) => follow_column(grid, *from, *to, cx),
+                    _ => {}
+                });
             Drawn {
                 grid,
                 filter,
+                sorting: None,
                 mode: Mode::Off,
                 typing: None,
                 _events: events,
@@ -906,8 +963,12 @@ impl DatabaseView {
             return;
         };
         grid.update(cx, |grid, cx| {
-            if let Some((row, column)) = grid.selected_cell() {
-                grid.delegate().copy(row, column, cx);
+            let Some((row, column)) = grid.selected_cell() else {
+                return;
+            };
+            let grid = grid.delegate();
+            if let (Some(row), Some(column)) = (grid.row(row), grid.data_column(column)) {
+                grid.copy(row, column, cx);
             }
         });
     }
@@ -1246,6 +1307,7 @@ pub(super) fn seconds(ms: u64) -> String {
 /// "10 rows · 0.04 s"
 pub(super) fn outcome(finished: &Finished, results: &Results, cx: &App) -> String {
     let left = results.part(cx).filter(|_| results.tab == Tab::Results);
+    let left = left.filter(|part| part.filtered);
     let left = left.and_then(|part| Some((part.rows?.len(), part.set.rows.len())));
     let rows = match left {
         Some((left, all)) => Some(
