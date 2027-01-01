@@ -49,6 +49,8 @@ pub(super) trait Page: Sized + 'static {
     /// again what it changed. Its script ends with `rows::WRITTEN`, the only
     /// proof that it did, and always is run with care.
     const SAYS_WRITTEN: bool = false;
+    /// `after_cancel` also runs when the script failed by itself.
+    const REOPENS_FAILED: bool = false;
     /// The most of the dialog's room that its script takes: the fields are
     /// before it.
     const SCRIPT_SHARE: f32 = 0.5;
@@ -79,6 +81,11 @@ pub(super) trait Page: Sized + 'static {
         None
     }
 
+    /// What to say, before its text, if `after_cancel` couldn't run.
+    fn still_closed(&self) -> String {
+        t("The database may still accept only one connection. Run this on the server to open it to everyone again:").into()
+    }
+
     /// What stopping the script may leave behind.
     fn if_stopped(&self, _: &App) -> String {
         t("What it already did outside a transaction stays.").into()
@@ -102,11 +109,18 @@ pub(super) trait Page: Sized + 'static {
 
 pub(super) type Ended = Rc<dyn Fn(Outcome, Duration, &mut Window, &mut App)>;
 
+/// What opens a database to everyone again, and what to say if it can't run.
+#[derive(Clone)]
+pub(super) struct Reopen {
+    sql: String,
+    warning: String,
+}
+
 /// Taken when the script was sent: the fields may change while it runs.
 struct Run {
     started: Instant,
     stopping: bool,
-    after_cancel: Option<String>,
+    after_cancel: Option<Reopen>,
     if_stopped: String,
     ended: Option<Ended>,
     /// From 0 to 100, when the server says.
@@ -144,7 +158,7 @@ pub(super) struct Runner<F: Page> {
     /// What the last script may have left behind, stopped or failed.
     left: Option<String>,
     /// What would open to everyone a database that may still be closed.
-    closed: Option<String>,
+    pub(super) closed: Option<Reopen>,
     run_focus: FocusHandle,
     close_focus: FocusHandle,
     _work: Task<()>,
@@ -291,7 +305,10 @@ fn follow<F: Page>(
     })
 }
 
-const STILL_CLOSED: &str = "The database may still accept only one connection. Run this on the server to open it to everyone again:";
+/// Whether `after_cancel` is due.
+fn leaves_closed<F: Page>(finished: &Finished) -> bool {
+    finished.cancelled || F::REOPENS_FAILED && finished.failed
+}
 
 /// What a stopped script left to do: `answer` is the server's, on the script's
 /// own connection. If that one is gone, `sql` runs once on another. Whether it
@@ -311,10 +328,10 @@ async fn left_done(
     matches!(driver.query(sql).recv().await, Ok(Ok(_)))
 }
 
-/// `STILL_CLOSED` without the dialog that would show it, in the window the
-/// screen is in by now.
-fn warn_closed(view: &WeakEntity<DatabaseView>, sql: &str, cx: &mut AsyncWindowContext) {
-    let text = format!("{}\n{sql}", t(STILL_CLOSED));
+/// The same as `render_closed` without its dialog, in the window the screen is
+/// in by now.
+fn warn_closed(view: &WeakEntity<DatabaseView>, closed: &Reopen, cx: &mut AsyncWindowContext) {
+    let text = format!("{}\n{}", closed.warning, closed.sql);
     let told = view.update_in(cx, |_, window, cx| warn(text.clone(), window, cx));
     if told.is_err() {
         let _ = cx.update(|window, cx| warn(text, window, cx));
@@ -467,7 +484,7 @@ impl<F: Page> Runner<F> {
     fn reopen(
         &self,
         driver: Option<&Driver>,
-        after_cancel: Option<String>,
+        after_cancel: Option<Reopen>,
         at_work: Option<Rc<()>>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -475,18 +492,18 @@ impl<F: Page> Runner<F> {
         let (view, origin) = (self.view.clone(), self.origin.clone());
         let answer = after_cancel
             .as_ref()
-            .and_then(|sql| Some(driver?.query(sql.clone())));
+            .and_then(|reopen| Some(driver?.query(reopen.sql.clone())));
         cx.spawn_in(window, async move |this, cx| {
-            if let Some(sql) = after_cancel
-                && !left_done(answer, &origin, sql.clone()).await
+            if let Some(reopen) = after_cancel
+                && !left_done(answer, &origin, reopen.sql.clone()).await
             {
                 let told = this.update(cx, |this, cx| {
-                    this.closed = Some(sql.clone());
+                    this.closed = Some(reopen.clone());
                     cx.notify();
                 });
                 // The dialog was closed meanwhile.
                 if told.is_err() {
-                    warn_closed(&view, &sql, cx);
+                    warn_closed(&view, &reopen, cx);
                 }
             }
             // Until here, so that quitting still asks.
@@ -513,7 +530,7 @@ impl<F: Page> Runner<F> {
             let how = how::<F>(self.written, Some(&finished), &self.said);
             ended(how, finished.elapsed, window, cx);
         }
-        if finished.cancelled {
+        if leaves_closed::<F>(&finished) {
             self.reopen(
                 self.driver.as_ref(),
                 run.after_cancel,
@@ -576,7 +593,10 @@ impl<F: Page> Runner<F> {
         self.run = Some(Run {
             started: Instant::now(),
             stopping: false,
-            after_cancel: self.form.after_cancel(cx),
+            after_cancel: self.form.after_cancel(cx).map(|sql| Reopen {
+                sql,
+                warning: self.form.still_closed(),
+            }),
             if_stopped: self.form.if_stopped(cx),
             ended: self.form.ended(),
             percent: None,
@@ -665,8 +685,8 @@ impl<F: Page> Runner<F> {
             while let Ok(event) = events.recv().await {
                 match event {
                     Event::Finished(finished) if !finished.lost => {
-                        left = left.filter(|_| finished.cancelled);
-                        answer = left.clone().map(|sql| driver.query(sql));
+                        left = left.filter(|_| leaves_closed::<F>(&finished));
+                        answer = left.clone().map(|reopen| driver.query(reopen.sql));
                         end = Some(finished);
                         break;
                     }
@@ -681,10 +701,10 @@ impl<F: Page> Runner<F> {
                 let how = how::<F>(written, end.as_ref(), &said);
                 let _ = cx.update(|window, cx| ended(how, started.elapsed(), window, cx));
             }
-            if let Some(sql) = left
-                && !left_done(answer, &origin, sql.clone()).await
+            if let Some(reopen) = left
+                && !left_done(answer, &origin, reopen.sql.clone()).await
             {
-                warn_closed(&view, &sql, cx);
+                warn_closed(&view, &reopen, cx);
             }
             // Until here, so that quitting still asks.
             drop(at_work);
@@ -740,7 +760,7 @@ impl<F: Page> Runner<F> {
 
     /// The statement that lets everyone back into the database, to run by hand.
     fn render_closed(&self) -> Option<Div> {
-        let sql = self.closed.clone()?;
+        let Reopen { sql, warning } = self.closed.clone()?;
         let copied = sql.clone();
         let copy = Button::new("database-form-copy-reopen")
             .debug_selector(|| "database-form-copy-reopen".into())
@@ -754,7 +774,7 @@ impl<F: Page> Runner<F> {
             v_flex()
                 .debug_selector(|| "database-form-closed".into())
                 .gap_1()
-                .child(line(t(STILL_CLOSED), ui::warning()))
+                .child(line(warning, ui::warning()))
                 .child(ui::well_box().px_3().py_2().child(sql))
                 .child(h_flex().child(copy)),
         )

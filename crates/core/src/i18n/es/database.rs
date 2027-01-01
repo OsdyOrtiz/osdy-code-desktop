@@ -457,6 +457,7 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
             "No se puede generar el script de “{name}”: su definición está cifrada o este inicio de sesión no puede verla."
         }
         "Copy name" => "Copiar nombre",
+        "New query" => "Nueva consulta",
         "Use this database" => "Usar esta base de datos",
         "New database…" => "Nueva base de datos…",
         "Restore…" => "Restaurar…",
@@ -557,6 +558,12 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
         }
         "This login can't see where its files are. Find out before detaching it: without them it can't be attached again." => {
             "Este inicio de sesión no puede ver dónde están sus archivos. Averígualo antes de separarla: sin ellos no se puede volver a adjuntar."
+        }
+        "While someone is using it the script fails after about 20 seconds and changes nothing." => {
+            "Mientras alguien la use, el script falla a los 20 segundos, más o menos, y no cambia nada."
+        }
+        "“{name}” couldn't be opened to everyone again and may still be in SINGLE_USER: only one connection can use it, maybe someone else's already. Run this on the server to open it:" => {
+            "No se pudo volver a abrir “{name}” a todos y puede que siga en SINGLE_USER: solo una conexión puede usarla, y quizá ya sea la de otra persona. Ejecuta esto en el servidor para abrirla:"
         }
         _ => return None,
     })

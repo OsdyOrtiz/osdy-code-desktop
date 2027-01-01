@@ -421,6 +421,7 @@ fn filtered(rows: Vec<Row>, typed: &str) -> Vec<Row> {
 #[derive(Debug, PartialEq)]
 enum Choice {
     Open(&'static str, Form),
+    NewQuery,
     Use,
     ScriptAs,
     /// The submenu of [`tasks`].
@@ -438,7 +439,7 @@ fn choices(node: &Node, system: bool) -> [Vec<Choice>; 6] {
     let open = node.use_script().is_some();
     let mut first = vec![Open("New database…", Form::CreateDatabase)];
     if open {
-        first.push(Use);
+        first.extend([NewQuery, Use]);
     }
     if !node.script_as().is_empty() {
         first.push(ScriptAs);
@@ -470,6 +471,10 @@ fn tasks(node: &Node, system: bool) -> [Vec<(&'static str, Form, bool)>; 4] {
         database: of(),
         offline,
     };
+    let detach = Form::Detach {
+        database: of(),
+        offline,
+    };
     let restore = Form::Restore {
         database: Some(of()),
     };
@@ -482,7 +487,7 @@ fn tasks(node: &Node, system: bool) -> [Vec<(&'static str, Form, bool)>; 4] {
         table: None,
     };
     [
-        vec![("Detach…", Form::Detach { database: of() }, own)],
+        vec![("Detach…", detach, own || offline)],
         vec![
             ("Take offline…", state(true), own),
             ("Bring online…", state(false), offline),
@@ -627,8 +632,9 @@ impl DatabaseView {
         self.refresh_explorer(None, cx);
     }
 
-    /// Read again the open folders, or only those from `under` down. The
-    /// closed ones are forgotten, so opening them reads them.
+    /// Read again the open folders, or only those from `under` down; of a
+    /// database, also the folder that says how it is. The closed ones are
+    /// forgotten, so opening them reads them.
     fn refresh_explorer(&mut self, under: Option<&str>, cx: &mut Context<Self>) {
         if self.explorer.link.is_none() {
             return;
@@ -644,6 +650,9 @@ impl DatabaseView {
             inside = inside.filter(|depth| row.depth > *depth);
             if under == Some(entry.key.as_str()) {
                 inside = Some(row.depth);
+                if entry.node.kind() == Kind::Database {
+                    again.extend(row.parent.clone());
+                }
             }
             if self.explorer.expanded.contains(&entry.key) {
                 open.insert(entry.key.clone());

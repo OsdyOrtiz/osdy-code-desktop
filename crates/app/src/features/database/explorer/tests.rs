@@ -486,11 +486,11 @@ fn using_a_database_is_a_run_of_the_editors_connection(cx: &mut TestAppContext) 
     let temp = Temp::new();
     let (view, cx, mut server, dialed) = connect(cx, &temp);
     dialed.answer(cx, "sys.databases", DATABASES);
-    pick(cx, "database-node-ventas", 2);
+    pick(cx, "database-node-ventas", 3);
     assert_eq!(server.ran().unwrap(), ["USE [ventas]\n"]);
     assert_eq!(text(&view, cx), "");
-    // Disabled while something runs: the second one is Script as.
-    pick(cx, "database-node-ventas", 8);
+    // Disabled while something runs: the third one is Script as.
+    pick(cx, "database-node-ventas", 9);
     assert!(server.ran().is_none());
     let copied = cx.read_from_clipboard().and_then(|item| item.text());
     assert_eq!(copied.as_deref(), Some("[ventas]"));
@@ -498,6 +498,33 @@ fn using_a_database_is_a_run_of_the_editors_connection(cx: &mut TestAppContext) 
     view.read_with(cx, |view, _| {
         assert_eq!(view.query().database.as_deref(), Some("ventas"));
     });
+}
+
+#[gpui_kit::test]
+fn a_new_query_opens_on_the_database_and_leaves_the_shown_one_alone(cx: &mut TestAppContext) {
+    let temp = Temp::new();
+    let (view, cx, mut server, dialed) = connect(cx, &temp);
+    dialed.answer(cx, "sys.databases", DATABASES);
+    write(&view, cx, "SELECT 'mine'");
+    run(&view, cx);
+    assert_eq!(server.ran().unwrap(), ["SELECT 'mine'"]);
+    let before = view.read_with(cx, |view, _| view.query().database.clone());
+
+    // Also while the shown one runs: it has a connection of its own.
+    pick(cx, "database-node-ventas", 2);
+    assert_eq!(text(&view, cx), "");
+    view.read_with(cx, |view, cx| {
+        assert_eq!((view.queries.len(), view.active), (2, 1));
+        assert_eq!(view.query().database.as_deref(), Some("ventas"));
+        let first = &view.queries[0];
+        let script = first.script.editor.read(cx).text().to_string();
+        assert_eq!(script, "SELECT 'mine'");
+        assert!(first.is_running() && first.database == before);
+    });
+    assert!(server.sent.next().is_none());
+    let mut own = dialed.0.borrow_mut().pop().unwrap();
+    own.answer(cx, [Event::Connected(session())]);
+    assert_eq!(own.ran().unwrap(), ["USE [ventas]\n"]);
 }
 
 #[gpui_kit::test]
@@ -611,7 +638,7 @@ fn a_menu_opens_a_form_but_not_over_a_system_database(cx: &mut TestAppContext) {
         cx.run_until_parked();
     };
     // Over "Tasks", "Copy name".
-    pick(cx, "database-node-master", 6);
+    pick(cx, "database-node-master", 7);
     assert!(!asks(cx));
     let copied = cx.read_from_clipboard().and_then(|item| item.text());
     assert_eq!(copied.as_deref(), Some("[master]"));
@@ -620,14 +647,14 @@ fn a_menu_opens_a_form_but_not_over_a_system_database(cx: &mut TestAppContext) {
     close(cx);
     // The first of ventas's tasks is Detach, on a connection of its own.
     let dials = dialed.count();
-    script_as(cx, "database-node-ventas", 4, 1);
+    script_as(cx, "database-node-ventas", 5, 1);
     assert!(asks(cx));
     assert_eq!(dialed.count(), dials + 1);
     dialed.tell(cx, Event::Connected(session()));
     dialed.answer(cx, "sys.master_files", &[]);
     close(cx);
-    // The only one of an offline one's brings it back, and asks nothing.
-    script_as(cx, "database-node-vieja", 2, 1);
+    // The second of an offline one's brings it back, and asks nothing.
+    script_as(cx, "database-node-vieja", 2, 2);
     assert_eq!(dialed.count(), dials + 2);
     dialed.tell(cx, Event::Connected(session()));
     assert!(asks(cx) && dialed.asked().is_none());
@@ -645,7 +672,7 @@ fn a_databases_menu_is_in_groups_and_hides_what_does_not_apply() {
     let of = |name: &str| name.to_string();
     let found = choices(&database("ventas", "ONLINE", "1"), false);
     let expected = [
-        vec![new(), Use, ScriptAs],
+        vec![new(), NewQuery, Use, ScriptAs],
         vec![Tasks],
         vec![Diagram, Search],
         vec![
@@ -669,7 +696,7 @@ fn a_databases_menu_is_in_groups_and_hides_what_does_not_apply() {
     assert_eq!(found, expected);
     // Nothing of a system database is written to from here.
     let expected = [
-        vec![new(), Use],
+        vec![new(), NewQuery, Use],
         vec![Tasks],
         vec![Diagram, Search],
         vec![],
@@ -699,7 +726,13 @@ fn a_databases_tasks_are_all_shown_and_only_the_ones_it_takes_enabled() {
         offline,
     };
     let groups = [
-        vec![("Detach…", Form::Detach { database: of() })],
+        vec![(
+            "Detach…",
+            Form::Detach {
+                database: of(),
+                offline: false,
+            },
+        )],
         vec![
             ("Take offline…", state(true)),
             ("Bring online…", state(false)),
@@ -740,7 +773,7 @@ fn a_databases_tasks_are_all_shown_and_only_the_ones_it_takes_enabled() {
     ];
     for (state, open, system, enabled) in [
         ("ONLINE", "1", false, ONLINE),
-        ("OFFLINE", "0", false, &["Bring online…"]),
+        ("OFFLINE", "0", false, &["Detach…", "Bring online…"]),
         // It only reads.
         ("ONLINE", "1", true, &["Generate scripts…"]),
         ("OFFLINE", "0", true, &[]),
@@ -749,7 +782,13 @@ fn a_databases_tasks_are_all_shown_and_only_the_ones_it_takes_enabled() {
         ("ONLINE", "0", false, &[]),
     ] {
         let expected = groups.clone().map(|group| {
-            let ready = |(label, form)| (label, form, enabled.contains(&label));
+            let ready = |(label, mut form)| {
+                // Nobody can be using it then.
+                if let Form::Detach { offline, .. } = &mut form {
+                    *offline = state == "OFFLINE" && !system;
+                }
+                (label, form, enabled.contains(&label))
+            };
             group.into_iter().map(ready).collect::<Vec<_>>()
         });
         let found = tasks(&database("a", state, open), system);
@@ -758,15 +797,44 @@ fn a_databases_tasks_are_all_shown_and_only_the_ones_it_takes_enabled() {
 }
 
 #[gpui_kit::test]
-fn a_databases_refresh_reads_only_what_is_open_in_it(cx: &mut TestAppContext) {
+fn a_databases_refresh_reads_its_state_and_what_is_open_in_it(cx: &mut TestAppContext) {
     let temp = Temp::new();
     let (_view, cx, _server, dialed) = connect(cx, &temp);
     with_tables(cx, &dialed);
+    click(cx, "database-node-Views");
+    dialed.answer(cx, "sys.views", &[]);
+    click(cx, "database-node-Views");
     // The last one.
-    pick(cx, "database-node-ventas", 10);
+    pick(cx, "database-node-ventas", 11);
+    dialed.answer(cx, "sys.databases", DATABASES);
     dialed.answer(cx, "sys.tables", &[&["dbo", "nueva"]]);
     assert!(dialed.asked().is_none());
     assert!(shown(cx, "database-node-dbo.nueva"));
+}
+
+#[gpui_kit::test]
+fn refreshing_an_offline_database_finds_it_online(cx: &mut TestAppContext) {
+    let temp = Temp::new();
+    let (view, cx, _server, dialed) = connect(cx, &temp);
+    with_tables(cx, &dialed);
+    // New database, Tasks, Copy name, Refresh.
+    pick(cx, "database-node-vieja", 4);
+    let now: &[&[&str]] = &[
+        &["NULL", "ventas", "ONLINE", "1"],
+        &["NULL", "vieja", "ONLINE", "1"],
+    ];
+    dialed.answer(cx, "sys.databases", now);
+    assert!(dialed.asked().is_none(), "what is open elsewhere was read");
+    assert!(shown(cx, "database-node-dbo.clientes"));
+    view.read_with(cx, |view, _| {
+        let node = view.selected_node().unwrap();
+        assert_eq!((node.name.as_str(), node.detail.as_str()), ("vieja", ""));
+    });
+    // It can be opened now.
+    cx.simulate_keystrokes("right right");
+    cx.run_until_parked();
+    let folder = view.read_with(cx, |view, _| view.selected_node().unwrap().clone());
+    assert_eq!(folder.database.as_deref(), Some("vieja"));
 }
 
 #[gpui_kit::test]

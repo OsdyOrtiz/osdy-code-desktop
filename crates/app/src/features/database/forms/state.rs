@@ -122,10 +122,12 @@ pub(super) fn ask_who<F: Page>(
     );
 }
 
-/// Who is in it, and whether to `close` their connections.
+/// Who is in it, and whether to `close` their connections; `unclosed` is what
+/// happens without that.
 pub(super) fn who<F: Page>(
     using: Option<&Using>,
     close: bool,
+    unclosed: &'static str,
     cx: &mut Context<Runner<F>>,
     set: fn(&mut F, bool),
 ) -> [Div; 2] {
@@ -138,10 +140,7 @@ pub(super) fn who<F: Page>(
             "All of them are cut off, this window's too and the ones that use it from another database, and what they haven't committed is undone.",
             ui::warning(),
         ),
-        false => (
-            "While someone is using it the script fails at once and changes nothing.",
-            ui::muted(),
-        ),
+        false => (unclosed, ui::muted()),
     };
     let check = check(
         "database-form-close-connections",
@@ -205,9 +204,13 @@ impl Page for SetState {
                 t("Nobody can use it until it is brought online again. Its files stay as they are."),
                 ui::fg(),
             ))
-            .children(who(form.using.as_ref(), form.close, cx, |form, on| {
-                form.close = on;
-            }))
+            .children(who(
+                form.using.as_ref(),
+                form.close,
+                "While someone is using it the script fails at once and changes nothing.",
+                cx,
+                |form, on| form.close = on,
+            ))
     }
 }
 

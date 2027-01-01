@@ -58,6 +58,8 @@ pub(super) enum Form {
     /// Take a database out of the server.
     Detach {
         database: String,
+        /// Nobody can be using it.
+        offline: bool,
     },
     CreateLogin,
     /// Password, enabled or not, and server roles.
@@ -104,8 +106,8 @@ impl DatabaseView {
             Form::SetState { database, offline } => {
                 self.open_on_master(SetState::new(database, offline), window, cx);
             }
-            Form::Detach { database } => {
-                self.open_on_master(Detach::new(database), window, cx);
+            Form::Detach { database, offline } => {
+                self.open_on_master(Detach::new(database, offline), window, cx);
             }
             Form::CreateLogin => {
                 open(self, CreateLogin::new, window, cx);

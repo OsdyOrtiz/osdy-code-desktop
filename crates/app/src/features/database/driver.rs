@@ -882,6 +882,11 @@ fn problem(error: &Error) -> Problem {
 
 #[cfg(test)]
 mod tests {
+    use std::panic::resume_unwind;
+
+    use gentle_core::sql::batches::split;
+    use gentle_core::sql::scripts::{Detach, SetState};
+    use gentle_core::sql::{ident, literal};
     use mssql_tds::error::TimeoutErrorType;
     use mssql_tds::security::SecurityError;
     use mssql_tds::test_client_support::{
@@ -1449,13 +1454,12 @@ mod tests {
         assert!(events.recv_blocking().is_err());
     }
 
-    /// Everything the scripted server can't show. It only touches `tempdb`:
-    /// `OSDY_SQL_SERVER=… OSDY_SQL_USER=… OSDY_SQL_PASSWORD=… cargo test -p
-    /// gentle-shell-gpui real_server -- --ignored`.
-    #[test]
-    #[ignore = "needs a SQL Server"]
-    fn real_server() {
-        let var = |name: &str| std::env::var(name).expect(name);
+    fn var(name: &str) -> String {
+        std::env::var(name).expect(name)
+    }
+
+    /// A connection to the environment's server, on `database`.
+    fn real(database: &str) -> (Driver, Receiver<Event>, Session) {
         let connection = Connection {
             id: "1".into(),
             name: String::new(),
@@ -1463,7 +1467,7 @@ mod tests {
             auth: Auth::Sql {
                 user: var("OSDY_SQL_USER"),
             },
-            database: "tempdb".into(),
+            database: database.into(),
             encryption: Encryption::Mandatory,
             trust_certificate: true,
             production: false,
@@ -1472,11 +1476,21 @@ mod tests {
         let Event::Connected(session) = events.recv_blocking().unwrap() else {
             panic!("could not connect");
         };
+        (driver, events, session)
+    }
+
+    /// Everything the scripted server can't show. It only touches `tempdb`:
+    /// `OSDY_SQL_SERVER=… OSDY_SQL_USER=… OSDY_SQL_PASSWORD=… cargo test -p
+    /// gentle-shell-gpui real_server -- --ignored`.
+    #[test]
+    #[ignore = "needs a SQL Server"]
+    fn real_server() {
+        let (driver, events, session) = real("tempdb");
         assert_eq!(session.database, "tempdb");
         assert!(session.id > 0 && !session.version.is_empty() && !session.login.is_empty());
 
         let run = |script: &str| {
-            driver.run(gentle_core::sql::batches::split(script), OnError::Continue);
+            driver.run(split(script), OnError::Continue);
             until_finished(&events)
         };
         let results = |seen: &[Event]| -> Vec<ResultSet> {
@@ -1509,7 +1523,7 @@ mod tests {
 
         let started = Instant::now();
         driver.run(
-            gentle_core::sql::batches::split("WAITFOR DELAY '00:01:00'\nGO\nSELECT 1"),
+            split("WAITFOR DELAY '00:01:00'\nGO\nSELECT 1"),
             OnError::Continue,
         );
         std::thread::sleep(Duration::from_secs(1));
@@ -1572,9 +1586,212 @@ mod tests {
             assert_eq!(set.rows[0][0].as_deref(), Some(expected), "{sql}");
         }
 
-        // The driver gives up past 10,000 statements that answer nothing.
+        // The driver gives up past 10,000 statements that answer nothing
+        // (`ProblemKind::SilentLoop`): told, and the connection ends.
         let (_, finished) = run("SET NOCOUNT ON\nDECLARE @i int = 0\n\
              WHILE @i < 20000 SET @i += 1");
-        assert!(!finished.failed);
+        assert!(finished.failed && finished.lost);
+        let Ok(Event::Lost(problem)) = events.recv_blocking() else {
+            panic!("it says why it closed");
+        };
+        assert_eq!(problem.kind, ProblemKind::SilentLoop);
+    }
+
+    /// A database on a real server that may be detached, and how to have it
+    /// back.
+    struct Disposable {
+        name: String,
+        snapshot: String,
+        /// `CREATE DATABASE … FOR ATTACH`, with the files it had.
+        attach: String,
+        /// `CREATE DATABASE … AS SNAPSHOT OF`.
+        take_snapshot: String,
+    }
+
+    impl Disposable {
+        /// Refuses one that isn't as this test leaves it, or has a snapshot.
+        fn read(name: String) -> Self {
+            let (driver, _events, _) = real("master");
+            let text = literal(&name);
+            let files = ask(
+                &driver,
+                format!(
+                    "SELECT f.physical_name, f.name, f.type_desc FROM sys.master_files AS f
+WHERE f.database_id = DB_ID({text}) ORDER BY f.file_id;"
+                ),
+            );
+            assert!(!files.is_empty(), "its files can't be seen");
+            let snapshot = format!("{name}_osdy_snapshot");
+            let snapshots = ask(
+                &driver,
+                format!(
+                    "SELECT name FROM sys.databases
+WHERE source_database_id = DB_ID({text}) OR name = {};",
+                    literal(&snapshot)
+                ),
+            );
+            assert!(snapshots.is_empty(), "it already has a snapshot");
+            assert_eq!(state(&driver, &name), OPEN, "it isn't open to everyone");
+            let (mut all, mut data) = (Vec::new(), Vec::new());
+            for file in &files {
+                let [path, logical, kind] = &file[..] else {
+                    panic!("three columns");
+                };
+                all.push(format!("(FILENAME = {})", literal(path)));
+                if kind == "ROWS" {
+                    let sparse = literal(&format!("{path}.osdy_snapshot"));
+                    data.push(format!("(NAME = {}, FILENAME = {sparse})", ident(logical)));
+                }
+            }
+            let of = ident(&name);
+            Self {
+                attach: format!("CREATE DATABASE {of} ON {} FOR ATTACH;", all.join(", ")),
+                take_snapshot: format!(
+                    "CREATE DATABASE {} ON {} AS SNAPSHOT OF {of};",
+                    ident(&snapshot),
+                    data.join(", ")
+                ),
+                snapshot,
+                name,
+            }
+        }
+
+        /// Whatever happened: attached, without the snapshot, online and open
+        /// to everyone. On a connection of its own.
+        fn give_back(&self) -> [String; 2] {
+            let (driver, events, _) = real("master");
+            let (name, text) = (ident(&self.name), literal(&self.name));
+            let script = format!(
+                "IF DB_ID({text}) IS NULL
+    {}
+GO
+IF DB_ID({}) IS NOT NULL
+    DROP DATABASE {};
+GO
+IF EXISTS (SELECT 1 FROM sys.databases WHERE name = {text} AND state_desc = N'OFFLINE')
+    ALTER DATABASE {name} SET ONLINE;
+GO
+IF EXISTS (SELECT 1 FROM sys.databases WHERE name = {text} AND user_access_desc <> N'MULTI_USER')
+    ALTER DATABASE {name} SET MULTI_USER;",
+                self.attach,
+                literal(&self.snapshot),
+                ident(&self.snapshot)
+            );
+            driver.run(split(&script), OnError::Continue);
+            let (seen, _) = until_finished(&events);
+            assert!(errors(&seen).is_empty(), "{:?}", errors(&seen));
+            assert!(state(&driver, &self.snapshot)[0].is_empty());
+            state(&driver, &self.name)
+        }
+    }
+
+    const OPEN: [&str; 2] = ["ONLINE", "MULTI_USER"];
+
+    fn ask(driver: &Driver, sql: String) -> Vec<Vec<String>> {
+        let set = driver.query(sql).recv_blocking().unwrap().unwrap();
+        let rows = set.rows.into_iter();
+        rows.map(|row| row.into_iter().map(Option::unwrap_or_default).collect())
+            .collect()
+    }
+
+    /// Its state and who may enter; both empty if it isn't there.
+    fn state(driver: &Driver, name: &str) -> [String; 2] {
+        let sql = format!(
+            "SELECT state_desc, user_access_desc FROM sys.databases WHERE name = {};",
+            literal(name)
+        );
+        let row = ask(driver, sql).pop().unwrap_or_default();
+        row.try_into().unwrap_or_default()
+    }
+
+    fn errors(seen: &[Event]) -> Vec<(u32, &str)> {
+        let errors = seen.iter().filter_map(|event| match event {
+            Event::Message(message) if message.error => {
+                Some((message.number, message.text.as_str()))
+            }
+            _ => None,
+        });
+        errors.collect()
+    }
+
+    /// The scripts of Detach. It detaches and attaches again the database named
+    /// by `OSDY_SQL_DISPOSABLE`, and cuts off whoever is in it; its owner is
+    /// then this login. Without that variable it refuses to run:
+    /// `OSDY_SQL_SERVER=… OSDY_SQL_USER=… OSDY_SQL_PASSWORD=…
+    /// OSDY_SQL_DISPOSABLE=… cargo test -p gentle-shell-gpui real_detach --
+    /// --ignored --nocapture`, which shows how to attach it by hand.
+    #[test]
+    #[ignore = "needs a SQL Server with a database to detach"]
+    fn real_detach() {
+        let name = var("OSDY_SQL_DISPOSABLE");
+        let detach = |offline, close_connections| {
+            let detach = Detach {
+                database: name.clone(),
+                offline,
+                close_connections,
+            };
+            // Refuses a system database, before anything is sent.
+            detach.script().unwrap()
+        };
+        let (free, closing, offline) = (
+            detach(false, false),
+            detach(false, true),
+            detach(true, false),
+        );
+        let disposable = Disposable::read(name.clone());
+        // Needed if this process is killed.
+        eprintln!("{}", disposable.attach);
+
+        let steps = catch_unwind(AssertUnwindSafe(|| {
+            let (driver, events, _) = real("master");
+            // As the forms run them.
+            let run = |script: &str| {
+                driver.run(split(script), OnError::Stop);
+                until_finished(&events)
+            };
+            let done = |step: &str, script: &str| {
+                let (seen, finished) = run(script);
+                assert!(!finished.failed, "{step}: {:?}", errors(&seen));
+            };
+            let detached = |step: &str, script: &str| {
+                done(step, script);
+                assert_eq!(state(&driver, &name), ["", ""], "{step}");
+                done("attaching it back", &disposable.attach);
+                assert_eq!(state(&driver, &name), OPEN, "{step}");
+            };
+
+            detached("free", &free);
+
+            let in_use = real(&name);
+            assert_eq!(in_use.2.database, name);
+            detached("in use, closing", &closing);
+            drop(in_use);
+
+            done("taking the snapshot", &disposable.take_snapshot);
+            let (seen, finished) = run(&closing);
+            assert!(finished.failed, "it was detached with a snapshot");
+            let told = errors(&seen);
+            assert!(told.iter().any(|(number, _)| *number == 3709), "{told:?}");
+            assert_eq!(state(&driver, &name), OPEN, "after failing");
+            let drop_snapshot = format!("DROP DATABASE {};", ident(&disposable.snapshot));
+            done("dropping the snapshot", &drop_snapshot);
+
+            let take_offline = SetState {
+                database: name.clone(),
+                offline: true,
+                close_connections: true,
+            };
+            done("taking it offline", &take_offline.script().unwrap());
+            assert_eq!(state(&driver, &name)[0], "OFFLINE");
+            detached("offline", &offline);
+        }));
+        let left = catch_unwind(AssertUnwindSafe(|| disposable.give_back()));
+        if let Err(failed) = steps {
+            if !matches!(&left, Ok(state) if *state == OPEN) {
+                eprintln!("and it wasn't left as it was: {left:?}");
+            }
+            resume_unwind(failed);
+        }
+        assert_eq!(left.unwrap(), OPEN, "it wasn't left as it was");
     }
 }

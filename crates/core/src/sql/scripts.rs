@@ -178,6 +178,8 @@ pub struct SetState {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Detach {
     pub database: String,
+    /// Nobody can be using it, so there is nobody to cut off.
+    pub offline: bool,
     /// As in [`SetState`].
     pub close_connections: bool,
 }
@@ -276,29 +278,39 @@ impl Detach {
     pub fn script(&self) -> Result<String, Missing> {
         let database = not_system(&self.database)?;
         let detach = format!("EXEC sp_detach_db @dbname = {};", literal(database));
-        let sql = if self.close_connections {
+        let sql = if self.closes() {
             format!(
                 "-- Cuts off everyone who is using it and undoes what they had not committed.
--- A failed detach must not end the batch: its last statement still has to run.
-SET XACT_ABORT OFF;
-ALTER DATABASE {} SET SINGLE_USER WITH ROLLBACK IMMEDIATE;
-{detach}
--- Still there only if that failed. No TRY/CATCH: it would keep only the last error, not the cause.
-{}",
+BEGIN TRY
+    ALTER DATABASE {} SET SINGLE_USER WITH ROLLBACK IMMEDIATE;
+    {detach}
+END TRY
+BEGIN CATCH
+    -- A failed detach leaves it closed to everyone else: open it again, and tell why it failed.
+{}
+    THROW;
+END CATCH;",
                 ident(database),
-                reopen_script(database)
+                reopen_script(database, "    ")
             )
+        } else if self.offline {
+            detach
         } else {
             format!(
-                "-- Fails, changing nothing, if someone is using it. Its files stay where they are.\n{detach}"
+                "-- While someone is using it, fails after about 20 seconds and changes nothing.\n{detach}"
             )
         };
         Ok(in_database("master", &sql))
     }
 
-    /// As [`Restore::after_cancel`].
+    fn closes(&self) -> bool {
+        self.close_connections && !self.offline
+    }
+
+    /// What to run if it didn't end well: a cancel skips the script's `CATCH`,
+    /// and what that one does may have failed.
     pub fn after_cancel(&self) -> Option<String> {
-        (self.close_connections).then(|| reopen_script(&self.database))
+        self.closes().then(|| reopen_script(&self.database, ""))
     }
 }
 
@@ -608,7 +620,7 @@ ALTER DATABASE {target} SET SINGLE_USER WITH ROLLBACK IMMEDIATE;
 {restore}
 -- Restored or not. No TRY/CATCH: it would keep only the last error, not the cause.
 {}",
-                reopen_script(&self.target)
+                reopen_script(&self.target, "")
             ),
         ))
     }
@@ -616,14 +628,15 @@ ALTER DATABASE {target} SET SINGLE_USER WITH ROLLBACK IMMEDIATE;
     /// What to run after cancelling a restore that closed the connections: the
     /// cancel also skipped the script's own last statement.
     pub fn after_cancel(&self) -> Option<String> {
-        (self.replace && self.close_connections).then(|| reopen_script(&self.target))
+        (self.replace && self.close_connections).then(|| reopen_script(&self.target, ""))
     }
 }
 
-fn reopen_script(database: &str) -> String {
+/// Each of its lines after `indent`: a name may have lines of its own.
+fn reopen_script(database: &str, indent: &str) -> String {
     format!(
-        "IF EXISTS (SELECT 1 FROM sys.databases WHERE name = {} AND state_desc = N'ONLINE')
-    ALTER DATABASE {} SET MULTI_USER;",
+        "{indent}IF EXISTS (SELECT 1 FROM sys.databases WHERE name = {} AND state_desc = N'ONLINE')
+{indent}    ALTER DATABASE {} SET MULTI_USER;",
         literal(database),
         ident(database)
     )
@@ -1914,6 +1927,7 @@ ALTER DATABASE [a] SET OFFLINE WITH NO_WAIT;"
     fn a_database_is_detached_from_master_and_reopened_if_it_could_not_be() {
         let detach = |database: &str, close_connections| Detach {
             database: database.into(),
+            offline: false,
             close_connections,
         };
         let free = detach("It's]\nGO", false);
@@ -1921,7 +1935,7 @@ ALTER DATABASE [a] SET OFFLINE WITH NO_WAIT;"
             free.script().unwrap(),
             "USE [master]
 GO
--- Fails, changing nothing, if someone is using it. Its files stay where they are.
+-- While someone is using it, fails after about 20 seconds and changes nothing.
 EXEC sp_detach_db @dbname = N'It''s]\nGO';"
         );
         assert_eq!(free.after_cancel(), None);
@@ -1932,18 +1946,35 @@ EXEC sp_detach_db @dbname = N'It''s]\nGO';"
             "USE [master]
 GO
 -- Cuts off everyone who is using it and undoes what they had not committed.
--- A failed detach must not end the batch: its last statement still has to run.
-SET XACT_ABORT OFF;
-ALTER DATABASE [It's]]\nGO] SET SINGLE_USER WITH ROLLBACK IMMEDIATE;
-EXEC sp_detach_db @dbname = N'It''s]\nGO';
--- Still there only if that failed. No TRY/CATCH: it would keep only the last error, not the cause.
-IF EXISTS (SELECT 1 FROM sys.databases WHERE name = N'It''s]\nGO' AND state_desc = N'ONLINE')
+BEGIN TRY
+    ALTER DATABASE [It's]]\nGO] SET SINGLE_USER WITH ROLLBACK IMMEDIATE;
+    EXEC sp_detach_db @dbname = N'It''s]\nGO';
+END TRY
+BEGIN CATCH
+    -- A failed detach leaves it closed to everyone else: open it again, and tell why it failed.
+    IF EXISTS (SELECT 1 FROM sys.databases WHERE name = N'It''s]\nGO' AND state_desc = N'ONLINE')
+        ALTER DATABASE [It's]]\nGO] SET MULTI_USER;
+    THROW;
+END CATCH;"
+        );
+        // A cancel skips the CATCH.
+        assert_eq!(
+            closing.after_cancel().unwrap(),
+            "IF EXISTS (SELECT 1 FROM sys.databases WHERE name = N'It''s]\nGO' AND state_desc = N'ONLINE')
     ALTER DATABASE [It's]]\nGO] SET MULTI_USER;"
         );
-        // Its last statement, which a cancel skips.
-        let left = closing.after_cancel().unwrap();
-        assert!(left.starts_with("IF EXISTS") && script.ends_with(&left));
-        for script in [free.script().unwrap(), script] {
+        // Whatever it was asked: there is nobody to cut off.
+        let offline = Detach {
+            offline: true,
+            ..closing
+        };
+        let out = offline.script().unwrap();
+        assert_eq!(
+            out,
+            "USE [master]\nGO\nEXEC sp_detach_db @dbname = N'It''s]\nGO';"
+        );
+        assert_eq!(offline.after_cancel(), None);
+        for script in [free.script().unwrap(), script, out] {
             assert_eq!(split(&script).len(), 2);
         }
         for refused in ["", " ", "master", "MODEL", "msdb ", "tempdb"] {

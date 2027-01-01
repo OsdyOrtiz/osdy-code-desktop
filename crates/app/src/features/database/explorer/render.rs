@@ -607,6 +607,13 @@ fn database_menu(
             let (of, database) = (node.clone(), node.name.clone());
             menu = match choice {
                 Choice::Open(label, form) => menu.item(item(label, open_form(form))),
+                Choice::NewQuery => {
+                    let act: Act = Box::new(move |this, window, cx| {
+                        let blank = String::new();
+                        this.open_in_new_query(blank, Some(database.clone()), window, cx);
+                    });
+                    menu.item(item("New query", act))
+                }
                 Choice::Use => {
                     let act: Act = Box::new(move |this, _, cx| this.use_database(&of, cx));
                     menu.item(item("Use this database", act).disabled(!can.switch))
@@ -677,7 +684,7 @@ fn open_form(form: Form) -> Act {
     Box::new(move |this, window, cx| this.open_form(form.clone(), window, cx))
 }
 
-/// Read again what is open from `entry` down.
+/// Read again what is open from `entry` down, and how a database is.
 fn refresh(entry: &Rc<Entry>) -> Act {
     let entry = entry.clone();
     Box::new(move |this, _, cx| this.refresh_explorer(Some(&entry.key), cx))
