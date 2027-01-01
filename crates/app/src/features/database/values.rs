@@ -77,7 +77,7 @@ pub fn text(value: ColumnValues) -> Option<String> {
                 "{} {}",
                 date(year_1900() + i64::from(value.days)),
                 time(&SqlTime {
-                    time_nanoseconds: milliseconds * 1_000_000,
+                    time_nanoseconds: milliseconds * (SECOND as u64 / 1_000),
                     scale: 3,
                 })
             )
@@ -91,7 +91,8 @@ pub fn text(value: ColumnValues) -> Option<String> {
     })
 }
 
-const SECOND: i64 = 1_000_000_000;
+/// In the unit of the driver's `time_nanoseconds`: despite its name, 100 ns.
+const SECOND: i64 = 10_000_000;
 const DAY: i64 = 86_400 * SECOND;
 
 fn year_one() -> i64 {
@@ -111,7 +112,7 @@ fn date(days: i64) -> String {
 /// With exactly `scale` fractional digits.
 fn time(value: &SqlTime) -> String {
     let seconds = value.time_nanoseconds / SECOND as u64;
-    let fraction = format!("{:09}", value.time_nanoseconds % SECOND as u64);
+    let fraction = format!("{:07}", value.time_nanoseconds % SECOND as u64);
     let digits = usize::from(value.scale.min(7));
     let point = if digits > 0 { "." } else { "" };
     format!(
@@ -183,9 +184,10 @@ mod tests {
     const DAYS: u32 = 738_915;
     const DAYS_1900: u16 = 45_320;
 
+    /// As the driver decodes it: in ticks of 100 ns.
     fn time(hour: u64, minute: u64, second: u64, nanoseconds: u64, scale: u8) -> SqlTime {
         SqlTime {
-            time_nanoseconds: ((hour * 60 + minute) * 60 + second) * 1_000_000_000 + nanoseconds,
+            time_nanoseconds: ((hour * 60 + minute) * 60 + second) * 10_000_000 + nanoseconds / 100,
             scale,
         }
     }
