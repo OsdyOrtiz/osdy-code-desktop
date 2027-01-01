@@ -430,6 +430,7 @@ enum Choice {
     ScriptAs,
     /// The submenu of [`tasks`].
     Tasks,
+    Anonymize,
     Diagram,
     Search,
     Copy,
@@ -462,9 +463,13 @@ fn choices(node: &Node, system: bool) -> [Vec<Choice>; 7] {
     } else {
         vec![]
     };
+    let mut tasks = vec![Tasks];
+    if open && !system {
+        tasks.push(Anonymize);
+    }
     [
         first,
-        vec![Tasks],
+        tasks,
         look,
         people,
         vec![Copy],

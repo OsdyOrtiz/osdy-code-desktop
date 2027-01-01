@@ -42,6 +42,7 @@ struct Server {
     /// By what a batch is for: another answer, or an error.
     says: BTreeMap<&'static str, Result<ResultSet, u32>>,
     ran: Vec<String>,
+    purposes: BTreeSet<&'static str>,
     record: Option<Record>,
     renamed: bool,
     /// How many the app was asked for.
@@ -55,6 +56,7 @@ impl Server {
             next: 5,
             says: BTreeMap::new(),
             ran: Vec::new(),
+            purposes: BTreeSet::new(),
             record: None,
             renamed: false,
             steps: 0,
@@ -90,6 +92,7 @@ impl Server {
     fn run(&mut self, batch: &Batch) -> Result<ResultSet, u32> {
         let sql = &batch.sql;
         self.ran.push(sql.clone());
+        self.purposes.insert(batch.purpose);
         assert!(!sql.contains("REPLACE,") && !sql.contains("WITH REPLACE"));
         let exists = batch.database == MASTER || self.of(&batch.database).is_some();
         assert!(exists, "{} isn't there for {batch:?}", batch.database);
@@ -1219,5 +1222,51 @@ EXEC (@sql);",
     ];
     for (database, what, sql) in all {
         println!("USE {database};\nGO\n-- {what}\n{sql}\nGO");
+    }
+}
+
+#[test]
+fn what_a_run_says_it_is_doing_is_in_spanish() {
+    use crate::i18n::{Language, tr};
+    for live in [false, true] {
+        let (_, server, _) = whole(live);
+        assert!(server.purposes.len() > 20);
+        for purpose in server.purposes {
+            assert_ne!(tr(Language::Spanish, purpose), purpose);
+        }
+    }
+}
+
+#[test]
+fn only_what_is_copied_has_to_be_decided() {
+    let (mut run, mut server) = (start(false), Server::new());
+    let decides = |step: &Step| matches!(step, Step::Wait(Wait::Decide(_)));
+    drive(&mut run, &mut server, Vec::new(), Says::Clean, decides);
+    assert_eq!(run.copied(), [true]);
+    let types = ["int", "nvarchar(120)", "nvarchar(30)", "nvarchar(30)"];
+    assert_eq!(run.types(), [types]);
+    run.structure.tables.clear();
+    assert_eq!(run.copied(), [false]);
+}
+
+#[test]
+fn a_folder_lists_its_backups() {
+    let sql = backup_files_query(r"D:\Copias de O'Hara");
+    assert!(sql.contains("N'%.bak'") && !sql.contains(".mdf"));
+    assert!(sql.contains(r"N'D:\Copias de O''Hara'"));
+}
+
+#[test]
+fn a_database_with_real_data_is_known_by_its_name() {
+    for name in [COPY, PHOTO] {
+        assert!(has_real_data(name));
+    }
+    for name in [
+        "ventas",
+        "ventas_datos_reales",
+        "ventas_datos_reales_7f3a",
+        "x_7f3a91c2",
+    ] {
+        assert!(!has_real_data(name), "{name}");
     }
 }

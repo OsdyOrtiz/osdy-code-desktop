@@ -1260,6 +1260,811 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
         "{title}. {count} values. The arrows read them one by one." => {
             "{title}. {count} valores. Con las flechas se leen uno por uno."
         }
+        // An anonymized copy: what gentle_core says of it.
+        "Person's name" => "Nombre de persona",
+        "Given name" => "Nombre de pila",
+        "Surname" => "Apellido",
+        "Company name" => "Nombre de empresa",
+        "Email" => "Correo",
+        "Phone" => "Teléfono",
+        "Identity number" => "Identificación",
+        "Bank account or card" => "Cuenta bancaria o tarjeta",
+        "License plate or policy" => "Placa o póliza",
+        "Address" => "Dirección",
+        "IP address" => "Dirección IP",
+        "Birth date" => "Fecha de nacimiento",
+        "Private information" => "Dato privado",
+        "Free text" => "Texto libre",
+        "Binary" => "Binario",
+        "Can't be read" => "No se puede leer",
+        "No signs" => "Sin señales",
+        "Invented name" => "Nombre inventado",
+        "Invented given name" => "Nombre de pila inventado",
+        "Invented surname" => "Apellido inventado",
+        "Invented company" => "Empresa inventada",
+        "Invented email" => "Correo inventado",
+        "Phone with the same format" => "Teléfono con el mismo formato",
+        "Number with the same format" => "Número con el mismo formato",
+        "Invented address" => "Dirección inventada",
+        "Shifted date" => "Fecha corrida",
+        "Fixed text" => "Texto fijo",
+        "Empty it" => "Vaciar",
+        "Leave as is" => "Dejar como está",
+        "Its name and its sample say it." => "Lo dicen su nombre y su muestra.",
+        "Its sample says it, though its name doesn't." => {
+            "Lo dice su muestra, aunque su nombre no."
+        }
+        "Only its name says it: the sample doesn't look like it." => {
+            "Solo lo dice su nombre: la muestra no se le parece."
+        }
+        "Its name says one thing and its sample another." => {
+            "Su nombre dice una cosa y su muestra otra."
+        }
+        "Part of the sample looks like it." => "Una parte de la muestra se le parece.",
+        "The sample has too few values to tell." => {
+            "La muestra tiene muy pocos valores para saberlo."
+        }
+        "The sample has no values, but the table may have some." => {
+            "La muestra no tiene valores, pero la tabla puede tener alguno."
+        }
+        "It is text written by hand: it may say anything about anyone." => {
+            "Es texto escrito a mano: puede decir cualquier cosa de cualquiera."
+        }
+        "It may have someone's name inside." => "Puede tener el nombre de alguien dentro.",
+        "It keeps JSON, with several fields inside." => {
+            "Guarda JSON, con varios campos dentro. La app no cambia campos sueltos, solo la columna entera."
+        }
+        "It keeps XML, with several fields inside." => {
+            "Guarda XML, con varios campos dentro. La app no cambia campos sueltos, solo la columna entera."
+        }
+        "It keeps files or bytes: the app can't see what they have inside." => {
+            "Guarda archivos o bytes: la app no puede ver qué tienen dentro."
+        }
+        "The app can't read this type." => "La app no puede leer este tipo.",
+        "It is encrypted: the app can't read it." => "Está cifrada: la app no puede leerla.",
+        "It is private information: someone could be recognized by it." => {
+            "Es un dato privado: alguien podría reconocerse por él."
+        }
+        "It looks personal, but the usual change doesn't fit this column." => {
+            "Parece personal, pero el cambio habitual no cabe en esta columna."
+        }
+        "The columns tied to it by a foreign key don't look the same." => {
+            "Las columnas unidas a ella por una clave foránea no parecen lo mismo."
+        }
+        "A column with the same name in another table looks personal." => {
+            "Una columna con el mismo nombre en otra tabla parece personal."
+        }
+        "Most of its dates are old and spread, as birth dates are." => {
+            "La mayoría de sus fechas son antiguas y dispersas, como las de nacimiento."
+        }
+        "It has text in an alphabet the app knows no names of." => {
+            "Tiene texto en un alfabeto del que la app no conoce nombres."
+        }
+        "It has no values in the whole table." => "No tiene valores en toda la tabla.",
+        "The server writes it by itself." => "La escribe el propio servidor.",
+        "Neither its name nor its sample look like a person's." => {
+            "Ni su nombre ni su muestra parecen de una persona."
+        }
+        "Looking at the server" => "Consultando el servidor",
+        "Making a temporary copy" => "Haciendo la copia temporal",
+        "Reading the structure and some rows" => "Leyendo la estructura y algunas filas",
+        "Inventing the new values" => "Inventando los valores nuevos",
+        "Looking for real values and problems" => "Buscando valores reales y problemas",
+        "Creating the new database" => "Creando la base nueva",
+        "Creating the tables" => "Creando las tablas",
+        "Filling the tables" => "Llenando las tablas",
+        "Creating indexes, keys and modules" => "Creando índices, claves y módulos",
+        "Checking the new database" => "Comprobando la base nueva",
+        "Opening the new database" => "Abriendo la base nueva",
+        "Dropping the temporary copy" => "Borrando la copia temporal",
+        "It has values too long for this change." => {
+            "Tiene valores demasiado largos para este cambio."
+        }
+        "Some of its values have no invented one." => {
+            "Algunos de sus valores no tienen uno inventado."
+        }
+        "Some new values don't fit in it, or it can't hold their letters." => {
+            "Algunos valores nuevos no caben en ella, o no puede guardar sus letras."
+        }
+        "Some values would be repeated, and it doesn't allow it." => {
+            "Algunos valores se repetirían, y no lo permite."
+        }
+        "The invented values don't pass it: it is created without checking." => {
+            "Los valores inventados no la cumplen: se crea sin comprobar."
+        }
+        "It has real values of another column that is changed." => {
+            "Tiene valores reales de otra columna que se cambia."
+        }
+        "It has emails inside." => "Tiene correos dentro.",
+        "It has known names inside." => "Tiene nombres conocidos dentro.",
+        "It has known phones or numbers inside." => "Tiene teléfonos o números conocidos dentro.",
+        "It has known values among its words." => "Tiene valores conocidos entre sus palabras.",
+        "It has a real value written in its code." => "Tiene un valor real escrito en su código.",
+        "There are too few codes like these: each takes a real one of another." => {
+            "Hay muy pocos códigos así: cada uno toma el real de otro."
+        }
+        "Some of its values say nothing of anyone and stay." => {
+            "Algunos de sus valores no dicen nada de nadie y se quedan."
+        }
+        "Its invented values can be repeated, or be a real one of another." => {
+            "Sus valores inventados pueden repetirse, o ser uno real de otro."
+        }
+        "The new database isn't empty: the server's model has something." => {
+            "La base nueva no está vacía: la base model del servidor tiene algo."
+        }
+        "It doesn't have all of its rows." => "No tiene todas sus filas.",
+        "Some of its values were lost." => "Se perdieron algunos de sus valores.",
+        "It still has original values." => "Todavía tiene valores originales.",
+        "It has values that weren't invented." => "Tiene valores que no se inventaron.",
+        "Some of its rows aren't the expected ones." => {
+            "Algunas de sus filas no son las esperadas."
+        }
+        "Some trigger is on." => "Hay algún desencadenador activo.",
+        "The copy with the real data is still on the server." => {
+            "La copia con los datos reales sigue en el servidor."
+        }
+        "The server didn't check all of the foreign keys." => {
+            "El servidor no comprobó todas las claves foráneas."
+        }
+        "No matches in what was looked at." => "Sin coincidencias en lo revisado.",
+        "There is already a database with that name, or it can't be one." => {
+            "Ya hay una base de datos con ese nombre, o no puede ser uno."
+        }
+        "Your login may not create databases on this server." => {
+            "Tu inicio de sesión no puede crear bases de datos en este servidor."
+        }
+        "This server doesn't restore backups from its own disks." => {
+            "Este servidor no restaura copias de seguridad de sus propios discos."
+        }
+        "The file has no backup that can be read." => {
+            "El archivo no tiene ninguna copia de seguridad que se pueda leer."
+        }
+        "It isn't a full backup." => "No es una copia de seguridad completa.",
+        "The backup was cut or is damaged." => "La copia de seguridad quedó cortada o está dañada.",
+        "The backup comes from a newer version of SQL Server than this one." => {
+            "La copia de seguridad viene de una versión de SQL Server más nueva que esta."
+        }
+        "The backup is split in several files: only whole ones can be used." => {
+            "La copia de seguridad está repartida en varios archivos: solo se pueden usar las que están en uno."
+        }
+        "The backup is encrypted and this server doesn't have its certificate." => {
+            "La copia de seguridad está cifrada y este servidor no tiene su certificado."
+        }
+        "The server has no room for the temporary copy." => {
+            "El servidor no tiene espacio para la copia temporal."
+        }
+        "The database isn't available." => "La base de datos no está disponible.",
+        "Your login isn't an owner of the database." => {
+            "Tu inicio de sesión no es dueño de la base de datos."
+        }
+        "This edition of SQL Server takes no snapshots: use a backup." => {
+            "Esta edición de SQL Server no toma instantáneas: usa una copia de seguridad."
+        }
+        "The database has files that a snapshot can't have: use a backup." => {
+            "La base de datos tiene archivos que una instantánea no puede tener: usa una copia de seguridad."
+        }
+        "A security policy may hide rows of this database: use a backup." => {
+            "Una política de seguridad puede ocultar filas de esta base: usa una copia de seguridad."
+        }
+        "It uses {name}, which isn't copied." => "Usa {name}, que no se copia.",
+        "It was renamed: it is created with its first name, {name}." => {
+            "Se le cambió el nombre: se crea con el primero que tuvo, {name}."
+        }
+        "The foreign key {name}: what it points to isn't copied." => {
+            "La clave foránea {name}: no se copia aquello a lo que apunta."
+        }
+        "The check {name}: it can't be read." => "La restricción {name}: no se puede leer.",
+        "The default of {name}: it can't be read." => {
+            "El valor predeterminado de {name}: no se puede leer."
+        }
+        "An index of a special kind: {name}." => "Un índice de un tipo especial: {name}.",
+        "A history table: it repeats the personal data of its table." => {
+            "Una tabla de historial: repite los datos personales de su tabla."
+        }
+        "A memory-optimized table, with its rows." => {
+            "Una tabla optimizada para memoria, con sus filas."
+        }
+        "An external table." => "Una tabla externa.",
+        "A ledger table, with its rows." => {
+            "Una tabla de libro de contabilidad (ledger), con sus filas."
+        }
+        "A graph table, with its rows." => "Una tabla de grafos, con sus filas.",
+        "A FileTable, with its files." => "Una FileTable, con sus archivos.",
+        "A table with a column set, with its rows." => {
+            "Una tabla con un conjunto de columnas (column set), con sus filas."
+        }
+        "A type of its own made in .NET, and what uses it." => {
+            "Un tipo propio hecho en .NET, y lo que lo usa."
+        }
+        "A table type, or code that uses one." => "Un tipo de tabla, o código que usa uno.",
+        "Its definition is encrypted, or this login can't see it." => {
+            "Su definición está cifrada, o este inicio de sesión no puede verla."
+        }
+        "It uses another database or server, maybe the original." => {
+            "Usa otra base de datos u otro servidor, quizá la original."
+        }
+        "It runs text that isn't known until then: it may reach another database." => {
+            "Ejecuta texto que no se conoce hasta ese momento: puede llegar a otra base de datos."
+        }
+        "It reads files or other servers." => "Lee archivos u otros servidores.",
+        "A synonym: it may point to another database, maybe the original." => {
+            "Un sinónimo: puede apuntar a otra base de datos, quizá la original."
+        }
+        "A trigger: it is copied turned off, and stays so." => {
+            "Un desencadenador: se copia apagado, y así queda."
+        }
+        "Its history: it is copied as an ordinary table." => {
+            "Su historial: se copia como una tabla común."
+        }
+        "Its change data capture, with the changes it kept." => {
+            "Su captura de cambios (CDC), con los cambios que guardó."
+        }
+        "Its change tracking." => "Su seguimiento de cambios.",
+        "Its partitions: it is copied whole." => "Sus particiones: se copia entera.",
+        "Its filegroup: it goes to the default one." => {
+            "Su grupo de archivos: va al predeterminado."
+        }
+        "Some options of its indexes." => "Algunas opciones de sus índices.",
+        "Its compression." => "Su compresión.",
+        "Its sparse storage." => "Su almacenamiento disperso (sparse).",
+        "Its FILESTREAM storage: it is copied as an ordinary column." => {
+            "Su almacenamiento FILESTREAM: se copia como una columna común."
+        }
+        "Its XML schema: any XML fits in it." => "Su esquema XML: admite cualquier XML.",
+        "The rule bound to it." => "La regla vinculada a ella.",
+        "Its mask: everyone sees what it has." => "Su máscara: todos ven lo que tiene.",
+        "Its encryption: it is created without it, and empty." => {
+            "Su cifrado: se crea sin él, y vacía."
+        }
+        "That it isn't for replication." => "Que no es para replicación.",
+        "It may have saved a rowversion, and those are made again." => {
+            "Puede haber guardado un rowversion, y esos se hacen de nuevo."
+        }
+        "An index of a view." => "Un índice de una vista.",
+        "An index that was disabled." => "Un índice que estaba deshabilitado.",
+        "The database's options, but its collation and compatibility level: the server's are used." => {
+            "Las opciones de la base, salvo su intercalación y su nivel de compatibilidad: se usan las del servidor."
+        }
+        "Query Store: it may keep real values. It is off in the new one." => {
+            "Almacén de consultas: puede guardar valores reales. En la nueva está apagado."
+        }
+        "Statistics: they keep real values. The server makes them again." => {
+            "Estadísticas: guardan valores reales. El servidor las hace de nuevo."
+        }
+        "Descriptions and other extended properties: they are free text." => {
+            "Descripciones y otras propiedades extendidas: son texto libre."
+        }
+        "Users." => "Usuarios.",
+        "Database roles." => "Roles de la base.",
+        "Permissions." => "Permisos.",
+        "Security policies." => "Políticas de seguridad.",
+        "Service Broker's queues and services." => "Colas y servicios de Service Broker.",
+        ".NET assemblies." => "Ensamblados de .NET.",
+        "Keys and certificates." => "Claves y certificados.",
+        "Full-text catalogs." => "Catálogos de texto completo.",
+        "XML schema collections." => "Colecciones de esquemas XML.",
+        "Rules and defaults of their own." => "Reglas y valores predeterminados sueltos.",
+        "What the server is and allows" => "Qué es el servidor y qué permite",
+        "What the file is" => "Qué es el archivo",
+        "The backups of the file" => "Las copias de seguridad del archivo",
+        "The files of the backup" => "Los archivos de la copia de seguridad",
+        "The certificates of the backup" => "Los certificados de la copia de seguridad",
+        "What the source is" => "Qué es el origen",
+        "The files of the source" => "Los archivos del origen",
+        "The room on the disks" => "El espacio de los discos",
+        "The room on the disk" => "El espacio del disco",
+        "The room it needs" => "El espacio que necesita",
+        "The temporary copy, with the real data" => "La copia temporal, con los datos reales",
+        "A database for the lists" => "Una base para las equivalencias",
+        "The source as it is now" => "El origen como está ahora",
+        "What the copy is" => "Qué es la copia",
+        "Its options" => "Sus opciones",
+        "Its security policies, off" => "Sus políticas de seguridad, apagadas",
+        "The structure" => "La estructura",
+        "The columns" => "Las columnas",
+        "Some rows" => "Algunas filas",
+        "The columns without values" => "Las columnas sin valores",
+        "Session settings" => "Opciones de la sesión",
+        "Without the lists of another try" => "Sin las equivalencias de otro intento",
+        "Words to invent with" => "Palabras para inventar",
+        "List of values" => "Tabla de equivalencias",
+        "Longest values" => "Valores más largos",
+        "Real values" => "Valores reales",
+        "Invented values" => "Valores inventados",
+        "Values without an invented one that fits" => "Valores sin uno inventado que quepa",
+        "Repeated values" => "Valores repetidos",
+        "Checks the new values break" => "Restricciones que los valores nuevos no cumplen",
+        "Real values to look for" => "Valores reales que se buscan",
+        "Real values in what stays as it is" => "Valores reales en lo que queda igual",
+        "Real values inside the texts that stay" => {
+            "Valores reales dentro de los textos que quedan"
+        }
+        "Real values written in the code" => "Valores reales escritos en el código",
+        "The new database, closed to others" => "La base nueva, cerrada para los demás",
+        "With a small log" => "Con un registro pequeño",
+        "Nothing in it yet" => "Todavía sin nada dentro",
+        "What the tables use" => "Lo que usan las tablas",
+        "Rows" => "Filas",
+        "Keys and indexes" => "Claves e índices",
+        "Foreign key" => "Clave foránea",
+        "View, procedure, function or trigger" => "Vista, procedimiento, función o desencadenador",
+        "All the rows" => "Todas las filas",
+        "Only invented values" => "Solo valores inventados",
+        "Row by row" => "Fila por fila",
+        "Foreign keys and triggers" => "Claves foráneas y desencadenadores",
+        "With the real data" => "Con los datos reales",
+        "Open to everyone" => "Abierta para todos",
+        "Without its mark" => "Sin su marca",
+        "What is left on the server" => "Lo que queda en el servidor",
+        "- {name}: only a million rows were looked at inside its texts." => {
+            "- {name}: dentro de sus textos solo se miró un millón de filas."
+        }
+        "A backup (.bak)" => "Una copia de seguridad (.bak)",
+        "A column can't take what was chosen." => "Una columna no admite lo que se eligió.",
+        "A column has no decision." => "Una columna no tiene decisión.",
+        "A database of this server" => "Una base de este servidor",
+        "A new database is made with the personal data already changed. The source isn't modified." => {
+            "Se crea una base de datos nueva con los datos personales ya cambiados. El origen no se modifica."
+        }
+        "An anonymized copy was left halfway" => "Una copia anónima quedó a medias",
+        "An anonymized copy was left halfway on this server, maybe with real data." => {
+            "En este servidor quedó a medias una copia anónima, quizá con datos reales."
+        }
+        "Anonymized copy: {name}" => "Copia anonimizada: {name}",
+        "Another column is called “{name}”." => "Otra columna se llama “{name}”.",
+        "Back to the columns" => "Volver a las columnas",
+        "Before and after" => "Antes y después",
+        "Bring it in" => "Traer",
+        "Bring some in…" => "Traer alguna…",
+        "Cancel and drop" => "Cancelar y borrar",
+        "Cancel and leave it" => "Cancelar y dejarla",
+        "Cancel the anonymization?" => "¿Cancelar la anonimización?",
+        "Change" => "Se cambian",
+        "Check it" => "Comprobar",
+        "Choose a rule for them" => "Elegir una regla para ellas",
+        "Choose…" => "Elegir…",
+        "Clear the selection" => "Quitar la selección",
+        "Confirm that it stays" => "Confirmar que queda igual",
+        "Confirm that you do it in production." => "Confirma que lo haces en producción.",
+        "Confirm that {count} stay" => "Confirmar que {count} quedan igual",
+        "Confirm the change" => "Confirmar el cambio",
+        "Confirm the {count} changes" => "Confirmar los {count} cambios",
+        "Confirmed by {person}" => "Confirmadas por {person}",
+        "Copying" => "Copiando",
+        "Create “{name}”" => "Crear “{name}”",
+        "Decide them again" => "Decidirlas otra vez",
+        "Decide what happens to each column" => "Decide qué pasa con cada columna",
+        "Decided by {person}." => "Decidido por {person}.",
+        "Disconnect and leave it" => "Desconectar y dejarla",
+        "Do it here anyway" => "Hacerlo aquí igualmente",
+        "Drop and disconnect" => "Borrar y desconectar",
+        "Drop and quit" => "Borrar y salir",
+        "Drop it" => "Borrar",
+        "Drop it now" => "Borrarla ahora",
+        "Drop the temporary copy" => "Borrar la copia temporal",
+        "Drop them" => "Borrarlas",
+        "Drop them now" => "Borrarlas ahora",
+        "Each date moves on its own: the time between two dates of a row isn't kept." => {
+            "Cada fecha se corre por su cuenta: no se conserva el tiempo entre dos fechas de una fila."
+        }
+        "Empty and closed to others, with the same tables, keys, views and procedures." => {
+            "Vacía y cerrada para los demás, con las mismas tablas, claves, vistas y procedimientos."
+        }
+        "Error {number} in “{step}”: {what}" => "Error {number} en “{step}”: {what}",
+        "Every table has all of its rows, compared one by one with what was expected, and the foreign keys match." => {
+            "Cada tabla tiene todas sus filas, comparadas una por una con lo esperado, y las claves foráneas coinciden."
+        }
+        "Everything is copied." => "Se copia todo.",
+        "Example" => "Ejemplo",
+        "Fill it table by table, already changed" => "Llenarla tabla por tabla, ya cambiada",
+        "Fill the tables" => "Llenar las tablas",
+        "Filling “{name}”" => "Llenando “{name}”",
+        "Filter by table, column or type" => "Filtrar por tabla, columna o tipo",
+        "Free some and start again." => "Libera un poco y empieza de nuevo.",
+        "From the backup {path}, which still has the real data." => {
+            "De la copia de seguridad {path}, que sigue teniendo los datos reales."
+        }
+        "Go on" => "Continuar",
+        "Go on with it" => "Seguir",
+        "How to go on" => "Cómo seguir",
+        "I have read it" => "Lo leí",
+        "I have read it: leave it so" => "Lo leí: dejarlo así",
+        "If it went through another computer before getting here, delete it there too." => {
+            "Si pasó por otro equipo antes de llegar aquí, bórrala también de ahí."
+        }
+        "In all" => "En total",
+        "In the column that changed no original value was found." => {
+            "En la columna cambiada no se encontró ningún valor original."
+        }
+        "In the columns you left as they are nothing changes, even if someone wrote a personal detail in them. A surname alone, or a name written in another way, isn't found." => {
+            "En las columnas que dejaste igual no se cambia nada, aunque alguien haya escrito ahí un dato personal. Un apellido suelto, o un nombre escrito de otra forma, no se encuentra."
+        }
+        "In the {count} columns that changed no original value was found." => {
+            "En las {count} columnas cambiadas no se encontró ningún valor original."
+        }
+        "Indexes, keys and code" => "Índices, claves y código",
+        "Inside the texts of these tables only a million rows were looked at: {names}." => {
+            "Dentro de los textos de estas tablas solo se miró un millón de filas: {names}."
+        }
+        "Invented numbers don't pass a check digit." => {
+            "Los números inventados no pasan una validación de dígito verificador."
+        }
+        "Inventing the new values and looking for the real ones" => {
+            "Inventando los valores nuevos y buscando los reales"
+        }
+        "It counts the rows of each table, compares them one by one with what was expected, checks the foreign keys and looks for original values." => {
+            "Cuenta las filas de cada tabla, las compara una por una con lo esperado, revisa las claves foráneas y busca valores originales."
+        }
+        "It doesn't keep the city." => "No conserva la ciudad.",
+        "It doesn't look at the gender of the real name, nor match the person's email." => {
+            "No mira el género del nombre real, ni coincide con el correo de la persona."
+        }
+        "It ends in .invalid: a message never gets to anyone." => {
+            "Termina en .invalid: nunca le llega un mensaje a nadie."
+        }
+        "It had made these, or was about to. When you connect to that server again, the app looks for them." => {
+            "Había creado estas, o estaba por hacerlo. Cuando vuelvas a conectarte a ese servidor, la app las busca."
+        }
+        "It has the code of your database and the fixed texts you typed, and none of the values that were read. Each batch checks first which database it is in." => {
+            "Tiene el código de tu base y los textos fijos que escribiste, y ninguno de los valores que se leyeron. Cada lote comprueba primero en qué base está."
+        }
+        "It has the code of your database and the fixed texts you typed. Once in the editor, the assistant can read it as any script." => {
+            "Tiene el código de tu base y los textos fijos que escribiste. Una vez en el editor, el asistente puede leerlo como cualquier script."
+        }
+        "It has the name this run gave it, but not its mark: the app can't prove that it is its own, and doesn't drop it unless you write its name." => {
+            "Tiene el nombre que se le dio en este proceso, pero no su marca: la app no puede probar que es suya, y no la borra si no escribes su nombre."
+        }
+        "It has the name you wanted for the new one and isn't of this run: the app doesn't touch it." => {
+            "Tiene el nombre que querías para la nueva y no es de este proceso: la app no la toca."
+        }
+        "It is a foreign key: it takes the rule of the column it points to and gives the same values." => {
+            "Es una clave foránea: toma la regla de la columna a la que apunta y da los mismos valores."
+        }
+        "It is a large database: it can take many hours." => {
+            "Es una base grande: puede tardar muchas horas."
+        }
+        "It is an error of the app, not of your decisions: it would be so again." => {
+            "Es un error de la app, no de tus decisiones: volvería a pasar."
+        }
+        "It is dropped at the end, or if you cancel. While it exists, the temporary copy has the real data: if the app closes suddenly, it stays on the server." => {
+            "Se borra al terminar, o si cancelas. Mientras exista, la copia temporal tiene los datos reales: si la app se cierra de golpe, queda en el servidor."
+        }
+        "It is on this server, with the data of all your customers, and this app doesn't delete backup files. If you don't need it here any more, delete it on the server:" => {
+            "Está en este servidor, con los datos de todos tus clientes, y esta app no borra archivos de copias de seguridad. Si ya no la necesitas aquí, bórrala en el servidor:"
+        }
+        "It is read from a snapshot of this moment, which is dropped at the end: what changes meanwhile isn't copied." => {
+            "Se lee de una foto de este momento, que se borra al terminar: lo que cambie mientras tanto no se copia."
+        }
+        "It is to read it: the server refuses it if you run it." => {
+            "Es para leerlo: si lo ejecutas, el servidor lo rechaza."
+        }
+        "It isn't known what is left on the server" => "No se sabe qué quedó en el servidor",
+        "It isn't repeated, and neither are its new values: that is why it can't be emptied nor have a fixed text." => {
+            "No se repite, y los valores nuevos tampoco: por eso no se puede vaciar ni poner un texto fijo."
+        }
+        "It isn't the database of this run." => "No es la base de este proceso.",
+        "It keeps its signs and how many digits it has, so the size of an amount can be told. Invented numbers don't pass a check digit." => {
+            "Conserva sus signos y cuántos dígitos tiene, así que se nota el tamaño de un monto. Los números inventados no pasan una validación de dígito verificador."
+        }
+        "It moves up to 180 days: the year and the age can almost be told." => {
+            "Se corre hasta 180 días: el año y la edad casi se adivinan."
+        }
+        "It needs {need} and there are {free} free." => "Necesita {need} y hay {free} libres.",
+        "It says which databases were made, in case the app closes: nothing goes on without it. Check the disk and the permissions of the app's folder." => {
+            "Dice qué bases se crearon, por si la app se cierra: sin eso no se sigue. Revisa el disco y los permisos de la carpeta de la app."
+        }
+        "It starts again with the same temporary copy, your decisions and the same invented values. The new database is dropped and filled from the first table: of one that was left halfway, nobody can prove which tables are right." => {
+            "Se empieza de nuevo con la misma copia temporal, tus decisiones y los mismos valores inventados. La base nueva se borra y se llena desde la primera tabla: en una que quedó a medias, nadie puede probar qué tablas están bien."
+        }
+        "It starts with 0, so it is nobody's. The code of the country stays. An application that checks the first digit refuses it." => {
+            "Empieza con 0, así que no es de nadie. El código del país se queda. Una aplicación que revise el primer dígito lo rechaza."
+        }
+        "It stopped before the next table. Free some room and start again." => {
+            "Se detuvo antes de la tabla siguiente. Libera espacio y empieza de nuevo."
+        }
+        "It takes {need} on the server's disk, where there are {free} free." => {
+            "Ocupa {need} en el disco del servidor, donde hay {free} libres."
+        }
+        "It takes {need} on the server's disk. This login can't see how much is free." => {
+            "Ocupa {need} en el disco del servidor. Este inicio de sesión no puede ver cuánto hay libre."
+        }
+        "It was cancelled" => "Se canceló",
+        "Known names, emails, phones and numbers were looked for in the column that stays as it is." => {
+            "Se buscaron nombres, correos, teléfonos y números conocidos en la columna que queda igual."
+        }
+        "Known names, emails, phones and numbers were looked for in the {count} columns with text or long numbers that stay as they are." => {
+            "Se buscaron nombres, correos, teléfonos y números conocidos en las {count} columnas con texto o números largos que quedan igual."
+        }
+        "Leave it for another day" => "Dejarlo para otro día",
+        "Look on the server" => "Buscar en el servidor",
+        "Make a backup…" => "Hacer copia de seguridad…",
+        "Make the backup of “{name}”, not of the original." => {
+            "Haz la copia de seguridad de “{name}”, no de la original."
+        }
+        "Mark as read what was found." => "Marca como leído lo que se encontró.",
+        "Missing:" => "Falta:",
+        "Name of the new database" => "Nombre de la base nueva",
+        "Neither the server's disk nor its tempdb is wiped: what was there may be recovered from the disk." => {
+            "El disco del servidor y su tempdb no se borran a fondo: lo que estuvo ahí podría recuperarse del disco."
+        }
+        "New database" => "Base nueva",
+        "No column changes." => "No se cambia ninguna columna.",
+        "No column stays as it is." => "Ninguna columna queda igual.",
+        "No column with text or long numbers stays as it is." => {
+            "Ninguna columna con texto o números largos queda igual."
+        }
+        "No, thanks" => "No, gracias",
+        "None is left undecided." => "No queda ninguna sin decidir.",
+        "Not copied" => "No se copia",
+        "Not copied, or not as it was" => "No se copia, o no como estaba",
+        "Nothing can be seen here: the folder has no backups, it doesn't exist or this login may not look at it. You can type the file's whole path." => {
+            "Aquí no se ve nada: la carpeta no tiene copias de seguridad, no existe o este inicio de sesión no puede verla. Puedes escribir la ruta completa del archivo."
+        }
+        "Nothing of it is left on the server" => "No quedó nada en el servidor",
+        "Nothing of the new database exists yet: what is found now can still be decided in another way." => {
+            "Todavía no existe nada de la base nueva: lo que se encuentre ahora aún se puede decidir de otra forma."
+        }
+        "Only then is the new one opened. If something fails before, you are asked what to do with it." => {
+            "Solo entonces se abre la nueva. Si algo falla antes, te pregunta qué hacer con ella."
+        }
+        "Open a query" => "Abrir una consulta",
+        "Open the new database" => "Abrir la base nueva",
+        "Open the script in the editor?" => "¿Abrir el script en el editor?",
+        "Other dates" => "Otras fechas",
+        "Procedures, views and functions are copied as they are: if they have a name or an email written in their code, it is still there." => {
+            "Los procedimientos, vistas y funciones se copian tal cual: si tienen un nombre o un correo escrito en el código, sigue ahí."
+        }
+        "Progress" => "Progreso",
+        "Proposed by the app, confirmed all at once by {person}" => {
+            "Propuestas por la app, confirmadas en grupo por {person}"
+        }
+        "Proposed by their name and by a sample of their rows. Change the ones you want and confirm." => {
+            "Propuestas por el nombre y por una muestra de sus filas. Cambia las que quieras y confirma."
+        }
+        "Quit and leave it" => "Salir y dejarla",
+        "Read the columns" => "Leer columnas",
+        "Real data" => "Datos reales",
+        "Relation" => "Relación",
+        "Reserved" => "Reservado",
+        "Restore and read the columns" => "Restaurar y leer columnas",
+        "Room on the server's disk" => "Espacio en el disco del servidor",
+        "Rows of the sample" => "Filas de la muestra",
+        "Rule" => "Regla",
+        "Same as {name}" => "Igual que {name}",
+        "Save the report…" => "Guardar el informe…",
+        "See what is left" => "Ver qué quedó",
+        "Shifted dates are near the real ones: the age almost doesn't change." => {
+            "Las fechas quedan cerca de las reales: la edad casi no cambia."
+        }
+        "Somebody changed it meanwhile. Start from the beginning to decide on what is there now." => {
+            "Alguien la cambió mientras tanto. Empieza desde el principio para decidir sobre lo que hay ahora."
+        }
+        "Someone who knows your customers could recognize one by their amounts, their dates or their city, which stay as they are." => {
+            "Alguien que conoce a tus clientes podría reconocer a uno por sus montos, sus fechas o su ciudad, que quedan iguales."
+        }
+        "Source" => "Origen",
+        "Start again" => "Empezar de nuevo",
+        "Stay as is" => "Quedan igual",
+        "Steps" => "Pasos",
+        "Stop and drop" => "Detener y borrar",
+        "Stop the anonymization?" => "¿Detener la anonimización?",
+        "Stopping… The server undoes what it was doing." => {
+            "Deteniendo… El servidor deshace lo que estaba haciendo."
+        }
+        "Temporary copy" => "Copia temporal",
+        "The app can't decide these: it doesn't see what they have inside, or it isn't sure. Nothing starts without your decision." => {
+            "La app no puede decidir estas: o no ve qué tienen dentro, o duda. Sin una decisión tuya no se empieza."
+        }
+        "The app closed, or you left it for another day. This is what it left on the server." => {
+            "La app se cerró, o lo dejaste para otro día. Esto es lo que quedó en el servidor."
+        }
+        "The app quits once they are dropped. The original and the backup aren't touched." => {
+            "La app se cierra cuando terminan de borrarse. El original y la copia de seguridad no se tocan."
+        }
+        "The backup still has everything." => "La copia de seguridad sigue teniendo todo.",
+        "The backup still has the real data" => {
+            "La copia de seguridad sigue teniendo los datos reales"
+        }
+        "The columns of a foreign key would change in different ways." => {
+            "Las columnas de una clave foránea cambiarían de formas distintas."
+        }
+        "The connection was lost" => "Se perdió la conexión",
+        "The copy with the real data is still on the server" => {
+            "La copia con los datos reales sigue en el servidor"
+        }
+        "The lists of real values beside the invented ones. While it exists, they can be read." => {
+            "Las equivalencias: cada valor real junto al inventado. Mientras exista, se pueden leer."
+        }
+        "The names of the databases can't be used." => {
+            "Los nombres de las bases no se pueden usar."
+        }
+        "The new database isn't right, and it can't be used" => {
+            "La base nueva no está bien, y no se puede usar"
+        }
+        "The new database, finished and open." => "La base nueva, terminada y abierta.",
+        "The new database, unfinished or unchecked. Don't use it." => {
+            "La base nueva, sin terminar o sin comprobar. No la uses."
+        }
+        "The original and the backup are as they were." => {
+            "El original y la copia de seguridad están como estaban."
+        }
+        "The original and the backup aren't touched." => {
+            "El original y la copia de seguridad no se tocan."
+        }
+        "The real values of the columns that change are never written in the new database: neither in its files nor in its log." => {
+            "Los valores reales de las columnas que se cambian nunca se escriben en la base nueva: ni en sus archivos ni en su registro."
+        }
+        "The same value gives always the same result in every table, so the relations go on working. The examples are real data: they are read to be shown here and aren't saved." => {
+            "Un mismo valor da siempre el mismo resultado en todas las tablas, así las relaciones siguen funcionando. Los ejemplos son datos reales: se leen para mostrarlos aquí y no se guardan."
+        }
+        "The sample has no values." => "La muestra no tiene valores.",
+        "The script that is going to run" => "El script que se va a ejecutar",
+        "The server didn't answer what was asked" => {
+            "El servidor no respondió lo que se le preguntó"
+        }
+        "The server didn't create this code" => "El servidor no creó este código",
+        "The server undoes by itself what was halfway." => {
+            "El servidor deshace por su cuenta lo que estaba a medias."
+        }
+        "The server's disk is nearly full" => "El disco del servidor está casi lleno",
+        "The snapshot of the original. While it exists, the data of your customers are in it." => {
+            "La foto del original. Mientras exista, los datos de tus clientes están en ella."
+        }
+        "The structure has something that nobody described." => {
+            "La estructura tiene algo que nadie describió."
+        }
+        "The structure isn't the one you decided on" => "La estructura no es la que decidiste",
+        "The temporary copy" => "La copia temporal",
+        "The temporary copy was dropped." => "La copia temporal se borró.",
+        "The temporary copy, with the real data, isn't there any more." => {
+            "La copia temporal, con los datos reales, ya no está."
+        }
+        "The temporary copy. While it exists, the data of your customers are on this server." => {
+            "La copia temporal. Mientras exista, los datos de tus clientes están en este servidor."
+        }
+        "The {count} columns are decided" => "Las {count} columnas están decididas",
+        "Their data go as they are to the new database: numbers, dates and codes that don't look like people's." => {
+            "Sus datos pasan tal cual a la base nueva: números, fechas y códigos que no parecen de personas."
+        }
+        "There are no columns here." => "No hay columnas aquí.",
+        "There is already a database “{name}”: choose another name. One is never replaced here." => {
+            "Ya hay una base de datos “{name}”: elige otro nombre. Aquí nunca se reemplaza una."
+        }
+        "There is no room left on the server's disk." => {
+            "No queda espacio en el disco del servidor."
+        }
+        "There were matches, and you left them so." => "Hubo coincidencias, y las dejaste así.",
+        "These change together with it, by their foreign keys: {names}." => {
+            "Estas cambian junto con ella, por sus claves foráneas: {names}."
+        }
+        "These databases are on the server:" => "En el servidor quedan estas bases de datos:",
+        "They change" => "Se cambian",
+        "They stay as they are" => "Quedan igual",
+        "This computer couldn't write its record" => "Este equipo no pudo escribir su registro",
+        "This connection goes to another server now" => "Esta conexión ahora va a otro servidor",
+        "This connection is production. Reading the whole database loads the server your customers use, the new one takes its disk and, while the snapshot exists, the first change to each page is slower. It is better to take a backup to a test server and do it there." => {
+            "Esta conexión es producción. Leer la base entera carga el servidor que usan tus clientes, la base nueva ocupa su disco y, mientras exista la foto, el primer cambio de cada página es más lento. Es mejor llevar una copia de seguridad a un servidor de pruebas y hacerlo allá."
+        }
+        "This connection is production. Restoring and reading the whole database loads the server your customers use, and both copies take its disk. It is better to take the backup to a test server and do it there." => {
+            "Esta conexión es producción. Restaurar y leer la base entera carga el servidor que usan tus clientes, y las dos copias ocupan su disco. Es mejor llevar la copia de seguridad a un servidor de pruebas y hacerlo allá."
+        }
+        "This database is on the server:" => "En el servidor queda esta base de datos:",
+        "This filtered index will have other rows: its filter compares a column that changes." => {
+            "Este índice filtrado tendrá otras filas: su filtro compara una columna que se cambia."
+        }
+        "This is what is going to happen" => "Esto es lo que va a pasar",
+        "This isn't said of the ones whose invented values may be a real one of another, nor of the values that stayed for saying nothing of anyone: they are below." => {
+            "No se dice de las columnas cuyo valor inventado puede ser el real de otro, ni de los valores que se quedaron por no decir nada de nadie: están más abajo."
+        }
+        "To read it, two temporary databases are made: “{names}”. The snapshot has the real data as they are now, and the other one will have the real values beside the invented ones." => {
+            "Para leerla se crean dos bases temporales: “{names}”. La foto tiene los datos reales como están ahora, y la otra tendrá los valores reales junto a los inventados."
+        }
+        "To see the columns the backup has to be restored: it stays as “{names}”, with the real data and open only to administrators and owners of the database." => {
+            "Para ver las columnas hay que restaurar la copia: queda como “{names}”, con los datos reales y abierta solo para administradores y dueños de la base."
+        }
+        "To share it" => "Para compartirla",
+        "Try to drop it again." => "Intenta borrarla otra vez.",
+        "Type the text." => "Escribe el texto.",
+        "Until now there is only the temporary copy. When it starts, neither the backup nor the original database is touched." => {
+            "Hasta ahora solo existe la copia temporal. Al empezar no se toca ni la copia de seguridad ni la base original."
+        }
+        "Up to {need} more are needed, by an estimate. This login can't see how much is free." => {
+            "Hacen falta hasta {need} más, según un cálculo. Este inicio de sesión no puede ver cuánto hay libre."
+        }
+        "Up to {need} more are needed, by an estimate; there are {free} free." => {
+            "Hacen falta hasta {need} más, según un cálculo; hay {free} libres."
+        }
+        "What changed" => "Qué se cambió",
+        "What is done" => "Qué se hace",
+        "What isn't copied, or not as it was. What reaches out of the database is left out unless you bring it in." => {
+            "Lo que no se copia, o no como estaba. Lo que llega a otras bases queda fuera si no lo traes."
+        }
+        "What it seems" => "Qué parece",
+        "What stayed as it was" => "Qué quedó igual",
+        "What the server answered" => "Lo que respondió el servidor",
+        "What the temporary copy takes comes back when it is dropped." => {
+            "Lo que ocupa la copia temporal vuelve cuando se borra."
+        }
+        "What this doesn't guarantee" => "Lo que esto no garantiza",
+        "What was checked" => "Comprobación",
+        "What was found" => "Lo que se encontró",
+        "What was found, and you let be:" => "Lo que se encontró y dejaste así:",
+        "What was looked at" => "Lo que se revisó",
+        "What was made can't be looked at from here." => {
+            "Desde aquí no se puede mirar lo que se creó."
+        }
+        "Finished step" => "Hecho",
+        "Begin it" => "Empezar",
+        "Review it" => "Revisar",
+        "When you go on" => "Al continuar",
+        "When you stop it, you are asked what to do with what is left halfway." => {
+            "Al detener se pregunta qué hacer con lo que quedó a medias."
+        }
+        "Where does the data come from?" => "¿De dónde salen los datos?",
+        "Why it is asked again" => "Por qué se pregunta otra vez",
+        "Why it is here" => "Por qué está aquí",
+        "Without signs of personal data" => "Sin señales de datos personales",
+        "You can go on working in other tabs. If you close the app, it stops." => {
+            "Puedes seguir trabajando en otras pestañas. Si cierras la app, se detiene."
+        }
+        "You have decided all of them. Look at the other two groups and confirm them." => {
+            "Ya decidiste todas. Revisa los otros dos grupos y confírmalos."
+        }
+        "You stopped it" => "Lo detuviste",
+        "Your customers' data stay on the server until you drop it. When you connect again, the app reminds you." => {
+            "Los datos de tus clientes quedan en el servidor hasta que la borres. Cuando vuelvas a conectarte, la app te lo recuerda."
+        }
+        "about {time} left" => "quedan unos {time}",
+        "by its foreign key" => "por su clave foránea",
+        "chosen by you" => "elegida por ti",
+        "confirm the changes" => "confirmar los cambios",
+        "confirm the ones that stay" => "confirmar las que quedan igual",
+        "decided by {person}" => "decidida por {person}",
+        "it is unique" => "es única",
+        "not its type" => "no es su tipo",
+        "proposed by the app and confirmed" => "propuesta por la app y confirmada",
+        "the lists of invented values may take {need}" => "las equivalencias pueden ocupar {need}",
+        "the lists of invented values may take {need} of the {free} free" => {
+            "las equivalencias pueden ocupar {need} de los {free} libres"
+        }
+        "the server writes it" => "la escribe el servidor",
+        "{count} more columns are called “{name}”." => {
+            "Otras {count} columnas se llaman “{name}”."
+        }
+        "{count} of the {all} values looked at." => "{count} de los {all} valores revisados.",
+        "{count} place" => "{count} lugar",
+        "{count} places" => "{count} lugares",
+        "{count} selected ones" => "{count} seleccionadas",
+        "{count} undecided" => "{count} sin decidir",
+        "{count} undecided ones" => "{count} sin decidir",
+        "{done} of {all} rows" => "{done} de {all} filas",
+        "{done} of {all} tables" => "{done} de {all} tablas",
+        "{done} of {all} tables were filled." => "Se llenaron {done} de {all} tablas.",
+        "{names}, with the real data." => "{names}, con los datos reales.",
+        "{rule} in that one too" => "{rule} también en esa",
+        "{rule} in those {count} too" => "{rule} también en esas {count}",
+        "{size} once restored" => "{size} una vez restaurada",
+        "“{name}” is ready" => "“{name}” está lista",
+        "… and {count} more ones, in the report" => "… y {count} más, en el informe",
+        "… and {count} more, in the report" => "… y {count} más, en el informe",
+        "stays" => "queda igual",
+        "suggested" => "sugerida",
+        "you" => "ti",
+        "Anonymize a copy" => "Anonimizar una copia",
+        "Anonymize a copy…" => "Anonimizar una copia…",
+        "A temporary copy with the real data" => "Copia temporal con los datos reales",
+        "an anonymized copy" => "una copia anonimizada",
+        "{kind}?" => "¿{kind}?",
+        "{done} of {all}" => "{done} de {all}",
+        "There were matches: they are among what was found." => {
+            "Hubo coincidencias: están en lo que se encontró."
+        }
+        "They are dropped at the end, or if you cancel. While they exist, they have real data: if the app closes suddenly, they stay on the server." => {
+            "Se borran al terminar, o si cancelas. Mientras existan, tienen datos reales: si la app se cierra de golpe, quedan en el servidor."
+        }
+        "It has the fixed texts you typed and the code of your database, with the real values that were found in it: that is why it can't go to the editor." => {
+            "Tiene los textos fijos que escribiste y el código de tu base, con los valores reales que se encontraron en él: por eso no puede ir al editor."
+        }
         // A database's page.
         "Properties · {database}" => "Propiedades · {database}",
         "{server} · read on {when}" => "{server} · leída el {when}",
@@ -1362,7 +2167,6 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
             "{first} y {second} ocupan el {percent} % de lo que está en uso"
         }
         "It has no tables" => "No tiene tablas",
-        "Rows" => "Filas",
         "Total" => "Total",
         "Part of the database" => "Parte de la base",
         "Show it in the explorer" => "Mostrarla en el explorador",

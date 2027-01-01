@@ -18,6 +18,7 @@ use gpui_kit::*;
 
 use super::activity::{self, ActivityPage};
 use super::agent::{DatabaseAgent, Shared};
+use super::anonymize::AnonymizerTab;
 use super::connections::{Connections, Secret};
 use super::databases::{self, Databases};
 use super::design::{self, LOST_DESIGN, TableDesign};
@@ -251,6 +252,8 @@ pub struct DatabaseView {
     pub(super) diagrams: Vec<Diagram>,
     /// Tabs after those, one for each table.
     pub(super) designs: Vec<TableDesign>,
+    /// Tabs after those, one for each run.
+    pub(super) anonymizers: Vec<AnonymizerTab>,
     /// Tabs after those, one for each database.
     pub(super) properties: Vec<Properties>,
     /// The last tab.
@@ -314,6 +317,7 @@ impl DatabaseView {
             next_query: 1,
             diagrams: Vec::new(),
             designs: Vec::new(),
+            anonymizers: Vec::new(),
             properties: Vec::new(),
             activity: None,
             shown_page: None,
@@ -400,7 +404,8 @@ impl DatabaseView {
     pub(super) fn work(&self, cx: &App) -> Work {
         let count = |which: fn(&Query) -> bool| self.queries.iter().filter(|q| which(q)).count();
         Work {
-            running: count(Query::is_running) + Rc::strong_count(&self.forms_at_work) - 1,
+            running: count(Query::is_running) + Rc::strong_count(&self.forms_at_work) - 1
+                + self.anonymizing(cx),
             transactions: count(|query| query.open_transaction),
             unsaved: count(|query| query.script.unsaved),
             changes: self.changes(cx),
@@ -429,7 +434,9 @@ impl DatabaseView {
         });
         let explorer = self.explorer.server_id();
         let explorer = explorer.map(|id| (id, t("the object explorer").to_owned()));
-        queries.chain(explorer).collect()
+        let copies = self.anonymizers.iter().filter_map(AnonymizerTab::session);
+        let copies = copies.map(|id| (id, t("an anonymized copy").to_owned()));
+        queries.chain(explorer).chain(copies).collect()
     }
 
     /// The results with changes to their rows not written.
@@ -458,7 +465,10 @@ impl DatabaseView {
 
     /// Whether dropping it loses nothing.
     pub(super) fn is_spare(&self, cx: &App) -> bool {
-        matches!(self.link, Link::Off) && self.work(cx) == Work::default() && !self.has_script(cx)
+        matches!(self.link, Link::Off)
+            && self.work(cx) == Work::default()
+            && self.anonymizers.is_empty()
+            && !self.has_script(cx)
     }
 
     /// Never a script's text: it may hold passwords. A query without a file
@@ -618,6 +628,7 @@ impl DatabaseView {
         if focused {
             self.focus_content(window, cx);
         }
+        self.look_for_left(window, cx);
     }
 
     pub(super) fn select(&mut self, connection: &Connection, cx: &mut Context<Self>) {
@@ -665,6 +676,13 @@ impl DatabaseView {
     /// Asks first when it would lose something.
     pub(super) fn disconnect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let lines = self.at_stake(cx);
+        let (this, more) = (cx.weak_entity(), lines.iter().map(|line| (*line).into()));
+        let then = move |window: &mut Window, cx: &mut App| {
+            let _ = this.update(cx, |this, cx| this.disconnect_now(window, cx));
+        };
+        if self.ask_to_leave_runs(more.collect(), then, window, cx) {
+            return;
+        }
         if lines.is_empty() {
             return self.disconnect_now(window, cx);
         }
@@ -693,6 +711,7 @@ impl DatabaseView {
         self.search.clear();
         self.diagrams.clear();
         self.designs.clear();
+        self.anonymizers.clear();
         self.properties.clear();
         self.activity = None;
         self.shown_page = None;

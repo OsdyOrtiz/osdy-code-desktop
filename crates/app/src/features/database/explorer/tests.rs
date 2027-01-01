@@ -490,7 +490,7 @@ fn using_a_database_is_a_run_of_the_editors_connection(cx: &mut TestAppContext) 
     assert_eq!(server.ran().unwrap(), ["USE [ventas]\n"]);
     assert_eq!(text(&view, cx), "");
     // Disabled while something runs: the third one is Script as.
-    pick(cx, "database-node-ventas", 9);
+    pick(cx, "database-node-ventas", 10);
     assert!(server.ran().is_none());
     let copied = cx.read_from_clipboard().and_then(|item| item.text());
     assert_eq!(copied.as_deref(), Some("[ventas]"));
@@ -726,7 +726,7 @@ fn a_databases_menu_is_in_groups_and_hides_what_does_not_apply() {
     let found = choices(&database("ventas", "ONLINE", "1"), false);
     let expected = [
         vec![new(), NewQuery, Use, ScriptAs],
-        vec![Tasks],
+        vec![Tasks, Anonymize],
         vec![Diagram, Search],
         vec![
             Open(
@@ -873,7 +873,7 @@ fn a_databases_refresh_reads_its_state_and_what_is_open_in_it(cx: &mut TestAppCo
     dialed.answer(cx, "sys.views", &[]);
     click(cx, "database-node-Views");
     // The one before the last.
-    pick(cx, "database-node-ventas", 11);
+    pick(cx, "database-node-ventas", 12);
     dialed.answer(cx, "sys.databases", DATABASES);
     dialed.answer(cx, "sys.tables", &[&["dbo", "nueva"]]);
     assert!(dialed.asked().is_none());

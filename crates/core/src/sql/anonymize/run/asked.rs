@@ -3,6 +3,7 @@
 
 use super::super::rules::Collation;
 use crate::sql::results::ResultSet;
+use crate::sql::scripts::folder_query;
 use crate::sql::table_script::cell;
 use crate::sql::{ident, literal};
 
@@ -143,6 +144,12 @@ fn named<'a>(set: &'a ResultSet, row: &'a [Option<String>], name: &str) -> Optio
 
 fn is(value: Option<&str>) -> bool {
     value.is_some_and(|value| matches!(value, "1" | "true" | "True"))
+}
+
+/// As [`folder_query`], with the backups of a folder instead of the databases'
+/// files.
+pub fn backup_files_query(folder: &str) -> String {
+    folder_query(folder).replace("LIKE N'%.mdf'", "LIKE N'%.bak'")
 }
 
 pub(super) fn label_query(path: &str) -> String {

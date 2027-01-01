@@ -161,6 +161,13 @@ impl DatabaseView {
                 .child(self.render_tabs(cx))
                 .child(self.under_search(self.render_design(design, cx), cx));
         }
+        if let Some(anonymizer) = self.shown_anonymizer() {
+            let page = panel().flex_1().flex().flex_col();
+            let shown = div().flex_1().min_h_0().child(anonymizer.clone());
+            return page
+                .child(self.render_tabs(cx))
+                .child(self.under_search(shown, cx));
+        }
         if let Some(properties) = self.shown_properties() {
             let page = panel().flex_1().flex().flex_col();
             return page
@@ -356,6 +363,19 @@ impl DatabaseView {
                 };
                 self.render_page_tab(page, cx)
             }))
+            .children(
+                (self.anonymizer_tabs(cx).into_iter().enumerate()).map(|(at, id)| {
+                    let page = PageTab {
+                        kind: "database-anonymize",
+                        at,
+                        id,
+                        name: t("Anonymize a copy").into(),
+                        icon: IconName::EyeOff,
+                        changed: false,
+                    };
+                    self.render_page_tab(page, cx)
+                }),
+            )
             .children(self.properties.iter().enumerate().map(|(at, properties)| {
                 let page = PageTab {
                     kind: "database-properties",
