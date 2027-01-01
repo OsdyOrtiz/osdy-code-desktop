@@ -25,6 +25,15 @@ const MOST_PIECES: usize = 500;
 const PIECE: usize = 390;
 const REPEATED: usize = 64;
 
+/// What the search for real values covered.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Coverage {
+    /// How many that stay as they are were searched.
+    pub columns: usize,
+    /// The tables whose texts were looked inside only in part of their rows.
+    pub sampled: Vec<String>,
+}
+
 /// Texts to look inside of: a query with the row (`id`), the place (`c`) and
 /// the text (`t`), and where each place is.
 struct Texts {
@@ -48,6 +57,18 @@ impl Script<'_> {
         }
         batches.extend(self.in_code());
         self.proved(batches)
+    }
+
+    /// What was looked at of what stays.
+    pub fn coverage(&self) -> Coverage {
+        let searched = |table: &&Filled| table.ways.iter().any(is_searched);
+        let tables = self.tables.iter().filter(searched);
+        let columns = self.tables.iter().flat_map(|table| &table.ways);
+        let sampled = tables.filter(|table| table.rows > MOST_ROWS);
+        Coverage {
+            columns: columns.filter(|way| is_searched(way)).count(),
+            sampled: sampled.map(|table| table.of.qualified()).collect(),
+        }
     }
 
     fn uses(&self, lists: &[List]) -> bool {

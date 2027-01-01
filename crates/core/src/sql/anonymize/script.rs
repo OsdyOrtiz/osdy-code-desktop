@@ -16,6 +16,8 @@
 
 use std::fmt;
 
+use serde::{Deserialize, Serialize};
+
 use super::rules::{self, Collation, List};
 use super::{ColumnId, DataType, Finding, Kind, MAX_TEXT, Rule, Table, shapes};
 use crate::sql::dump::SETTINGS;
@@ -24,15 +26,16 @@ use crate::sql::results::ResultSet;
 use crate::sql::scripts::is_system;
 use crate::sql::table_script::cell;
 use crate::sql::{ident, literal};
-use server::Identity;
+use server::{Identity, Photo};
 
 mod search;
+pub use search::Coverage;
 pub mod server;
 #[cfg(test)]
 mod tests;
 
 /// The mark of the databases of a run: only what has it is ever dropped.
-const MARK: &str = "osdy.anonymize";
+pub(super) const MARK: &str = "osdy.anonymize";
 const BINARY: &str = "COLLATE Latin1_General_100_BIN2";
 /// Who looks for a name finds it with other capitals and accents.
 const LOOSE: &str = "COLLATE Latin1_General_100_CI_AI";
@@ -52,10 +55,15 @@ const INVENTORY: &str = "(SELECT COUNT_BIG(*) FROM sys.objects WHERE is_ms_shipp
 const MAX_NUMBER: u32 = 64;
 
 /// The parts of a run, in order.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum Phase {
-    /// The temporary database, from its backup.
+    /// Before anything is made.
+    Ask,
+    /// The temporary database, from its backup; or the snapshot of a live one,
+    /// with a database for the lists.
     Restore,
+    /// The structure and some rows.
+    Read,
     /// The real values and the invented one of each.
     Lists,
     /// What would fail or leak. Until here there is no new database.
@@ -77,7 +85,9 @@ impl Phase {
     /// An English key for the app's `t()`, as the other texts here.
     pub fn label(self) -> &'static str {
         match self {
-            Self::Restore => "Restoring a temporary copy",
+            Self::Ask => "Looking at the server",
+            Self::Restore => "Making a temporary copy",
+            Self::Read => "Reading the structure and some rows",
             Self::Lists => "Inventing the new values",
             Self::Search => "Looking for real values and problems",
             Self::Create => "Creating the new database",
@@ -135,8 +145,10 @@ pub enum Answer {
     /// A row with a number for each: when it isn't 0, that is how many times
     /// it was found.
     Counts(Vec<Problem>),
-    /// A row for [`server::parse_identity`].
+    /// A row for [`server::parse_identity`], or [`server::parse_photo`].
     Identity,
+    /// What its name says, for whoever asked.
+    Rows,
 }
 
 /// Something found, or to be found.
@@ -306,6 +318,8 @@ pub struct Names {
     pub temporary: String,
     /// What [`server::restore`] answered of it.
     pub made: Identity,
+    /// The snapshot the rows are read from, when the source is a live one.
+    pub photo: Option<Photo>,
     pub new: String,
 }
 
@@ -635,17 +649,20 @@ pub struct Checked<'s, 'a> {
 }
 
 impl Checked<'_, '_> {
-    pub fn drop_temporary(&self) -> Batch {
+    /// All that has real data.
+    pub fn drop_temporary(&self) -> Vec<Batch> {
         let names = &self.script.names;
-        server::drop_database(&names.temporary, &names.made)
+        let photo = names.photo.iter().map(server::drop_photo);
+        let lists = server::drop_database(&names.temporary, &names.made);
+        photo.chain([lists]).collect()
     }
 
-    /// `dropped`: what [`drop_temporary`](Self::drop_temporary) answered.
-    pub fn open(&self, dropped: &ResultSet) -> Result<Vec<Batch>, Refusal> {
-        let batch = self.drop_temporary();
-        match answered(&[batch], std::slice::from_ref(dropped))?.pop() {
+    /// `dropped`: what each of [`drop_temporary`](Self::drop_temporary)
+    /// answered.
+    pub fn open(&self, dropped: &[ResultSet]) -> Result<Vec<Batch>, Refusal> {
+        match answered(&self.drop_temporary(), dropped)?.pop() {
             Some(problem) => Err(Refusal::Found(problem)),
-            None => Ok(self.script.open(&self.made)),
+            None => Ok(server::open(&self.script.names.new, &self.made)),
         }
     }
 }
@@ -744,7 +761,10 @@ impl<'a> Script<'a> {
     }
 
     fn copy(&self, made: &Identity, broken: &[Problem]) -> Vec<Batch> {
-        let mut batches = self.settings();
+        // The session may not be the one of the lists.
+        let session = self.batch(Phase::Create, "Session settings", SETTINGS.into());
+        let mut batches = vec![session];
+        batches.extend(self.settings());
         batches.extend(self.structure_first());
         batches.extend(self.fill());
         batches.extend(self.structure_last(broken));
@@ -832,7 +852,10 @@ impl<'a> Script<'a> {
 
     fn lists(&self) -> Vec<Batch> {
         let batch = |purpose, sql| self.batch(Phase::Lists, purpose, sql);
-        let mut batches = vec![batch("Session settings", SETTINGS.into())];
+        let mut batches = vec![
+            batch("Session settings", SETTINGS.into()),
+            batch("Without the lists of another try", server::NO_LISTS.into()),
+        ];
         let words = rules::setup().into_iter();
         batches.extend(words.map(|sql| batch("Words to invent with", sql)));
         let listed = || self.tables.iter().flat_map(Filled::listed);
@@ -1075,29 +1098,9 @@ WHEN NOT MATCHED THEN INSERT (original, {limit}) VALUES (d.v, d.most);"
     }
 
     fn create(&self) -> Batch {
-        let new = ident(&self.names.new);
-        // The server decides whether a name is taken. In the same batch it is
-        // closed and marked: nobody finds it otherwise.
-        let sql = format!(
-            "IF DB_ID({}) IS NOT NULL
-BEGIN
-    RAISERROR(N'There is already a database with this name: nothing was created.', 16, 1);
-    RETURN;
-END;
-CREATE DATABASE {new} COLLATE {};
-IF @@ERROR <> 0 RETURN;
-ALTER DATABASE {new} SET RESTRICTED_USER WITH ROLLBACK IMMEDIATE;
-{}",
-            literal(&self.names.new),
-            self.source.collation.name(),
-            server::mark_and_identify(&self.names.new, &self.names.run)
-        );
-        Batch {
-            database: "master".into(),
-            place: new,
-            answer: Answer::Identity,
-            ..self.batch(Phase::Create, "The new database, closed to others", sql)
-        }
+        let Names { new, run, .. } = &self.names;
+        let purpose = "The new database, closed to others";
+        server::create(Phase::Create, purpose, new, self.source.collation, run)
     }
 
     fn settings(&self) -> Vec<Batch> {
@@ -1398,29 +1401,6 @@ IF @last IS NOT NULL
         }
         let purpose = "Only invented values";
         (!asked.is_empty()).then(|| self.counting(Phase::Check, purpose, place, asked, &from))
-    }
-
-    fn open(&self, made: &Identity) -> Vec<Batch> {
-        let new = ident(&self.names.new);
-        let batch = |purpose, sql| Batch {
-            place: new.clone(),
-            database: "master".into(),
-            ..self.batch(Phase::Open, purpose, sql)
-        };
-        let mut batches = vec![
-            batch(
-                "Open to everyone",
-                format!("ALTER DATABASE {new} SET MULTI_USER;"),
-            ),
-            batch(
-                "Without its mark",
-                format!("EXEC {new}.sys.sp_dropextendedproperty @name = N'{MARK}';"),
-            ),
-        ];
-        for batch in &mut batches {
-            server::prove(batch, &self.names.new, made);
-        }
-        batches
     }
 }
 

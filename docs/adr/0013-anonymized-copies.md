@@ -304,7 +304,7 @@ SELECT COUNT_BIG(*) FROM (<projection>) AS p WHERE NOT (<definition>);
 
 ## 3. Classification
 
-Pure, in `core`, from names and a sample. `TABLESAMPLE (5000 ROWS)` with `TOP (1000)`, and the first 1,000 if that gives fewer: only the first rows would be the oldest ones, often tests. Each text is cut at 200 characters. The sample stays in memory; after classifying, only three values per column are kept to show them, until the wizard closes.
+Pure, in `core`, from names and a sample. `TABLESAMPLE (5000 ROWS)` with `TOP (1000)`, and the first 1,000 if that gives fewer: only the first rows would be the oldest ones, often tests. Each text is cut at 200 characters. The sample stays in memory; after classifying, only three values per column are kept to show them, until the wizard closes. With more than 2,000 columns each table gives fewer rows, 100 at least.
 
 **By name.** Without accents, in words (by `_`, case changes and digits). The long words count anywhere, also glued (`vcnombre`, `TELEFONOCASA`); the short ones, whole. So no prefix has to be known. The whole dictionary is `names.rs`; the first of these that matches decides:
 
@@ -450,7 +450,9 @@ Then, already with the proof below: `RECOVERY SIMPLE`, the server's compatibilit
 
 The app reads back `database_id` and `create_date` and saves them.
 
-**The local record**, one file in the app's data folder written **before** the restore: run, server and login, both names, step, `create_date` once known. No column nor value. It goes when nothing is left.
+**The local record** (`run::Record`), one file per run in the app's data folder, written **before** the restore: the run, the server's own name and login as the server says them, what was about to start, and the names of its databases, each with its number and `create_date` once known. No table, column, value nor message. It goes when nothing provable is left.
+
+If it can't be written, nothing goes on.
 
 **Proof before every write, change of options and `DROP`**, in the temporary and in the new one. In the same batch, by the server (here, a `DROP`; what has to be alone in its batch goes in an `EXEC`):
 
@@ -484,24 +486,41 @@ SELECT COUNT_BIG(*) FROM sys.databases WHERE name = N'ventas_datos_reales_7f3a91
 
 | Before | Needed |
 | --- | --- |
-| Restoring | Sum of `Size` in `FILELISTONLY`, logs included. The server checks it too (3257) [K] |
-| Preparing | 2 KB per distinct value of each kind, as estimated from the sample, its log included. Measured with 200,000 identities: some 400 MB [E2] |
-| Creating | Used pages of the copied tables + 1.2 × the largest index + 10% |
+| Restoring | Sum of `Size` in `FILELISTONLY`, logs included. If the disk is known to have less, it doesn't start. The server checks it too (3257) [K] |
+| Preparing | 2 KB per value, as if all were different, its log included: told, and stops nothing (`Run::lists_room`). Measured with 200,000 identities: some 400 MB [E2] |
+| Creating | Used pages of the copied tables + 1.2 × the largest index + 10%: told in Review, and stops nothing |
 
 What the lists' 2 KB are made of wasn't measured: by their types the two rows are under 400 bytes, and the rest is likely the log of each step and pages split when the rows grow. What is cheap is done: every statement is its own transaction, so the log is reused between them, and the 64 random bytes aren't written before the round that uses them. Packing them more isn't worth it until `real_anonymize` measures which part is which.
 
 If the volume can't be read (permission, or no database there yet), it says so and lets it go on. During the filling, under 5% or 2 GB free, it stops before the next table.
 
-**When it is cut**
+**When it is cut** (`anonymize/run`). Whatever happens, at any step, the run does the same:
 
-| What | What stays | What the app does |
+1. Nothing was made yet: it ends, and there is nothing to clean.
+2. Otherwise it **looks** at the server: that it is the one of the record, by its own name, and what there is under each of the recorded names. If the connection was lost, it asks for another first.
+3. It says what there is and **waits**. It drops nothing by itself.
+
+| What there is | How it is known | What can be done |
 | --- | --- | --- |
-| **Detener** | The `INSERT` in course is undone by the server | Asks, as drawn. By default drops both |
-| A table fails | Both databases | The "Falló a medias" screen. Retrying drops the new one (proved) and fills again from the first table, with the same decisions and lists |
-| Lost connection | The server undoes what ran; a half restore stays `RESTORING` | Connects once more, to see and say what there is |
-| Closing the app | | Asks first: keep working, or stop and drop |
-| The app or this computer dies | The databases. **Nobody drops them until the app returns** | On the next connection to that server, the local record. It asks the server and offers "Quedó una copia con datos reales del 30/12" with **Borrar** |
-| Another computer | | The explorer shows an alert icon on names with `_datos_reales_` or `_foto_real_` and 8 hex digits |
+| Ours | The run's mark, and the recorded number and date unless that answer was lost. A snapshot: its source, number and date | Dropped, with the proof in the same batch: the real data first, then the new one |
+| Without proof | The run's random name without its mark, as one left `RESTORING`, or a snapshot whose answer was lost | Only when the person writes its name, and only the one they saw (number and date) |
+| Another's | The name that was wanted for the new one, without our mark | **Never dropped**. Told |
+| Finished | The new one, open, without its mark, with the recorded number and date | Nothing: it is done |
+
+| Cut | What the person can do |
+| --- | --- |
+| **Detener**, an error, or a lost connection | Drop what is ours (the default), go on from there, or leave it for another day |
+| … while restoring | Only drop or leave |
+| … reading, or making the lists | Go on: it reads, or makes the lists, again from the start |
+| … an error inventing a list | Go on: back to the decisions |
+| … from creating the new one until it is checked | Go on: the new one is dropped by proof, the structure is read again, and it fills from the first table with the same decisions and lists |
+| … dropping or opening | Go on from there |
+| A check found something, or the source changed | Only drop or leave: it would be so again |
+| Closing the app | `Run::leaves_something` says if it has to ask: keep working, or stop and drop |
+| The app or this computer dies | On the next connection, `run::Cleanup` does 2 and 3 from the record. One that was checked and only lacked opening can be opened |
+| Another computer | The explorer shows an alert icon on names with `_datos_reales_` or `_foto_real_` and 8 hex digits |
+
+The record **stays** when the server is another one, when the login can't see others' databases (`VIEW ANY DATABASE`) and isn't the one that made them, or when looking fails: not seeing a database isn't proof that it is gone.
 
 Rejected: a SQL Agent job that drops it later. It's something installed, Express has no Agent, and it would drop a database without anyone looking.
 
@@ -511,12 +530,14 @@ Query Store is turned off in the new one, and stays so: it is listed.
 
 **Production.** The mark of the connection asks for the box as drawn. For a live database in production it adds that the snapshot makes each page's first change slower while it exists.
 
-**A live source** is read from a database snapshot: all tables at the same moment, without version store or locks, and nothing is written in the source. It keeps the old values while the source changes, which stays `ONLINE` [E14]. Every edition has it from 2016 SP1, before that Enterprise [K]. If the server refuses (edition, memory-optimized filegroup), it says to use a `.bak` instead. Rejected: `SNAPSHOT` isolation (one transaction of hours, and it has to be on in the source), reading table by table without it (customers and invoices of different moments), and taking a backup by ourselves (another file with real data). If a security policy filters rows in the source, it refuses: rows would be missing. In a restored copy it turns it off.
+**A live source** is read from a database snapshot: all tables at the same moment, without version store or locks, and nothing is written in the source. It keeps the old values while the source changes, which stays `ONLINE` [E14]. Every edition has it from 2016 SP1, before that Enterprise [K]. If the edition doesn't have it, or there are memory-optimized or FILESTREAM filegroups, it says to use a `.bak` instead, before making anything. Rejected: `SNAPSHOT` isolation (one transaction of hours, and it has to be on in the source), reading table by table without it (customers and invoices of different moments), and taking a backup by ourselves (another file with real data). If a security policy filters rows in the source, it refuses: rows would be missing. In a restored copy it turns it off.
+
+**What backup.** Asked with `LABELONLY`, `HEADERONLY` and `FILELISTONLY`, and refused before making anything (`run::Reject`): not a full one; cut or damaged; of a newer server (`DatabaseVersion` over the one of `master`); split in several files (`FamilyCount`); encrypted, or of a database with TDE, when this server lacks the certificate. With several in the file, the person chooses. The password of an old one isn't asked for: the server refuses it.
 
 **Permissions.** Experiment 9 wasn't allowed: it needed a login of its own. So it **isn't known** whether a `dbcreator` that isn't `sysadmin` can enter the database it restored, mark it, change its options and drop it. By documentation yes, being its owner, but the owner inside comes from the backup. The app doesn't assume it, nor asks for `sysadmin` beforehand. It asks the server:
 
 - Before restoring, `HAS_PERMS_BY_NAME(NULL, NULL, 'CREATE ANY DATABASE')`. If it isn't 1, it says so and doesn't start.
-- Right after, with the local record already written, before reading any column: that it can enter (`HAS_DBACCESS`) and is `db_owner` there (`IS_MEMBER`), and then it marks it and reads the mark back. If anything fails, it says what the server said and that the copy is there; without a mark it isn't dropped by itself, so it offers **Borrar** with its name typed. `RESTORE` leaves the login as the owner in `sys.databases`, which is what `DROP` asks for [K].
+- The mark goes in the restore's own batch, so its answer says that the login could enter. Then, before reading any column, that it is `db_owner` there (`IS_MEMBER`). If not, it says so and what is there. `RESTORE` leaves the login as the owner in `sys.databases`, which is what `DROP` asks for [K].
 - `VIEW SERVER STATE` only adds the space and the restore's progress. Without it, they aren't shown.
 
 ---
@@ -553,14 +574,14 @@ What it must always say: the three limits already drawn (people recognized by am
 
 ## 7. Building it
 
-Each is a commit with its tests. 1 to 4 are done. `print_a_run` prints a whole run over an invented source, to run by hand.
+Each is a commit with its tests. 1 to 5 are done. `print_a_run` prints a whole run over an invented source, to run by hand.
 
 1. **`table_script`, `dump`:** clustered apart, other keys and indexes after, the data step. Tests: today's scripts don't change; the order with a foreign key cycle; each thing of section 1's table is listed.
 2. **`anonymize/classify`:** names, shapes, thresholds, groups by foreign key. Tests: a case per row of the tables of section 3; abbreviations; chains, cycles, composites; always undecided.
 3. **`anonymize/words`, `anonymize/rules`:** lists and the SQL of each kind. Tests: no form passes its room; no repeated words nor well-known people; which rule each type takes, with unique and `NOT NULL`.
 4. **`anonymize/script`:** lists, projection, checks before, filling, check after. Tests: it refuses with an undecided column; every column appears; none has the real value as its alternative; names with `]` and `'`; 2012's syntax only (no `STRING_AGG`, `TRANSLATE`, `SESSION_CONTEXT`, `DROP … IF EXISTS`).
-5. **`anonymize/run`:** the steps as a machine like `Dump`, the local record, mark, proof and `DROP`, cleaning after each cut. Tests: each cut gives its steps; without proof there is no `DROP`; `REPLACE` is never there and `DB_ID` is always asked first.
-6. **Real server, `real_anonymize` (`--ignored`), before the screens:** a database of 8 MB with a mark in every text column and a table of each kind. It runs all, backs up the result without compression and looks for the marks **in the bytes of the `.bak`** in both encodings, as experiment 10. It also cuts the run at each step and looks at what is left. An independent reviewer runs it.
+5. **`anonymize/run`:** the steps as a machine like `Dump`, the local record, mark, proof and `DROP`, cleaning after each cut. Tests, with a server made of answers: each way to cut it at each step, and a second cut while it cleans; without proof there is no `DROP`; what isn't of the run is never touched. `print_the_questions` prints what it asks besides its script, to run by hand.
+6. **Real server, `real_anonymize` (`--ignored`), before the screens:** see below. An independent reviewer runs it.
 7. **Screens 1 and 2**, with the restore and the sample.
 8. **Screens 3 to 5**, with failure, cancel, report.
 9. **What was left behind:** on connecting, explorer, closing the app.
@@ -591,6 +612,29 @@ Done on SQL Server 2022, with databases of 8 MB and invented data, removed after
 | 14 | Reading from a snapshot while the source changes | The old values; the source stays `ONLINE`. It refuses `RESTRICTED_USER` (5093) |
 
 That server's default backup folder didn't exist (OS error 3): a form that suggests it has to survive that.
+
+### What `real_anonymize` does
+
+It is in the app crate, since it needs the driver, and is written with the first screen. It uses the driver, the record's file and `run::Run` as the screens will, and answers the waits by itself. Its server comes from the same variables as `real_attach`.
+
+1. **Refuses to start** if there is any database whose name starts with `osdy_e_`, or any file of its own in the backup folder. Everything it makes starts so, and it only drops what it made, by number and date.
+2. **Makes the source** of `print_a_run`, and backs it up to `<BACKUP>osdy_e_src.bak`.
+3. **From the `.bak`**, whole. Here the structure, the columns and the samples are what the server says, not written by hand:
+   - each column of the source is classified as the test expects, one by one;
+   - what was found, with its counts, is the header of `print_a_run`;
+   - `Report` says each rule and by whom, and what wasn't copied;
+   - the marks: 0 in every text column but the ones that stay, and 0 in the bytes of the new one's `.mdf`, `.ldf` and uncompressed backup, in both encodings. In the source's backup they are there: if they weren't, the search would prove nothing;
+   - `DBCC CHECKDB` of the new one is clean;
+   - no temporary one is left and the record's file is gone.
+4. **From the live source**, the same, while another connection changes a row after the snapshot: the new one has the old value, and the source the changed one.
+5. **Cuts.** A new run for each, in both ways, stopped by `Driver::cancel` while the batch runs, and by closing the connection: restoring, making the lists, filling, creating the indexes, checking, dropping, opening. After each: what the run says remains is what `sys.databases` has; cleaning leaves only the source; and for the ones left, a `Cleanup` from the record's file does.
+6. **Retries** once after a cut while filling: the result passes 3.
+7. **Refusals**, each with nothing made: a differential backup, one split in two files, the new name taken, and a file that isn't a backup.
+8. **Another's.** A database `osdy_e_datos_reales_00000000` with another run's mark is still there at the end, after all the cleanings.
+9. **Measures:** the time of each phase, the bytes of the lists, and the log of the new one.
+10. **Cleans**, also when something failed: its databases by proof, and the files it wrote. It ends by listing what starts with `osdy_e_`: nothing.
+
+Not covered: a login that isn't `sysadmin` (experiment 9), TDE and encrypted backups, SQL Server before 2022, and large databases.
 
 ### What `real_anonymize` uses again
 

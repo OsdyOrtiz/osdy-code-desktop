@@ -650,6 +650,7 @@ impl Case {
                 source: "osdy_e_src".into(),
                 temporary: "osdy_e_tmp".into(),
                 made: made("TMP", 32_001),
+                photo: None,
                 new: "osdy_e_new".into(),
             },
         }
@@ -907,15 +908,15 @@ fn it_is_opened_only_checked_and_without_the_real_data() {
         Refusal::Unanswered(_)
     ));
     let checked = copy().checked(&answers(&batches, &[])).unwrap();
-    let drop = checked.drop_temporary();
+    let drop = checked.drop_temporary().remove(0);
     assert!(
         drop.sql
             .contains("DROP DATABASE [osdy_e_tmp];\nSELECT COUNT_BIG(*)")
     );
-    let there = checked.open(&set(vec![cells(&["1"])])).unwrap_err();
+    let there = checked.open(&[set(vec![cells(&["1"])])]).unwrap_err();
     assert!(matches!(there, Refusal::Found(problem) if problem.trouble == Trouble::StillThere));
-    assert!(checked.open(&ResultSet::default()).is_err());
-    let open = checked.open(&set(vec![cells(&["0"])])).unwrap();
+    assert!(checked.open(&[]).is_err());
+    let open = checked.open(&[set(vec![cells(&["0"])])]).unwrap();
     assert!(open[0].sql.contains("SET MULTI_USER") && open[1].sql.contains("sp_dropext"));
     assert!(Phase::Drop < Phase::Open);
 }
@@ -1811,8 +1812,8 @@ GO
         made: made("NEW", 32_002),
     };
     let dropped = set(vec![cells(&["0"])]);
-    add(&mut text, &checked.drop_temporary());
-    for batch in checked.open(&dropped).unwrap() {
+    add(&mut text, &checked.drop_temporary()[0]);
+    for batch in checked.open(&[dropped]).unwrap() {
         add(&mut text, &batch);
     }
     text.push_str(AFTER);

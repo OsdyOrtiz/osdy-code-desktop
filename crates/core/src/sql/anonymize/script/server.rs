@@ -3,7 +3,9 @@
 
 use std::collections::HashSet;
 
-use super::{Answer, Batch, MARK, Phase, Problem, Trouble};
+use serde::{Deserialize, Serialize};
+
+use super::{Answer, Batch, Collation, MARK, Phase, Problem, Trouble};
 use crate::sql::results::ResultSet;
 use crate::sql::scripts::{BackupFile, Missing, Restore, same_path};
 use crate::sql::table_script::cell;
@@ -78,6 +80,182 @@ EXEC {name}.sys.sp_executesql N'DISABLE TRIGGER ALL ON DATABASE;';
     })
 }
 
+/// Makes an empty database, closed and marked, and says which one it is. The
+/// server decides whether its name is taken; in the same batch it is closed and
+/// marked, so nobody finds it otherwise.
+pub(in crate::sql::anonymize) fn create(
+    phase: Phase,
+    purpose: &'static str,
+    database: &str,
+    collation: &Collation,
+    run: &str,
+) -> Batch {
+    let name = ident(database);
+    let sql = format!(
+        "IF DB_ID({}) IS NOT NULL
+BEGIN
+    RAISERROR(N'There is already a database with this name: nothing was created.', 16, 1);
+    RETURN;
+END;
+CREATE DATABASE {name} COLLATE {};
+IF @@ERROR <> 0 RETURN;
+ALTER DATABASE {name} SET RESTRICTED_USER WITH ROLLBACK IMMEDIATE;
+{}",
+        literal(database),
+        collation.name(),
+        mark_and_identify(database, run)
+    );
+    Batch {
+        answer: Answer::Identity,
+        ..batch(phase, purpose, "master", database, sql)
+    }
+}
+
+/// Opens a database to everyone. Without its mark, which goes last, it isn't of
+/// the run any more.
+pub(in crate::sql::anonymize) fn open(database: &str, made: &Identity) -> Vec<Batch> {
+    let name = ident(database);
+    let open = format!("ALTER DATABASE {name} SET MULTI_USER;");
+    let unmark = format!("EXEC {name}.sys.sp_dropextendedproperty @name = N'{MARK}';");
+    let all = [("Open to everyone", open), ("Without its mark", unmark)];
+    let batches = all.map(|(purpose, sql)| {
+        let mut batch = batch(Phase::Open, purpose, "master", database, sql);
+        prove(&mut batch, database, made);
+        batch
+    });
+    batches.into()
+}
+
+/// A snapshot of a live database. It can't have a mark: what it is of, its
+/// number and its time say which one it is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Photo {
+    pub name: String,
+    pub id: u32,
+    pub created: String,
+    /// The number of its source.
+    pub of: u32,
+}
+
+/// The snapshot `photo` of `database`, whose data files are `files` (logical
+/// and physical name), for [`parse_photo`]. Its own go beside them.
+pub fn take_photo(photo: &str, database: &str, files: &[(String, String)]) -> Batch {
+    let suffix = photo.rsplit('_').next().unwrap_or_default();
+    let files = files.iter().map(|(logical, physical)| {
+        let own = format!("{physical}.{suffix}.ss");
+        format!("(NAME = {}, FILENAME = {})", ident(logical), literal(&own))
+    });
+    let (name, text) = (ident(photo), literal(photo));
+    let sql = format!(
+        "IF DB_ID({text}) IS NOT NULL
+BEGIN
+    RAISERROR(N'There is already a database with this name: nothing was created.', 16, 1);
+    RETURN;
+END;
+CREATE DATABASE {name} ON {}
+AS SNAPSHOT OF {};
+IF @@ERROR <> 0 RETURN;
+SELECT database_id, CONVERT(nvarchar(30), create_date, 126) AS created, source_database_id
+FROM sys.databases WHERE name = {text};",
+        files.collect::<Vec<_>>().join(",\n    "),
+        ident(database)
+    );
+    Batch {
+        answer: Answer::Identity,
+        ..batch(
+            Phase::Restore,
+            "The source as it is now",
+            "master",
+            photo,
+            sql,
+        )
+    }
+}
+
+pub fn parse_photo(name: &str, rows: &ResultSet) -> Option<Photo> {
+    let row = rows.rows.first()?;
+    Some(Photo {
+        name: name.into(),
+        id: cell(row, 0)?.parse().ok()?,
+        created: cell(row, 1)?.into(),
+        of: cell(row, 2)?.parse().ok()?,
+    })
+}
+
+/// Dropping it never touches its source.
+pub fn drop_photo(photo: &Photo) -> Batch {
+    let test = format!(
+        "source_database_id = {} AND database_id = {}\n      \
+         AND CONVERT(nvarchar(30), create_date, 126) = {}",
+        photo.of,
+        photo.id,
+        literal(&photo.created)
+    );
+    let drop = format!("DROP DATABASE {};", ident(&photo.name));
+    dropped(
+        &photo.name,
+        format!("{}{drop}", only_if(&photo.name, &test)),
+    )
+}
+
+/// Drops one that has no proof, as one left half restored, because a person
+/// wrote its name. Only the one they saw: by its number and its time.
+pub(in crate::sql::anonymize) fn drop_seen(database: &str, id: u32, created: &str) -> Batch {
+    let test = format!(
+        "database_id = {id}\n      AND CONVERT(nvarchar(30), create_date, 126) = {}",
+        literal(created)
+    );
+    let name = ident(database);
+    // One that isn't online takes no options.
+    let sql = format!(
+        "{}IF DATABASEPROPERTYEX({}, N'Status') = N'ONLINE' AND DB_ID({}) NOT IN
+    (SELECT database_id FROM sys.databases WHERE source_database_id IS NOT NULL)
+    ALTER DATABASE {name} SET SINGLE_USER WITH ROLLBACK IMMEDIATE;
+DROP DATABASE {name};",
+        only_if(database, &test),
+        literal(database),
+        literal(database)
+    );
+    dropped(database, sql)
+}
+
+/// What refuses the rest of its batch unless the database called so passes.
+fn only_if(database: &str, test: &str) -> String {
+    format!(
+        "IF NOT EXISTS (SELECT 1 FROM sys.databases WHERE name = {} AND {test})
+BEGIN
+    RAISERROR(N'This is not the database this run made: nothing was done.', 16, 1);
+    RETURN;
+END;
+",
+        literal(database)
+    )
+}
+
+/// The batch of a `DROP`, which says whether it is gone.
+fn dropped(database: &str, sql: String) -> Batch {
+    let there = Problem {
+        trouble: Trouble::StillThere,
+        place: ident(database),
+        columns: Vec::new(),
+    };
+    let sql = format!(
+        "{sql}\nSELECT COUNT_BIG(*) AS n0 FROM sys.databases WHERE name = {};",
+        literal(database)
+    );
+    Batch {
+        answer: Answer::Counts(vec![there]),
+        ..batch(Phase::Drop, "With the real data", "master", database, sql)
+    }
+}
+
+/// Takes the lists out, so they can be made again.
+pub(super) const NO_LISTS: &str = "DECLARE @sql nvarchar(max) = N'';
+SELECT @sql += N'DROP TABLE osdy_anon.' + QUOTENAME(t.name) + N';'
+FROM sys.tables AS t JOIN sys.schemas AS s ON s.schema_id = t.schema_id WHERE s.name = N'osdy_anon';
+EXEC (@sql);
+IF SCHEMA_ID(N'osdy_anon') IS NOT NULL EXEC (N'DROP SCHEMA osdy_anon;');";
+
 /// What goes right after: nothing of the restored one hides rows, and its log
 /// stays small.
 pub fn after_restore(target: &str, made: &Identity) -> Vec<Batch> {
@@ -139,7 +317,7 @@ FROM sys.databases AS d WHERE d.database_id = DB_ID();",
 }
 
 /// What proves that a database is the one that was made.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Identity {
     pub id: u32,
     /// As `CONVERT(…, 126)` writes it.
@@ -189,23 +367,19 @@ END;
 pub fn drop_database(database: &str, made: &Identity) -> Batch {
     let name = ident(database);
     let sql = format!(
-        "ALTER DATABASE {name} SET SINGLE_USER WITH ROLLBACK IMMEDIATE;
-DROP DATABASE {name};
-SELECT COUNT_BIG(*) AS n0 FROM sys.databases WHERE name = {};",
-        literal(database)
+        "ALTER DATABASE {name} SET SINGLE_USER WITH ROLLBACK IMMEDIATE;\nDROP DATABASE {name};"
     );
-    let there = Problem {
-        trouble: Trouble::StillThere,
-        place: name,
-        columns: Vec::new(),
-    };
-    let mut batch = Batch {
-        answer: Answer::Counts(vec![there]),
-        ..batch(Phase::Drop, "With the real data", "master", database, sql)
-    };
+    let mut batch = dropped(database, sql);
     prove(&mut batch, database, made);
     batch
 }
+
+/// The space of all the disks with databases, for [`parse_space`].
+pub(in crate::sql::anonymize) const VOLUMES: &str =
+    "SELECT v.volume_mount_point, MIN(v.available_bytes) AS available_bytes, MAX(v.total_bytes) AS total_bytes
+FROM sys.master_files AS f
+CROSS APPLY sys.dm_os_volume_stats(f.database_id, f.file_id) AS v
+GROUP BY v.volume_mount_point;";
 
 /// The space of the disks a database has its files in, for [`parse_space`].
 /// It asks for `VIEW SERVER STATE`.

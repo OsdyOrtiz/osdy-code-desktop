@@ -1,7 +1,7 @@
 //! A copy of a database with its personal data changed (ADR-0013): what each
 //! column seems to hold ([`classify()`]), what can be done with it ([`offered`]),
 //! the T-SQL that invents the new values ([`rules`]) and all that a run does,
-//! batch by batch ([`script`]).
+//! batch by batch ([`script`]), in the order of [`run`].
 //!
 //! The samples are real data. They only live in a [`Sample`], whose `Debug`
 //! hides them, and nothing else here keeps, returns or writes one.
@@ -11,6 +11,7 @@ use std::fmt;
 mod classify;
 mod names;
 pub mod rules;
+pub mod run;
 pub mod script;
 mod shapes;
 #[cfg(test)]
