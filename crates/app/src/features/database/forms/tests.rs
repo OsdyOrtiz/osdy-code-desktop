@@ -31,6 +31,8 @@ use super::restore::Restore;
 use super::runner::{Page, Runner, open};
 use super::user::User;
 
+mod attach;
+
 /// Assertions on a script with it don't print what they compare.
 const PASSWORD: &str = "S3cret'word";
 
@@ -504,8 +506,8 @@ fn detaching(
 
 const PATHS: Answer = (
     "sys.master_files",
-    &["name"],
-    &[&["D:\\v.mdf"], &["E:\\v.ldf"]],
+    &["path", "type"],
+    &[&["D:\\v.mdf", "0"], &["E:\\v.ldf", "1"]],
 );
 const OTHERS: Answer = (
     "dm_exec_sessions",
@@ -625,7 +627,7 @@ fn a_detach_that_fails_gives_the_database_back_and_a_good_one_does_not(cx: &mut 
     reply.try_send(Err(denied)).unwrap();
     cx.run_until_parked();
     assert!(cx.debug_bounds("database-form-closed").is_some());
-    let told = Detach::new("Ventas".into(), false).still_closed();
+    let told = Detach::new("Ventas".into(), false, None).still_closed();
     assert!(told.contains("Ventas") && told.contains("SINGLE_USER"));
     assert!(form.sent.next().is_none() && opened.borrow().is_empty());
 
@@ -1048,6 +1050,7 @@ fn every_form_opens_on_its_own_connection(cx: &mut TestAppContext) {
     let database = || "Ventas".to_owned();
     for form in [
         Form::CreateDatabase,
+        Form::Attach,
         Form::Backup {
             database: database(),
         },

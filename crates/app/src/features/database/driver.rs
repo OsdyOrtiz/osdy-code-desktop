@@ -885,7 +885,13 @@ mod tests {
     use std::panic::resume_unwind;
 
     use gentle_core::sql::batches::split;
-    use gentle_core::sql::scripts::{Detach, SetState};
+    use gentle_core::sql::scripts::{
+        Attach, AttachTrouble, Detach, SetState, attach_trouble, attached_files_query,
+        database_files_query, file_exists_query, folder_query, folder_way, instance_query,
+        parse_attached_files, parse_database_files, parse_file_exists, parse_folder,
+        parse_instance, parse_primary_files, parse_primary_name, primary_files_query,
+        primary_name_query, same_path,
+    };
     use gentle_core::sql::{ident, literal};
     use mssql_tds::error::TimeoutErrorType;
     use mssql_tds::security::SecurityError;
@@ -1656,6 +1662,21 @@ WHERE source_database_id = DB_ID({text}) OR name = {};",
             }
         }
 
+        /// Do `steps` with it, and have it back however they end.
+        fn lend(&self, steps: impl FnOnce()) {
+            // Needed if this process is killed.
+            eprintln!("{}", self.attach);
+            let steps = catch_unwind(AssertUnwindSafe(steps));
+            let left = catch_unwind(AssertUnwindSafe(|| self.give_back()));
+            if let Err(failed) = steps {
+                if !matches!(&left, Ok(state) if *state == OPEN) {
+                    eprintln!("and it wasn't left as it was: {left:?}");
+                }
+                resume_unwind(failed);
+            }
+            assert_eq!(left.unwrap(), OPEN, "it wasn't left as it was");
+        }
+
         /// Whatever happened: attached, without the snapshot, online and open
         /// to everyone. On a connection of its own.
         fn give_back(&self) -> [String; 2] {
@@ -1739,10 +1760,7 @@ IF EXISTS (SELECT 1 FROM sys.databases WHERE name = {text} AND user_access_desc 
             detach(true, false),
         );
         let disposable = Disposable::read(name.clone());
-        // Needed if this process is killed.
-        eprintln!("{}", disposable.attach);
-
-        let steps = catch_unwind(AssertUnwindSafe(|| {
+        disposable.lend(|| {
             let (driver, events, _) = real("master");
             // As the forms run them.
             let run = |script: &str| {
@@ -1784,14 +1802,82 @@ IF EXISTS (SELECT 1 FROM sys.databases WHERE name = {text} AND user_access_desc 
             done("taking it offline", &take_offline.script().unwrap());
             assert_eq!(state(&driver, &name)[0], "OFFLINE");
             detached("offline", &offline);
-        }));
-        let left = catch_unwind(AssertUnwindSafe(|| disposable.give_back()));
-        if let Err(failed) = steps {
-            if !matches!(&left, Ok(state) if *state == OPEN) {
-                eprintln!("and it wasn't left as it was: {left:?}");
+        });
+    }
+
+    /// What the form to attach asks and runs, on the same database as
+    /// `real_detach` and under its same conditions: `… cargo test -p
+    /// gentle-shell-gpui real_attach -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "needs a SQL Server with a database to detach"]
+    fn real_attach() {
+        let name = var("OSDY_SQL_DISPOSABLE");
+        let detach = Detach {
+            database: name.clone(),
+            offline: false,
+            close_connections: true,
+        };
+        // Refuses a system database, before anything is sent.
+        let detach = detach.script().unwrap();
+        let disposable = Disposable::read(name.clone());
+        disposable.lend(|| {
+            let (driver, events, _) = real("master");
+            let query = |sql: String| driver.query(sql).recv_blocking().unwrap();
+            let files = || parse_database_files(&query(database_files_query(&name)).unwrap());
+            let run = |script: &str| {
+                driver.run(split(script), OnError::Stop);
+                until_finished(&events)
+            };
+            let why = |errors: &[(u32, &str)]| {
+                let mut errors = errors.iter();
+                errors.find_map(|(number, text)| attach_trouble(*number, text))
+            };
+            let before = files();
+            let primary = before[0].path.clone();
+            let paths: Vec<_> = before.iter().map(|file| file.path.clone()).collect();
+            let attach = Attach {
+                name: name.clone(),
+                files: paths.clone(),
+                rebuild_log: false,
+            };
+            let attach = attach.script().unwrap();
+
+            // While it is there.
+            let owned = parse_attached_files(&query(attached_files_query()).unwrap());
+            assert!(owned.contains(&(name.clone(), primary.clone())));
+            let busy = query(primary_files_query(&primary)).unwrap_err();
+            let busy = why(&[(busy.number, &busy.text)]);
+            assert_eq!(busy, Some(AttachTrouble::InUse));
+            let (seen, finished) = run(&attach);
+            assert!(finished.failed);
+            let told = errors(&seen);
+            assert_eq!(why(&told), Some(AttachTrouble::Taken), "{told:?}");
+
+            let (seen, finished) = run(&detach);
+            assert!(!finished.failed, "detaching: {:?}", errors(&seen));
+            assert_eq!(state(&driver, &name), ["", ""]);
+
+            let found = parse_primary_files(&query(primary_files_query(&primary)).unwrap());
+            assert_eq!(found, before);
+            let named = parse_primary_name(&query(primary_name_query(&primary)).unwrap());
+            assert_eq!((named.name, named.upgrade), (name.clone(), None));
+            let exists = |path: &str| parse_file_exists(&query(file_exists_query(path)).unwrap());
+            let sysadmin = parse_instance(&query(instance_query()).unwrap()).sysadmin;
+            for path in &paths {
+                assert!(!sysadmin || exists(path) == Some(true), "{path}");
             }
-            resume_unwind(failed);
-        }
-        assert_eq!(left.unwrap(), OPEN, "it wasn't left as it was");
+            let missing = exists(&format!("{primary}.osdy"));
+            assert_eq!(missing, sysadmin.then_some(false));
+            let way = folder_way(&primary);
+            let folder = &way[way.len() - 2].1;
+            let listed = parse_folder(folder, &query(folder_query(folder)).unwrap());
+            let is_listed = listed.iter().any(|entry| same_path(&entry.path, &primary));
+            assert!(is_listed || !sysadmin, "{listed:?}");
+
+            let (seen, finished) = run(&attach);
+            assert!(!finished.failed, "attaching: {:?}", errors(&seen));
+            assert_eq!(state(&driver, &name), OPEN);
+            assert_eq!(files(), before);
+        });
     }
 }

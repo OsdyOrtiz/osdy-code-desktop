@@ -1,14 +1,23 @@
 //! Taking a database out of the server, which leaves its files.
 
-use gentle_core::sql::scripts::{self, Secret, database_files_query, parse_names};
+use std::path::PathBuf;
+use std::rc::Rc;
+
+use gentle_core::sql::connection::Connection;
+use gentle_core::sql::library::Outcome;
+use gentle_core::sql::scripts::{
+    self, DatabaseFile, Secret, database_files_query, parse_database_files,
+};
 use gpui_kit::component::button::Button;
 use gpui_kit::component::{Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use super::super::store::{self, Detached};
 use super::fields::line;
-use super::runner::{Page, Runner, explain};
+use super::runner::{Ended, Page, Runner, explain};
 use super::state::{Using, ask_who, who};
+use crate::features::usage::now_ms;
 use crate::shared::i18n::t;
 use crate::shared::ui;
 
@@ -19,18 +28,25 @@ pub(super) struct Detach {
     close: bool,
     /// `None` until the server says, as `files`.
     using: Option<Using>,
-    /// The paths on the server; none if this login can't see them.
-    files: Option<Vec<String>>,
+    /// On the server; none if this login can't see them.
+    files: Option<Vec<DatabaseFile>>,
+    /// Where to remember them, and through which connection.
+    keep: Option<(PathBuf, Connection)>,
 }
 
 impl Detach {
-    pub(super) fn new(database: String, offline: bool) -> Self {
+    pub(super) fn new(
+        database: String,
+        offline: bool,
+        keep: Option<(PathBuf, Connection)>,
+    ) -> Self {
         Self {
             database,
             offline,
             close: false,
             using: None,
             files: None,
+            keep,
         }
     }
 
@@ -50,7 +66,8 @@ impl Detach {
             let warning = line(t(text), ui::warning());
             return Some(warning.debug_selector(|| "database-form-no-files".into()));
         }
-        let all = files.join("\n");
+        let paths = || files.iter().map(|file| file.path.as_str());
+        let all = paths().collect::<Vec<_>>().join("\n");
         let copy = Button::new("database-form-copy-files")
             .debug_selector(|| "database-form-copy-files".into())
             .outline()
@@ -59,7 +76,7 @@ impl Detach {
             .on_click(move |_, _, cx| {
                 cx.write_to_clipboard(ClipboardItem::new_string(all.clone()));
             });
-        let files = files.iter().enumerate().map(|(at, file)| {
+        let files = paths().enumerate().map(|(at, file)| {
             line(format!("• {file}"), ui::fg())
                 .debug_selector(move || format!("database-form-file-{at}"))
         });
@@ -91,7 +108,7 @@ impl Page for Detach {
         let database = runner.form.database.clone();
         let files = database_files_query(&database);
         runner.ask(files, window, cx, |this, set, _, _| {
-            this.form.files = Some(parse_names(&set));
+            this.form.files = Some(parse_database_files(&set));
         });
         if runner.form.offline {
             return;
@@ -120,6 +137,27 @@ impl Page for Detach {
     fn still_closed(&self) -> String {
         t("“{name}” couldn't be opened to everyone again and may still be in SINGLE_USER: only one connection can use it, maybe someone else's already. Run this on the server to open it:")
             .replace("{name}", &self.database)
+    }
+
+    /// Where its files are is remembered, for attaching it again.
+    fn ended(&self) -> Option<Ended> {
+        let (file, connection) = self.keep.clone()?;
+        let files = self.files.clone().filter(|files| !files.is_empty())?;
+        let database = self.database.clone();
+        Some(Rc::new(move |how, _, _, _| {
+            if !matches!(how, Outcome::Done { .. }) {
+                return;
+            }
+            let detached = Detached {
+                connection: connection.id.clone(),
+                server: connection.server.clone(),
+                database: database.clone(),
+                files: files.clone(),
+                at: now_ms(),
+            };
+            // The form still shows them if they can't be saved.
+            let _ = store::keep_detached(&file, detached);
+        }))
     }
 
     fn done(runner: &mut Runner<Self>, _: &mut Window, _: &mut Context<Runner<Self>>) {

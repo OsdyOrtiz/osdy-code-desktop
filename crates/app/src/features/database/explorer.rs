@@ -352,15 +352,19 @@ impl Explorer {
         }
         steps.extend(own().filter(|entry| entry.node.kind() == Kind::Database));
         steps.extend(folder(Folder::Databases));
-        if !own().any(|entry| entry.node.kind() == Kind::Database) {
+        if top.kind != Kind::Database && !own().any(|entry| entry.node.kind() == Kind::Database) {
             steps.extend(folder(Folder::SystemDatabases));
         }
         if let Some(step) = steps.into_iter().find(closed).map(|step| step.key.clone()) {
             self.expanded.insert(step);
             return true;
         }
-        let loading = rows.iter().any(|row| matches!(row.item, Item::Loading));
-        if loading {
+        // What is shown meanwhile may be from before it.
+        if self
+            .branches
+            .values()
+            .any(|branch| branch.reading.is_some())
+        {
             return false;
         }
         // What it is a part of, if there is no such part.
@@ -487,7 +491,11 @@ fn tasks(node: &Node, system: bool) -> [Vec<(&'static str, Form, bool)>; 4] {
         table: None,
     };
     [
-        vec![("Detach…", detach, own || offline)],
+        // Another one is attached: whatever this one is.
+        vec![
+            ("Detach…", detach, own || offline),
+            ("Attach…", Form::Attach, true),
+        ],
         vec![
             ("Take offline…", state(true), own),
             ("Bring online…", state(false), offline),
@@ -521,6 +529,7 @@ fn forms(node: &Node) -> Vec<(&'static str, Form)> {
     match (node.kind(), node.database.clone()) {
         (Kind::Folder(Folder::Databases), _) => vec![
             ("New database…", Form::CreateDatabase),
+            ("Attach…", Form::Attach),
             ("Restore…", Form::Restore { database: None }),
         ],
         (Kind::Folder(Folder::Logins), _) => vec![("New login…", Form::CreateLogin)],
@@ -741,6 +750,23 @@ impl DatabaseView {
             name,
             parent: None,
         };
+        self.reveal(Reveal { database, object }, window, cx);
+    }
+
+    /// The same, to a database.
+    pub(super) fn reveal_database(
+        &mut self,
+        name: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let object = Object {
+            kind: Kind::Database,
+            schema: String::new(),
+            name: name.clone(),
+            parent: None,
+        };
+        let database = name;
         self.reveal(Reveal { database, object }, window, cx);
     }
 

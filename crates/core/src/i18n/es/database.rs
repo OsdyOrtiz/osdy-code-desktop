@@ -565,6 +565,100 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
         "“{name}” couldn't be opened to everyone again and may still be in SINGLE_USER: only one connection can use it, maybe someone else's already. Run this on the server to open it:" => {
             "No se pudo volver a abrir “{name}” a todos y puede que siga en SINGLE_USER: solo una conexión puede usarla, y quizá ya sea la de otra persona. Ejecuta esto en el servidor para abrirla:"
         }
+        // Attaching a database.
+        "Attach…" => "Adjuntar…",
+        "Attach a database" => "Adjuntar una base de datos",
+        "Main file of the database (.mdf)" => "Archivo principal de la base de datos (.mdf)",
+        "Browse the server" => "Buscar en el servidor",
+        "Read: “{name}”, {files}" => "Leído: “{name}”, {files}",
+        "Detached recently from this app, on this server" => {
+            "Separadas hace poco desde esta app, en este servidor"
+        }
+        "That file is already of “{name}”, which is on this server." => {
+            "Ese archivo ya es de “{name}”, que está en este servidor."
+        }
+        "already of “{name}”" => "ya es de “{name}”",
+        "The server can't find that file, or the account it runs as can't see it." => {
+            "El servidor no encuentra ese archivo, o la cuenta con la que corre no puede verlo."
+        }
+        "Its other files couldn't be read from it: type where they are." => {
+            "No se pudo leer de él qué otros archivos tiene: escribe dónde están."
+        }
+        "Add a data file" => "Agregar un archivo de datos",
+        "The other files the database needs, on the server" => {
+            "Los demás archivos que pide la base de datos, en el servidor"
+        }
+        "Found" => "Encontrado",
+        "Not there" => "No está",
+        "Looking…" => "Buscando…",
+        "Not checked" => "Sin comprobar",
+        "Make a new log" => "Crear un registro nuevo",
+        "It only works if the database was closed cleanly, as detaching it does. What was only in the lost log doesn't come back, and the database can't be restored to a point in time until a full backup is made." => {
+            "Solo funciona si la base se cerró bien, como al separarla. Lo que solo estaba en el registro perdido no vuelve, y ya no se puede restaurar a un momento exacto hasta hacer una copia de seguridad completa."
+        }
+        "Attach as" => "Adjuntar como",
+        "The database is from {from}. Attaching it upgrades it to {to}, this server's, and it can't be attached to an earlier one any more." => {
+            "La base es de {from}. Al adjuntarla se actualiza a {to}, el de este servidor, y ya no se podrá adjuntar en uno anterior."
+        }
+        "Reading the folder…" => "Leyendo la carpeta…",
+        "There are no folders or .mdf files here." => "No hay carpetas ni archivos .mdf aquí.",
+        "Only the server's folders and .mdf files are shown." => {
+            "Solo se muestran las carpetas y los archivos .mdf del servidor."
+        }
+        "This login can't see the server's folders. Type the file's whole path, ending in .mdf." => {
+            "Este inicio de sesión no puede ver las carpetas del servidor. Escribe la ruta completa del archivo, terminada en .mdf."
+        }
+        "This server keeps its data in" => "Este servidor guarda los datos en",
+        "Start there" => "Empezar por ahí",
+        "Read the file to know which others it needs." => {
+            "Lee el archivo para saber qué otros necesita."
+        }
+        "Looking for its files on the server…" => "Buscando sus archivos en el servidor…",
+        "A data file is missing: without it the database can't be attached. Type where it is now." => {
+            "Falta un archivo de datos: sin él no se puede adjuntar. Escribe dónde está ahora."
+        }
+        "The log is missing: type where it is now, or check that a new one is made." => {
+            "Falta el registro: escribe dónde está ahora o marca que se cree uno nuevo."
+        }
+        "There is already a database “{name}” on the server: type another name." => {
+            "Ya hay una base de datos “{name}” en el servidor: escribe otro nombre."
+        }
+        "If it is stopped or fails, nothing is attached." => {
+            "Si se detiene o falla, no se adjunta nada."
+        }
+        "“{name}” is on the server now, with {files}." => {
+            "“{name}” ya está en el servidor, con {files}."
+        }
+        "Make a full backup now: the earlier ones can't be continued any more." => {
+            "Haz ahora una copia de seguridad completa: las anteriores ya no se pueden continuar."
+        }
+        "The server isn't allowed to open the file." => {
+            "El servidor no tiene permiso para abrir el archivo."
+        }
+        "Give full control of the files to the account SQL Server runs as, on the server, and try again." => {
+            "En el servidor, dale control total de los archivos a la cuenta con la que corre SQL Server y vuelve a intentarlo."
+        }
+        "It often happens after detaching a database: Windows leaves its files only to who detached it. On the server, in a command prompt (cmd) as administrator, give full control to the account SQL Server runs as and try again:" => {
+            "Suele pasar después de separar una base: Windows deja sus archivos solo para quien la separó. En el servidor, en el símbolo del sistema (cmd) como administrador, dale control total a la cuenta con la que corre SQL Server y vuelve a intentarlo:"
+        }
+        "Another program has the file open." => "Otro programa tiene abierto el archivo.",
+        "It may be another SQL Server instance that already has it attached, an antivirus or a backup of the disk. Close it on the server and try again." => {
+            "Puede ser otra instancia de SQL Server que ya la tiene adjunta, un antivirus o una copia de seguridad del disco. Ciérralo en el servidor y vuelve a intentarlo."
+        }
+        "The server can't find a file." => "El servidor no encuentra un archivo.",
+        "One of them isn't where the script says, or the account the server runs as can't see it." => {
+            "Alguno no está donde dice el script, o la cuenta con la que corre el servidor no puede verlo."
+        }
+        "The database is from a newer SQL Server than this one." => {
+            "La base de datos es de un SQL Server más nuevo que este."
+        }
+        "A database can't go back to an earlier version. Attach it on a server of its version or a later one." => {
+            "Una base de datos no puede volver a una versión anterior. Adjúntala en un servidor de su versión o de una posterior."
+        }
+        "There is already a database with that name on the server." => {
+            "Ya hay una base de datos con ese nombre en el servidor."
+        }
+        "Type another name to attach it as." => "Escribe otro nombre para adjuntarla.",
         _ => return None,
     })
 }

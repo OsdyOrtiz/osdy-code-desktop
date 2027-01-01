@@ -3,6 +3,7 @@
 //! what the server answers. `fields` draws their fields, and each other file is
 //! one form.
 
+mod attach;
 mod backup;
 mod changes;
 mod create_database;
@@ -21,9 +22,11 @@ mod tests;
 mod user;
 
 use gentle_core::sql::catalog::Node;
+use gentle_core::sql::connection::Connection;
 use gentle_core::sql::scripts::Securable;
 use gpui_kit::{Context, Window};
 
+use self::attach::Attach;
 use self::backup::Backup;
 pub(super) use self::changes::{RowChanges, open_changes};
 use self::create_database::CreateDatabase;
@@ -33,7 +36,7 @@ use self::login::{CreateLogin, Login};
 use self::permissions::Permissions;
 use self::restore::Restore;
 pub(super) use self::runner::confirm;
-use self::runner::{Page, open, open_on};
+use self::runner::{Page, Runner, open, open_on};
 use self::state::SetState;
 use self::user::{CreateUser, User};
 use super::view::{DatabaseView, warn};
@@ -43,6 +46,8 @@ use crate::shared::i18n::t;
 #[derive(Debug, Clone, PartialEq)]
 pub(super) enum Form {
     CreateDatabase,
+    /// Bring back a database from its files.
+    Attach,
     Backup {
         database: String,
     },
@@ -97,6 +102,10 @@ impl DatabaseView {
             Form::CreateDatabase => {
                 open(self, CreateDatabase::new, window, cx);
             }
+            Form::Attach => {
+                let file = self.connections.file.clone().ok();
+                self.open_on_master(|w, cx, on| Attach::new(file, on, w, cx), window, cx);
+            }
             Form::Backup { database } => {
                 open(self, |w, cx| Backup::new(database, w, cx), window, cx);
             }
@@ -104,10 +113,13 @@ impl DatabaseView {
                 open(self, |w, cx| Restore::new(database, w, cx), window, cx);
             }
             Form::SetState { database, offline } => {
-                self.open_on_master(SetState::new(database, offline), window, cx);
+                let form = SetState::new(database, offline);
+                self.open_on_master(|_, _, _| form, window, cx);
             }
             Form::Detach { database, offline } => {
-                self.open_on_master(Detach::new(database, offline), window, cx);
+                let file = self.connections.file.clone().ok();
+                let form = |on| Detach::new(database, offline, file.map(|file| (file, on)));
+                self.open_on_master(|_, _, on| form(on), window, cx);
             }
             Form::CreateLogin => {
                 open(self, CreateLogin::new, window, cx);
@@ -134,10 +146,22 @@ impl DatabaseView {
     }
 
     /// For a form that closes or opens a database: the login's own may be it.
-    fn open_on_master<F: Page>(&self, form: F, window: &mut Window, cx: &mut Context<Self>) {
+    /// It gets the connection it is on.
+    fn open_on_master<F: Page>(
+        &self,
+        form: impl FnOnce(&mut Window, &mut Context<Runner<F>>, Connection) -> F,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         match self.origin() {
             Some(origin) => {
-                open_on(origin.at("master"), |_, _| form, window, cx);
+                let on = origin.connection.clone();
+                open_on(
+                    origin.at("master"),
+                    |window, cx| form(window, cx, on),
+                    window,
+                    cx,
+                );
             }
             None => warn(
                 t("Connect to a server to run the script.").into(),

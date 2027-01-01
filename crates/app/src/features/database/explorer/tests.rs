@@ -653,8 +653,8 @@ fn a_menu_opens_a_form_but_not_over_a_system_database(cx: &mut TestAppContext) {
     dialed.tell(cx, Event::Connected(session()));
     dialed.answer(cx, "sys.master_files", &[]);
     close(cx);
-    // The second of an offline one's brings it back, and asks nothing.
-    script_as(cx, "database-node-vieja", 2, 2);
+    // The third of an offline one's brings it back, and asks nothing.
+    script_as(cx, "database-node-vieja", 2, 3);
     assert_eq!(dialed.count(), dials + 2);
     dialed.tell(cx, Event::Connected(session()));
     assert!(asks(cx) && dialed.asked().is_none());
@@ -726,13 +726,16 @@ fn a_databases_tasks_are_all_shown_and_only_the_ones_it_takes_enabled() {
         offline,
     };
     let groups = [
-        vec![(
-            "Detach…",
-            Form::Detach {
-                database: of(),
-                offline: false,
-            },
-        )],
+        vec![
+            (
+                "Detach…",
+                Form::Detach {
+                    database: of(),
+                    offline: false,
+                },
+            ),
+            ("Attach…", Form::Attach),
+        ],
         vec![
             ("Take offline…", state(true)),
             ("Bring online…", state(false)),
@@ -765,6 +768,7 @@ fn a_databases_tasks_are_all_shown_and_only_the_ones_it_takes_enabled() {
     ];
     const ONLINE: &[&str] = &[
         "Detach…",
+        "Attach…",
         "Take offline…",
         "Back up…",
         "Restore…",
@@ -773,13 +777,19 @@ fn a_databases_tasks_are_all_shown_and_only_the_ones_it_takes_enabled() {
     ];
     for (state, open, system, enabled) in [
         ("ONLINE", "1", false, ONLINE),
-        ("OFFLINE", "0", false, &["Detach…", "Bring online…"]),
+        (
+            "OFFLINE",
+            "0",
+            false,
+            &["Detach…", "Attach…", "Bring online…"],
+        ),
         // It only reads.
-        ("ONLINE", "1", true, &["Generate scripts…"]),
-        ("OFFLINE", "0", true, &[]),
-        ("RESTORING", "0", false, &[]),
+        ("ONLINE", "1", true, &["Attach…", "Generate scripts…"]),
+        ("OFFLINE", "0", true, &["Attach…"]),
+        // Attaching another asks nothing of this one.
+        ("RESTORING", "0", false, &["Attach…"]),
         // One that this login can't open.
-        ("ONLINE", "0", false, &[]),
+        ("ONLINE", "0", false, &["Attach…"]),
     ] {
         let expected = groups.clone().map(|group| {
             let ready = |(label, mut form)| {
@@ -835,6 +845,38 @@ fn refreshing_an_offline_database_finds_it_online(cx: &mut TestAppContext) {
     cx.run_until_parked();
     let folder = view.read_with(cx, |view, _| view.selected_node().unwrap().clone());
     assert_eq!(folder.database.as_deref(), Some("vieja"));
+}
+
+/// What reads the list again is on its way when it is looked for.
+#[gpui_kit::test]
+fn a_database_that_was_just_made_is_selected_once_it_is_read(cx: &mut TestAppContext) {
+    let temp = Temp::new();
+    let (view, cx, _server, dialed) = connect(cx, &temp);
+    with_tables(cx, &dialed);
+    let reveal = |cx: &mut VisualTestContext, name: &str| {
+        view.update_in(cx, |view, window, cx| {
+            view.explorer_changed(cx);
+            view.reveal_database(name.into(), window, cx);
+        });
+        cx.run_until_parked();
+    };
+    let selected = |cx: &mut VisualTestContext| {
+        let name = |view: &DatabaseView| view.selected_node().map(|node| node.name.clone());
+        view.read_with(cx, |view, _| name(view))
+    };
+    reveal(cx, "leasing");
+    let mut now = DATABASES.to_vec();
+    now.insert(0, &["NULL", "leasing", "ONLINE", "1"]);
+    dialed.answer(cx, "sys.databases", &now);
+    assert_eq!(selected(cx).as_deref(), Some("leasing"));
+    dialed.answer(cx, "sys.tables", TABLES);
+    assert!(dialed.asked().is_none(), "another folder was opened");
+    // One that isn't there after all.
+    reveal(cx, "nada");
+    dialed.answer(cx, "sys.databases", &now);
+    dialed.answer(cx, "sys.tables", TABLES);
+    assert_eq!(selected(cx).as_deref(), Some("leasing"));
+    assert!(dialed.asked().is_none());
 }
 
 #[gpui_kit::test]
@@ -912,6 +954,7 @@ fn each_node_opens_its_own_forms() {
             databases.clone(),
             vec![
                 ("New database…", Form::CreateDatabase),
+                ("Attach…", Form::Attach),
                 ("Restore…", Form::Restore { database: None }),
             ],
         ),

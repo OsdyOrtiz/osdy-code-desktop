@@ -40,6 +40,8 @@ const SCRIPT: Rems = rems(150. / 16.);
 const LINE: f32 = 18.;
 /// About what `render_closed` takes.
 const CLOSED: Rems = rems(130. / 16.);
+/// The most `Page::told` takes before it scrolls.
+const TOLD: Rems = rems(190. / 16.);
 
 /// One form: its fields and the script they write.
 pub(super) trait Page: Sized + 'static {
@@ -54,6 +56,8 @@ pub(super) trait Page: Sized + 'static {
     /// The most of the dialog's room that its script takes: the fields are
     /// before it.
     const SCRIPT_SHARE: f32 = 0.5;
+    /// Whether the script has its place before there is one.
+    const SHOWS_NO_SCRIPT: bool = true;
 
     fn title(&self) -> String;
 
@@ -68,7 +72,8 @@ pub(super) trait Page: Sized + 'static {
     /// Bring what is suggested up to date with what was typed or read.
     fn settle(&mut self, _: &mut Window, _: &mut Context<Runner<Self>>) {}
 
-    /// The script, or what it still needs, in words.
+    /// The script, or what it still needs, in words: none if the form itself
+    /// says it.
     fn script(&self, secret: Secret, cx: &App) -> Result<String, String>;
 
     /// The script to show while `script` still needs something.
@@ -105,6 +110,11 @@ pub(super) trait Page: Sized + 'static {
     fn done(_: &mut Runner<Self>, _: &mut Window, _: &mut Context<Runner<Self>>) {}
 
     fn fields(runner: &Runner<Self>, cx: &mut Context<Runner<Self>>) -> Div;
+
+    /// What to say of the last run, over the server's own words.
+    fn told(_: &Runner<Self>, _: &mut Context<Runner<Self>>) -> Option<Div> {
+        None
+    }
 }
 
 pub(super) type Ended = Rc<dyn Fn(Outcome, Duration, &mut Window, &mut App)>;
@@ -358,6 +368,27 @@ impl<F: Page> Runner<F> {
         });
     }
 
+    /// Go on in the view that opened the form, once what it does now ends.
+    pub(super) fn in_view(
+        &self,
+        go: impl FnOnce(&mut DatabaseView, &mut Window, &mut Context<DatabaseView>) + 'static,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let view = self.view.clone();
+        window.defer(cx, move |window, cx| {
+            let _ = view.update(cx, |view, cx| go(view, window, cx));
+        });
+    }
+
+    /// What the last run failed with.
+    pub(super) fn errors(&self) -> impl Iterator<Item = &DriverMessage> {
+        self.said.iter().filter_map(|said| match said {
+            Entry::Said(message) if message.error => Some(message),
+            _ => None,
+        })
+    }
+
     /// The server's version and edition, once connected.
     pub(super) fn version(&self) -> Option<&str> {
         self.session
@@ -412,6 +443,21 @@ impl<F: Page> Runner<F> {
         cx: &mut Context<Self>,
         then: impl FnOnce(&mut Self, ResultSet, &mut Window, &mut Context<Self>) + 'static,
     ) {
+        self.ask_either(sql, window, cx, |this, answer, window, cx| match answer {
+            Ok(set) => then(this, set, window, cx),
+            Err(message) => this.unread = Some(message.text),
+        });
+    }
+
+    /// The same, for a question that the server may well refuse.
+    pub(super) fn ask_either(
+        &mut self,
+        sql: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        then: impl FnOnce(&mut Self, Result<ResultSet, DriverMessage>, &mut Window, &mut Context<Self>)
+        + 'static,
+    ) {
         let Some(driver) = &self.driver else {
             return;
         };
@@ -422,10 +468,7 @@ impl<F: Page> Runner<F> {
                 return;
             };
             let _ = this.update_in(cx, |this, window, cx| {
-                match answer {
-                    Ok(set) => then(this, set, window, cx),
-                    Err(message) => this.unread = Some(message.text),
-                }
+                then(this, answer, window, cx);
                 this.changed(window, cx);
             });
         })
@@ -904,6 +947,11 @@ impl<F: Page> Render for Runner<F> {
         let room = match closed {
             Some(_) => room - CLOSED.to_pixels(rem),
             None => room,
+        };
+        let told = F::told(self, cx);
+        let room = match told {
+            Some(_) => room - TOLD.to_pixels(rem),
+            None => room,
         }
         .max(px(160.));
         // Whole, if its part of the room is enough.
@@ -937,7 +985,8 @@ impl<F: Page> Render for Runner<F> {
                 .opacity(0.6)
                 .child(div().absolute().inset_0().occlude())
         });
-        let missing = self.missing.clone();
+        let missing = self.missing.clone().filter(|text| !text.is_empty());
+        let shows = F::SHOWS_NO_SCRIPT || !self.preview.read(cx).value().is_empty();
         v_flex()
             .w_full()
             .gap_3()
@@ -951,7 +1000,7 @@ impl<F: Page> Render for Runner<F> {
                     .children(gone)
                     .children(unread)
                     .child(fields)
-                    .child(
+                    .children(shows.then(|| {
                         v_flex()
                             .flex_none()
                             .gap_1()
@@ -974,9 +1023,17 @@ impl<F: Page> Render for Runner<F> {
                                         self.preview.clone(),
                                         ui::popover_bg().blend(ui::well()),
                                     )),
-                            ),
-                    ),
+                            )
+                    })),
             )
+            .children(told.map(|told| {
+                div()
+                    .id("database-form-told")
+                    .flex_none()
+                    .max_h(TOLD)
+                    .overflow_y_scroll()
+                    .child(told)
+            }))
             .children(answers.map(|answers| {
                 div()
                     .id("database-form-answers")

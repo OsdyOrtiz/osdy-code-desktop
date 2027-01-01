@@ -3,6 +3,8 @@
 //! hand; every name and value goes in quoted. The queries that fill the forms
 //! are here too.
 
+use serde::{Deserialize, Serialize};
+
 use super::results::ResultSet;
 use super::tokens::{Kind, pieces};
 use super::{ident, literal, qualified};
@@ -184,6 +186,62 @@ pub struct Detach {
     pub close_connections: bool,
 }
 
+/// A database's file, on the server.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DatabaseFile {
+    pub path: String,
+    pub is_log: bool,
+}
+
+/// Brings back a database from its files.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Attach {
+    pub name: String,
+    /// The primary one first.
+    pub files: Vec<String>,
+    /// Its log is lost, and the server makes a new one.
+    pub rebuild_log: bool,
+}
+
+/// What a primary file says of its database.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PrimaryName {
+    /// Empty if it doesn't say.
+    pub name: String,
+    /// From an older server to this one's version, for good.
+    pub upgrade: Option<(String, String)>,
+}
+
+/// Something in a folder of the server.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FolderEntry {
+    pub path: String,
+    pub name: String,
+    pub is_file: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Instance {
+    /// Whether this login is an administrator.
+    pub sysadmin: bool,
+    /// Empty: the default one.
+    pub instance: String,
+}
+
+/// Why the server couldn't attach a database, or read its file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AttachTrouble {
+    /// It isn't allowed to open the file.
+    Denied,
+    /// Another program has it open.
+    InUse,
+    NotFound,
+    /// The database is from a newer server.
+    Newer,
+    /// There is a database with that name.
+    Taken,
+}
+
 /// Someone else's connection to a database.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Session {
@@ -312,6 +370,267 @@ END CATCH;",
     pub fn after_cancel(&self) -> Option<String> {
         self.closes().then(|| reopen_script(&self.database, ""))
     }
+}
+
+impl Attach {
+    /// From `master`. The new database is its login's, and the service broker stays
+    /// as it was: neither is asked for.
+    pub fn script(&self) -> Result<String, Missing> {
+        let name = ident(required(&self.name, Missing::Name)?);
+        if self.files.is_empty() {
+            return Err(Missing::Path);
+        }
+        let files = self.files.iter().map(|path| {
+            let path = literal(required(path, Missing::Path)?);
+            Ok(format!("(FILENAME = {path})"))
+        });
+        let files = files.collect::<Result<Vec<_>, _>>()?.join(",\n    ");
+        let (comment, how) = match self.rebuild_log {
+            true => (
+                "-- Without its log: the server makes a new one. It fails if the database wasn't closed cleanly.\n",
+                "ATTACH_REBUILD_LOG",
+            ),
+            false => ("", "ATTACH"),
+        };
+        let sql = format!("{comment}CREATE DATABASE {name}\nON  {files}\nFOR {how};");
+        Ok(in_database("master", &sql))
+    }
+}
+
+/// What a detached database's primary file says of it. The statement isn't
+/// documented, and needs more than most logins may: whoever asks has to manage
+/// without its answer.
+pub fn primary_files_query(path: &str) -> String {
+    format!(
+        "DBCC CHECKPRIMARYFILE({}, 3) WITH NO_INFOMSGS;",
+        literal(path)
+    )
+}
+
+/// Every file of the database, the primary one first, where it was before.
+pub fn parse_primary_files(set: &ResultSet) -> Vec<DatabaseFile> {
+    /// As in `sysfiles.status`.
+    const LOG: i64 = 0x40;
+    let rows = columns(set, ["status", "filename"]).into_iter();
+    rows.map(|[status, path]| DatabaseFile {
+        path: path.trim_end().to_owned(),
+        is_log: status.parse().is_ok_and(|status: i64| status & LOG != 0),
+    })
+    .collect()
+}
+
+/// Its name and version, for [`parse_primary_name`].
+pub fn primary_name_query(path: &str) -> String {
+    let ask = format!(
+        "DBCC CHECKPRIMARYFILE({}, 2) WITH NO_INFOMSGS;",
+        literal(path)
+    );
+    format!(
+        "SET NOCOUNT ON;
+DECLARE @found TABLE (property sql_variant, value sql_variant);
+INSERT @found EXEC ({});
+SELECT CONVERT(nvarchar(128), property) AS property, CONVERT(nvarchar(4000), value) AS value,
+    CONVERT(nvarchar(20), DATABASEPROPERTYEX(N'master', 'Version')) AS server
+FROM @found;",
+        literal(&ask)
+    )
+}
+
+pub fn parse_primary_name(set: &ResultSet) -> PrimaryName {
+    let rows = columns(set, ["property", "value", "server"]);
+    let of = |name: &str| rows.iter().find(|[property, ..]| property == name);
+    let name = of("Database name").map(|[_, name, _]| name.trim_end().to_owned());
+    let versions = of("Database version").and_then(|[_, version, server]| {
+        let (version, server) = (version.trim().parse().ok()?, server.parse().ok()?);
+        (version < server).then(|| (release(version), release(server)))
+    });
+    PrimaryName {
+        name: name.unwrap_or_default(),
+        upgrade: versions,
+    }
+}
+
+/// The server whose databases have this internal version.
+fn release(version: u32) -> String {
+    let year = match version {
+        611 | 612 => "2005",
+        655 => "2008",
+        660 | 661 => "2008 R2",
+        706 => "2012",
+        782 => "2014",
+        852 => "2016",
+        868 | 869 => "2017",
+        904 => "2019",
+        957 => "2022",
+        998 => "2025",
+        other => return format!("SQL Server ({other})"),
+    };
+    format!("SQL Server {year}")
+}
+
+/// Everyone may run `xp_fileexist`, but it only tells the truth of a missing file
+/// to an administrator.
+pub fn file_exists_query(path: &str) -> String {
+    format!(
+        "SET NOCOUNT ON;
+DECLARE @found TABLE (is_file int, is_folder int, has_parent int);
+INSERT @found EXEC master.dbo.xp_fileexist {};
+SELECT CASE WHEN is_file = 1 OR is_folder = 1 THEN 1
+    WHEN IS_SRVROLEMEMBER(N'sysadmin') = 1 THEN 0 END AS found
+FROM @found;",
+        literal(path)
+    )
+}
+
+/// `None` when it can't be known.
+pub fn parse_file_exists(set: &ResultSet) -> Option<bool> {
+    let [found] = columns(set, ["found"]).pop()?;
+    match found.as_str() {
+        "1" => Some(true),
+        "0" => Some(false),
+        _ => None,
+    }
+}
+
+/// The folders and the `.mdf` files in one of the server's folders, or its drives
+/// for an empty one. Someone who isn't an administrator may get nothing at all.
+pub fn folder_query(folder: &str) -> String {
+    if folder.is_empty() {
+        return "EXEC master.dbo.xp_fixeddrives;".to_owned();
+    }
+    format!(
+        "SET NOCOUNT ON;
+DECLARE @found TABLE (name nvarchar(4000), depth int, is_file int);
+INSERT @found EXEC master.dbo.xp_dirtree {}, 1, 1;
+SELECT name, is_file
+FROM @found
+WHERE is_file = 0 OR LOWER(name) LIKE N'%.mdf'
+ORDER BY is_file, name;",
+        literal(folder)
+    )
+}
+
+/// What [`folder_query`] found in the same `folder`.
+pub fn parse_folder(folder: &str, set: &ResultSet) -> Vec<FolderEntry> {
+    if folder.is_empty() {
+        let drives = columns(set, ["drive"]).into_iter();
+        let drives = drives.map(|[drive]| format!("{drive}:\\"));
+        return drives
+            .map(|drive| FolderEntry {
+                path: drive.clone(),
+                name: drive,
+                is_file: false,
+            })
+            .collect();
+    }
+    let rows = columns(set, ["name", "is_file"]).into_iter();
+    rows.map(|[name, is_file]| FolderEntry {
+        path: in_folder(folder, &name),
+        name,
+        is_file: is_file == "1",
+    })
+    .collect()
+}
+
+/// The folders down to `folder`, itself included: what each is called and its path.
+pub fn folder_way(folder: &str) -> Vec<(String, String)> {
+    let separator = if folder.starts_with('/') { '/' } else { '\\' };
+    let mut parts = folder.split(separator).filter(|part| !part.is_empty());
+    let root = if separator == '/' {
+        ("/".to_owned(), "/".to_owned())
+    } else if folder.starts_with("\\\\") {
+        // A share is as far up as it goes.
+        let share: Vec<_> = parts.by_ref().take(2).collect();
+        let share = format!("\\\\{}", share.join("\\"));
+        (share.clone(), share)
+    } else if let Some(drive) = parts.next() {
+        (drive.to_owned(), format!("{drive}\\"))
+    } else {
+        return Vec::new();
+    };
+    let mut way = vec![root];
+    for part in parts {
+        let path = in_folder(&way[way.len() - 1].1, part);
+        way.push((part.to_owned(), path));
+    }
+    way
+}
+
+/// Only Linux tells two paths apart by their case.
+pub fn same_path(a: &str, b: &str) -> bool {
+    a == b || !a.starts_with('/') && a.to_lowercase() == b.to_lowercase()
+}
+
+/// Every file of the server's databases, as far as this login can see.
+pub fn attached_files_query() -> String {
+    "SELECT DB_NAME(database_id) AS [database], physical_name AS path\nFROM sys.master_files;"
+        .to_owned()
+}
+
+/// Each database with one of its files.
+pub fn parse_attached_files(set: &ResultSet) -> Vec<(String, String)> {
+    let rows = columns(set, ["database", "path"]).into_iter();
+    rows.map(|[database, path]| (database, path)).collect()
+}
+
+pub fn instance_query() -> String {
+    "SELECT IS_SRVROLEMEMBER(N'sysadmin') AS sysadmin,
+    CONVERT(nvarchar(128), SERVERPROPERTY('InstanceName')) AS instance;"
+        .to_owned()
+}
+
+pub fn parse_instance(set: &ResultSet) -> Instance {
+    let row = columns(set, ["sysadmin", "instance"]).pop();
+    let [sysadmin, instance] = row.unwrap_or_default();
+    Instance {
+        sysadmin: sysadmin == "1",
+        instance,
+    }
+}
+
+/// From the server's error, whatever its language.
+pub fn attach_trouble(number: u32, text: &str) -> Option<AttachTrouble> {
+    match number {
+        948 => return Some(AttachTrouble::Newer),
+        1801 => return Some(AttachTrouble::Taken),
+        5120 | 5123 | 5133 => {}
+        _ => return None,
+    }
+    match system_error(text)? {
+        2 | 3 => Some(AttachTrouble::NotFound),
+        5 => Some(AttachTrouble::Denied),
+        32 => Some(AttachTrouble::InUse),
+        _ => None,
+    }
+}
+
+/// The operating system's error, which is always as `5(Access is denied.)`.
+fn system_error(text: &str) -> Option<u32> {
+    let quoted = text.split(['"', '\'']);
+    // A path may have the same.
+    let said = quoted.filter(|part| !part.contains(['\\', '/']));
+    said.flat_map(|part| part.match_indices('(').map(move |(at, _)| &part[..at]))
+        .find_map(|before| {
+            let digits = before.trim_end_matches(|c: char| c.is_ascii_digit()).len();
+            before[digits..].parse().ok()
+        })
+}
+
+/// For a Windows command prompt: lets the service of this `instance` (empty: the
+/// default one) open each file. Empty for what has no such command.
+pub fn grant_commands(files: &[String], instance: &str) -> String {
+    let service = match instance {
+        "" => "MSSQLSERVER".to_owned(),
+        name => format!("MSSQL${name}"),
+    };
+    // A name can come from the file itself: none may end the quotes.
+    let plain = |path: &&String| {
+        !path.starts_with('/') && !path.contains(|c: char| c == '"' || c.is_control())
+    };
+    let commands = files.iter().filter(plain);
+    let commands =
+        commands.map(|path| format!("icacls \"{path}\" /grant \"NT Service\\{service}:F\""));
+    commands.collect::<Vec<_>>().join("\n")
 }
 
 /// A system database is refused as if none had been chosen.
@@ -1063,16 +1382,25 @@ pub fn databases_query() -> String {
     "SELECT name\nFROM sys.databases\nORDER BY name;".to_owned()
 }
 
-/// Where a database's files are, for [`parse_names`]; none for a login that
+/// Where a database's files are, the primary one first; none for a login that
 /// can't see them.
 pub fn database_files_query(database: &str) -> String {
     format!(
-        "SELECT physical_name AS name
+        "SELECT physical_name AS path, type
 FROM sys.master_files
 WHERE database_id = DB_ID({})
 ORDER BY file_id;",
         literal(database)
     )
+}
+
+pub fn parse_database_files(set: &ResultSet) -> Vec<DatabaseFile> {
+    let rows = columns(set, ["path", "type"]).into_iter();
+    rows.map(|[path, kind]| DatabaseFile {
+        path,
+        is_log: kind == "1",
+    })
+    .collect()
 }
 
 pub fn users_query(database: &str) -> String {
@@ -1989,11 +2317,323 @@ END CATCH;"
     fn a_databases_files_are_asked_for_by_its_name() {
         assert_eq!(
             database_files_query("it's]"),
-            "SELECT physical_name AS name
+            "SELECT physical_name AS path, type
 FROM sys.master_files
 WHERE database_id = DB_ID(N'it''s]')
 ORDER BY file_id;"
         );
+        let rows: &[&[Option<&str>]] = &[
+            &[Some("D:\\v.mdf"), Some("0")],
+            &[Some("L:\\v.ldf"), Some("1")],
+        ];
+        assert_eq!(
+            parse_database_files(&result(&["path", "type"], rows)),
+            [file("D:\\v.mdf", false), file("L:\\v.ldf", true)]
+        );
+    }
+
+    fn file(path: &str, is_log: bool) -> DatabaseFile {
+        DatabaseFile {
+            path: path.into(),
+            is_log,
+        }
+    }
+
+    #[test]
+    fn a_database_is_attached_with_the_files_it_is_given() {
+        let attach = Attach {
+            name: "ventas".into(),
+            files: strings(&["D:\\SQLData\\ventas.mdf", "L:\\SQLLogs\\ventas_log.ldf"]),
+            rebuild_log: false,
+        };
+        assert_eq!(
+            attach.script().unwrap(),
+            "USE [master]
+GO
+CREATE DATABASE [ventas]
+ON  (FILENAME = N'D:\\SQLData\\ventas.mdf'),
+    (FILENAME = N'L:\\SQLLogs\\ventas_log.ldf')
+FOR ATTACH;"
+        );
+        let several = Attach {
+            name: "It's]".into(),
+            files: strings(&["D:\\it's.mdf", "E:\\b.ndf", "L:\\a.ldf", "L:\\b.ldf"]),
+            ..attach.clone()
+        };
+        assert_eq!(
+            several.script().unwrap(),
+            "USE [master]
+GO
+CREATE DATABASE [It's]]]
+ON  (FILENAME = N'D:\\it''s.mdf'),
+    (FILENAME = N'E:\\b.ndf'),
+    (FILENAME = N'L:\\a.ldf'),
+    (FILENAME = N'L:\\b.ldf')
+FOR ATTACH;"
+        );
+        let rebuilt = Attach {
+            files: strings(&["D:\\SQLData\\ventas.mdf"]),
+            rebuild_log: true,
+            ..attach.clone()
+        };
+        assert_eq!(
+            rebuilt.script().unwrap(),
+            "USE [master]
+GO
+-- Without its log: the server makes a new one. It fails if the database wasn't closed cleanly.
+CREATE DATABASE [ventas]
+ON  (FILENAME = N'D:\\SQLData\\ventas.mdf')
+FOR ATTACH_REBUILD_LOG;"
+        );
+        let without = |name: &str, files: &[&str]| {
+            let (name, files) = (name.into(), strings(files));
+            Attach {
+                name,
+                files,
+                rebuild_log: false,
+            }
+            .script()
+        };
+        assert_eq!(without(" ", &["D:\\a.mdf"]), Err(Missing::Name));
+        assert_eq!(without("a", &[]), Err(Missing::Path));
+        assert_eq!(without("a", &["D:\\a.mdf", " "]), Err(Missing::Path));
+    }
+
+    #[test]
+    fn a_detached_databases_files_are_read_from_its_primary_one() {
+        assert_eq!(
+            primary_files_query("D:\\it's.mdf"),
+            "DBCC CHECKPRIMARYFILE(N'D:\\it''s.mdf', 3) WITH NO_INFOMSGS;"
+        );
+        let answer = result(
+            &["status", "fileid", "name", "filename"],
+            &[
+                &[Some("2"), Some("1"), Some("v  "), Some("D:\\v.mdf  ")],
+                &[Some("1048642"), Some("2"), Some("v_log"), Some("L:\\v.ldf")],
+                &[Some("2"), Some("3"), Some("v2"), Some("E:\\v.ndf")],
+            ],
+        );
+        let expected = [
+            file("D:\\v.mdf", false),
+            file("L:\\v.ldf", true),
+            file("E:\\v.ndf", false),
+        ];
+        assert_eq!(parse_primary_files(&answer), expected);
+        assert_eq!(
+            parse_primary_files(&result(&["IsMDF"], &[&[Some("1")]])),
+            []
+        );
+
+        // As text: the driver may not read what it answers.
+        assert_eq!(
+            primary_name_query("D:\\it's.mdf"),
+            "SET NOCOUNT ON;
+DECLARE @found TABLE (property sql_variant, value sql_variant);
+INSERT @found EXEC (N'DBCC CHECKPRIMARYFILE(N''D:\\it''''s.mdf'', 2) WITH NO_INFOMSGS;');
+SELECT CONVERT(nvarchar(128), property) AS property, CONVERT(nvarchar(4000), value) AS value,
+    CONVERT(nvarchar(20), DATABASEPROPERTYEX(N'master', 'Version')) AS server
+FROM @found;"
+        );
+        let named = |version, server| {
+            let value = |name, value| vec![Some(name), Some(value), Some(server)];
+            let rows = [
+                value("Database name", "ventas "),
+                value("Database version", version),
+                value("Collation", "53256"),
+            ];
+            let rows: Vec<_> = rows.iter().map(Vec::as_slice).collect();
+            parse_primary_name(&result(&["property", "value", "server"], &rows))
+        };
+        let older = |from: &str, to: &str| Some((from.to_owned(), to.to_owned()));
+        for (version, server, upgrade) in [
+            ("904", "957", older("SQL Server 2019", "SQL Server 2022")),
+            ("700", "957", older("SQL Server (700)", "SQL Server 2022")),
+            ("957", "957", None),
+            ("998", "957", None),
+            ("x", "957", None),
+        ] {
+            let name = "ventas".into();
+            assert_eq!(named(version, server), PrimaryName { name, upgrade });
+        }
+        assert_eq!(
+            parse_primary_name(&ResultSet::default()),
+            PrimaryName::default()
+        );
+    }
+
+    #[test]
+    fn a_file_nobody_can_look_for_is_neither_there_nor_missing() {
+        assert_eq!(
+            file_exists_query("L:\\it's.ldf"),
+            "SET NOCOUNT ON;
+DECLARE @found TABLE (is_file int, is_folder int, has_parent int);
+INSERT @found EXEC master.dbo.xp_fileexist N'L:\\it''s.ldf';
+SELECT CASE WHEN is_file = 1 OR is_folder = 1 THEN 1
+    WHEN IS_SRVROLEMEMBER(N'sysadmin') = 1 THEN 0 END AS found
+FROM @found;"
+        );
+        let found = |value| parse_file_exists(&result(&["found"], &[&[value]]));
+        assert_eq!(found(Some("1")), Some(true));
+        assert_eq!(found(Some("0")), Some(false));
+        assert_eq!(found(None), None);
+        assert_eq!(parse_file_exists(&ResultSet::default()), None);
+    }
+
+    #[test]
+    fn the_servers_folders_are_listed_and_walked() {
+        assert_eq!(
+            folder_query("D:\\it's"),
+            "SET NOCOUNT ON;
+DECLARE @found TABLE (name nvarchar(4000), depth int, is_file int);
+INSERT @found EXEC master.dbo.xp_dirtree N'D:\\it''s', 1, 1;
+SELECT name, is_file
+FROM @found
+WHERE is_file = 0 OR LOWER(name) LIKE N'%.mdf'
+ORDER BY is_file, name;"
+        );
+        let entry = |path: &str, name: &str, is_file| FolderEntry {
+            path: path.into(),
+            name: name.into(),
+            is_file,
+        };
+        let listed = result(
+            &["name", "is_file"],
+            &[&[Some("Old"), Some("0")], &[Some("v.mdf"), Some("1")]],
+        );
+        let expected = [
+            entry("D:\\Data\\Old", "Old", false),
+            entry("D:\\Data\\v.mdf", "v.mdf", true),
+        ];
+        assert_eq!(parse_folder("D:\\Data", &listed), expected);
+        // Its drives.
+        assert_eq!(folder_query(""), "EXEC master.dbo.xp_fixeddrives;");
+        let drives = result(&["drive", "MB free"], &[&[Some("D"), Some("9")]]);
+        assert_eq!(parse_folder("", &drives), [entry("D:\\", "D:\\", false)]);
+
+        let way = |folder: &str| -> Vec<(String, String)> { folder_way(folder) };
+        let steps = |steps: &[(&str, &str)]| -> Vec<(String, String)> {
+            let owned = steps
+                .iter()
+                .map(|(name, to)| (name.to_string(), to.to_string()));
+            owned.collect()
+        };
+        assert_eq!(way(""), []);
+        assert_eq!(way("D:\\"), steps(&[("D:", "D:\\")]));
+        assert_eq!(
+            way("D:\\SQLData\\Old\\"),
+            steps(&[
+                ("D:", "D:\\"),
+                ("SQLData", "D:\\SQLData"),
+                ("Old", "D:\\SQLData\\Old")
+            ])
+        );
+        assert_eq!(
+            way("\\\\nas\\sql\\data"),
+            steps(&[
+                ("\\\\nas\\sql", "\\\\nas\\sql"),
+                ("data", "\\\\nas\\sql\\data")
+            ])
+        );
+        assert_eq!(
+            way("/var/opt"),
+            steps(&[("/", "/"), ("var", "/var"), ("opt", "/var/opt")])
+        );
+    }
+
+    #[test]
+    fn the_same_file_is_told_by_its_path() {
+        assert!(same_path("D:\\Data\\V.mdf", "d:\\data\\v.MDF"));
+        assert!(!same_path("D:\\v.mdf", "E:\\v.mdf"));
+        assert!(same_path("/var/v.mdf", "/var/v.mdf"));
+        assert!(!same_path("/var/v.mdf", "/var/V.mdf"));
+    }
+
+    #[test]
+    fn why_an_attach_failed_is_known_in_any_language() {
+        for (number, text, why) in [
+            (
+                5120,
+                "Unable to open the physical file \"D:\\old 32(a).mdf\". Operating system error 5: \"5(Access is denied.)\".",
+                Some(AttachTrouble::Denied),
+            ),
+            (
+                5123,
+                "CREATE FILE encountered operating system error 32(The process cannot access the file because it is being used by another process.) while attempting to open or create the physical file 'D:\\v 5(a).mdf'.",
+                Some(AttachTrouble::InUse),
+            ),
+            (
+                5120,
+                "No se puede abrir el archivo físico \"D:\\v.mdf\". Error 5 del sistema operativo: \"5(Acceso denegado.)\".",
+                Some(AttachTrouble::Denied),
+            ),
+            (
+                5133,
+                "Directory lookup for the file \"D:\\v.mdf\" failed with the operating system error 2(The system cannot find the file specified.).",
+                Some(AttachTrouble::NotFound),
+            ),
+            (
+                5133,
+                "Directory lookup for the file \"D:\\x\\v.mdf\" failed with the operating system error 3(The system cannot find the path specified.).",
+                Some(AttachTrouble::NotFound),
+            ),
+            (
+                948,
+                "The database 'v' cannot be opened because it is version 998.",
+                Some(AttachTrouble::Newer),
+            ),
+            (
+                1801,
+                "Database 'v' already exists.",
+                Some(AttachTrouble::Taken),
+            ),
+            (
+                262,
+                "CREATE DATABASE permission denied in database 'master'.",
+                None,
+            ),
+            (5171, "D:\\v 5(a).mdf is not a primary database file.", None),
+        ] {
+            assert_eq!(attach_trouble(number, text), why, "{text}");
+        }
+    }
+
+    #[test]
+    fn a_files_permission_is_given_to_the_servers_own_account() {
+        let files = strings(&["D:\\it's a.mdf", "L:\\v.ldf"]);
+        assert_eq!(
+            grant_commands(&files, ""),
+            "icacls \"D:\\it's a.mdf\" /grant \"NT Service\\MSSQLSERVER:F\"
+icacls \"L:\\v.ldf\" /grant \"NT Service\\MSSQLSERVER:F\""
+        );
+        assert_eq!(
+            grant_commands(&files[1..], "SQLEXPRESS"),
+            "icacls \"L:\\v.ldf\" /grant \"NT Service\\MSSQL$SQLEXPRESS:F\""
+        );
+        // Neither another system's, nor one that ends the command's quotes.
+        let others = strings(&["/var/v.mdf", "D:\\a\" & del x", "D:\\a\ndel x"]);
+        assert_eq!(grant_commands(&others, ""), "");
+    }
+
+    #[test]
+    fn what_the_form_asks_the_server_first() {
+        assert_eq!(
+            attached_files_query(),
+            "SELECT DB_NAME(database_id) AS [database], physical_name AS path\nFROM sys.master_files;"
+        );
+        let answer = result(&["database", "path"], &[&[Some("v"), Some("D:\\v.mdf")]]);
+        let expected = [("v".to_owned(), "D:\\v.mdf".to_owned())];
+        assert_eq!(parse_attached_files(&answer), expected);
+        assert_eq!(
+            instance_query(),
+            "SELECT IS_SRVROLEMEMBER(N'sysadmin') AS sysadmin,
+    CONVERT(nvarchar(128), SERVERPROPERTY('InstanceName')) AS instance;"
+        );
+        let columns = ["sysadmin", "instance"];
+        let named = result(&columns, &[&[Some("1"), Some("SQLEXPRESS")]]);
+        let (sysadmin, instance) = (true, "SQLEXPRESS".into());
+        assert_eq!(parse_instance(&named), Instance { sysadmin, instance });
+        let default = result(&columns, &[&[Some("0"), None]]);
+        assert_eq!(parse_instance(&default), Instance::default());
     }
 
     #[test]

@@ -410,6 +410,9 @@ mod tests {
             "ALTER ROLE r DROP MEMBER m",
             "MERGE a USING b ON a.i = b.i WHEN MATCHED THEN UPDATE SET i = 1;",
             "RESTORE FILELISTONLY FROM DISK = N'x'",
+            // Neither takes the place of a database that is there.
+            "CREATE DATABASE a",
+            "CREATE DATABASE a ON (FILENAME = N'x') FOR ATTACH_REBUILD_LOG",
             "SELECT 'DROP TABLE a' /* DELETE a */",
         ] {
             assert_eq!(dangers(script), [], "{script}");
@@ -466,6 +469,7 @@ mod tests {
             "ALTER LOGIN a DISABLE",
             "SELECT NEXT VALUE FOR dbo.s",
             "CREATE PROCEDURE p AS SELECT 1",
+            "CREATE DATABASE a ON (FILENAME = N'x') FOR ATTACH",
         ] {
             assert!(writes(script), "{script}");
         }

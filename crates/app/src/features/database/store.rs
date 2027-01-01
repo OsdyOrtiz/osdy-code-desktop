@@ -1,19 +1,48 @@
 //! `database-connections.json`, the saved connections, and their passwords,
 //! which only go to the system's credential store: never a file. An entry of its
 //! own in that list, `{"intro": "query"}`, is the last opening shown over them:
-//! not a connection, so a version that doesn't know it skips it.
+//! not a connection, so a version that doesn't know it skips it. So is each
+//! `{"detached": …}`: a database this app detached, and where its files are.
 
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, Result, anyhow};
 use gentle_core::sql::connection::{Auth, Connection, parse};
+use gentle_core::sql::scripts::{DatabaseFile, same_path};
 use gpui_kit::{App, Task};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::shared::data_dir;
 
-/// The key of the entry that isn't a connection.
+/// The keys of the entries that aren't connections.
 const INTRO: &str = "intro";
+const DETACHED: &str = "detached";
+/// The databases kept of a connection.
+const MOST_DETACHED: usize = 10;
+
+/// A database that was detached from here.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Detached {
+    /// The connection's id, and the server it was for then.
+    pub connection: String,
+    pub server: String,
+    pub database: String,
+    /// On the server, the primary one first.
+    pub files: Vec<DatabaseFile>,
+    /// In ms since 1970.
+    pub at: i64,
+}
+
+impl Detached {
+    pub fn primary(&self) -> &str {
+        self.files.first().map_or("", |file| &file.path)
+    }
+
+    fn is_of(&self, connection: &Connection) -> bool {
+        self.connection == connection.id && self.server == connection.server
+    }
+}
 
 pub fn path() -> Result<PathBuf> {
     let dir = data_dir::app().context("this system has no data directory")?;
@@ -61,13 +90,67 @@ pub fn keep_intro(path: &Path, name: &str) -> Result<()> {
     write(path, &entries)
 }
 
-/// The connections, leaving the last opening where it is.
+/// `None` for any other entry.
+fn as_detached(entry: &Value) -> Option<Detached> {
+    serde_json::from_value(entry.get(DETACHED)?.clone()).ok()
+}
+
+/// What was detached through a connection, the last first; nothing from a file
+/// that can't be read.
+pub fn recently_detached(path: &Path, of: &Connection) -> Vec<Detached> {
+    let entries = entries(path).unwrap_or_default();
+    let found = entries.iter().rev().filter_map(as_detached);
+    found.filter(|one| one.is_of(of)).collect()
+}
+
+/// The last ones of each connection, one for each database.
+pub fn keep_detached(path: &Path, new: Detached) -> Result<()> {
+    let mut entries = entries(path)?;
+    let same = |one: &Detached| one.connection == new.connection && one.server == new.server;
+    let name = new.database.to_lowercase();
+    entries.retain(|entry| {
+        let old = as_detached(entry).filter(same);
+        old.is_none_or(|old| old.database.to_lowercase() != name)
+    });
+    let of = |entry: &Value| as_detached(entry).is_some_and(|one| same(&one));
+    let count = entries.iter().filter(|entry| of(entry)).count();
+    for _ in MOST_DETACHED..=count {
+        if let Some(oldest) = entries.iter().position(of) {
+            entries.remove(oldest);
+        }
+    }
+    entries.push(json!({ DETACHED: new }));
+    write(path, &entries)
+}
+
+/// A database is on the server again, with this `name` or from this `primary`
+/// file.
+pub fn forget_detached(path: &Path, of: &Connection, name: &str, primary: &str) -> Result<()> {
+    let mut entries = entries(path)?;
+    let before = entries.len();
+    let name = name.to_lowercase();
+    entries.retain(|entry| {
+        let old = as_detached(entry).filter(|one| one.is_of(of));
+        old.is_none_or(|old| {
+            old.database.to_lowercase() != name && !same_path(old.primary(), primary)
+        })
+    });
+    if entries.len() == before {
+        return Ok(());
+    }
+    write(path, &entries)
+}
+
+/// The connections, leaving the last opening where it is, and what was detached
+/// through the ones that stay.
 fn save(path: &Path, connections: &[Connection]) -> Result<()> {
-    let intro = entries(path)?;
-    let intro = intro.into_iter().filter(|entry| entry.get(INTRO).is_some());
-    let connections = connections.iter().map(serde_json::to_value);
-    let mut entries = connections.collect::<Result<Vec<_>, _>>()?;
-    entries.extend(intro);
+    let stays = |one: Detached| connections.iter().any(|c| c.id == one.connection);
+    let others = entries(path)?.into_iter();
+    let others =
+        others.filter(|entry| entry.get(INTRO).is_some() || as_detached(entry).is_some_and(stays));
+    let own = connections.iter().map(serde_json::to_value);
+    let mut entries = own.collect::<Result<Vec<_>, _>>()?;
+    entries.extend(others);
     write(path, &entries)
 }
 
@@ -272,6 +355,81 @@ mod tests {
         assert_eq!(entries(&path).unwrap(), [json!({ "intro": "query" })]);
     }
 
+    fn detached(connection: &str, database: &str, at: i64) -> Detached {
+        let file = |path: String, is_log| DatabaseFile { path, is_log };
+        Detached {
+            connection: connection.into(),
+            server: "db.example.com,1433".into(),
+            database: database.into(),
+            files: vec![
+                file(format!("D:\\{database}.mdf"), false),
+                file(format!("L:\\{database}.ldf"), true),
+            ],
+            at,
+        }
+    }
+
+    #[test]
+    fn what_was_detached_is_kept_beside_the_connections() {
+        let dir = Folder::new("detached");
+        let path = dir.0.join("database-connections.json");
+        let names = |of: &str| -> Vec<(String, i64)> {
+            let found = recently_detached(&path, &connection(of)).into_iter();
+            found.map(|one| (one.database, one.at)).collect()
+        };
+        // A file from before it, with an entry only another version reads.
+        let other = json!({ "id": "9", "server": "x", "auth": { "kind": "entra" } });
+        let old = [
+            serde_json::to_value(connection("a")).unwrap(),
+            other.clone(),
+            json!({ "intro": "query" }),
+        ];
+        std::fs::write(&path, serde_json::to_string(&old).unwrap()).unwrap();
+        assert_eq!(names("a"), []);
+        keep_detached(&path, detached("a", "ventas", 1)).unwrap();
+        keep_detached(&path, detached("b", "ventas", 2)).unwrap();
+        keep_detached(&path, detached("a", "leasing", 3)).unwrap();
+        keep_detached(&path, detached("a", "Ventas", 4)).unwrap();
+        let of = |name: &str, at| (name.to_owned(), at);
+        assert_eq!(names("a"), [of("Ventas", 4), of("leasing", 3)]);
+        assert_eq!(names("b"), [of("ventas", 2)]);
+        let found = recently_detached(&path, &connection("a"));
+        assert_eq!(found[1], detached("a", "leasing", 3));
+        assert_eq!(entries(&path).unwrap()[..3], old);
+
+        // The opening and the connections leave it there; the connection's own
+        // goes with it.
+        keep_intro(&path, "join").unwrap();
+        update(&path, |list| list.push(connection("b"))).unwrap();
+        assert_eq!((names("a").len(), names("b").len()), (2, 1));
+        assert_eq!(last_intro(&path).as_deref(), Some("join"));
+        update(&path, |list| list.retain(|c| c.id != "b")).unwrap();
+        assert_eq!((names("a").len(), names("b").len()), (2, 0));
+        // The same connection on another server now.
+        let moved = Connection {
+            server: "other".into(),
+            ..connection("a")
+        };
+        assert_eq!(recently_detached(&path, &moved), []);
+
+        // Attached: by its file, under any name, or by its name.
+        forget_detached(&path, &connection("a"), "otra", "d:\\LEASING.mdf").unwrap();
+        assert_eq!(names("a"), [of("Ventas", 4)]);
+        forget_detached(&path, &connection("a"), "ventas", "E:\\x.mdf").unwrap();
+        assert_eq!(names("a"), []);
+
+        for at in 0..12 {
+            keep_detached(&path, detached("a", &format!("d{at}"), at)).unwrap();
+        }
+        assert_eq!(names("a").len(), 10);
+        assert_eq!((names("a")[0].1, names("a")[9].1), (11, 2));
+        // One that isn't as it should costs only itself.
+        let mut all = entries(&path).unwrap();
+        all.push(json!({ "detached": { "database": 1 } }));
+        write(&path, &all).unwrap();
+        assert_eq!(names("a").len(), 10);
+    }
+
     #[test]
     fn a_damaged_file_is_an_error_and_is_not_overwritten() {
         let dir = Folder::new("damaged");
@@ -281,6 +439,9 @@ mod tests {
         assert!(save(&path, &[connection("a")]).is_err());
         assert_eq!(last_intro(&path), None);
         assert!(keep_intro(&path, "query").is_err());
+        assert_eq!(recently_detached(&path, &connection("a")), []);
+        assert!(keep_detached(&path, detached("a", "ventas", 1)).is_err());
+        assert!(forget_detached(&path, &connection("a"), "ventas", "").is_err());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "[{\"id\":");
     }
 }
