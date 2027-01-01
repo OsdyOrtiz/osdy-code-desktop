@@ -17,12 +17,11 @@ image = { version = "0.25", default-features = false, features = ["png", "webp"]
 # A sent message's HTML fragments, found as the Markdown renderer sees them.
 markdown = "1"
 regex.workspace = true
+# A query's execution plan (sql::plan).
+roxmltree = "=0.21.2"
 serde.workspace = true
 serde_json.workspace = true
 swash = "=0.2.10"
 typst = "=0.13.1"
 typst-pdf = "=0.13.1"
 zip = { version = "=9.5.1", default-features = false, features = ["deflate-flate2"] }
-
-[dev-dependencies]
-roxmltree = "=0.21.2"
