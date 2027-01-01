@@ -564,6 +564,15 @@ The drawing was approved; these differences come from the above. The person said
 5. "Dirección reservada" → an invented address.
 6. "No se copia" has more lines, and tables that don't come are said already in Columns.
 
+As built, more differences from the drawing:
+
+- "No se copia" is a fourth list beside the columns, where each thing that reaches out can be brought in. The review shows it too, and takes there.
+- Each kind of finding has to be marked as read in the review, or its columns decided again.
+- Of the table in course only the time is told, without its rows.
+- A cut run has one **Borrar** for all that is proved to be its own, and "Dejarlo para otro día". The server's words are shown as they came.
+- The report is saved as text. There is no "Vaciar la columna" at the end.
+- "Abrir en el editor" asks first, and isn't there when real values were found in the code.
+
 What it must always say: the three limits already drawn (people recognized by amounts, dates or city; modules as they are; columns left as is), and:
 
 - Mientras exista, la copia temporal tiene los datos reales. Si la app se cierra de golpe, queda en el servidor.
@@ -574,7 +583,7 @@ What it must always say: the three limits already drawn (people recognized by am
 
 ## 7. Building it
 
-Each is a commit with its tests. 1 to 5 are done. `print_a_run` prints a whole run over an invented source, to run by hand.
+Each is a commit with its tests. All are done but running `real_anonymize` (6) and the release notes. `print_a_run` prints a whole run over an invented source, to run by hand.
 
 1. **`table_script`, `dump`:** clustered apart, other keys and indexes after, the data step. Tests: today's scripts don't change; the order with a foreign key cycle; each thing of section 1's table is listed.
 2. **`anonymize/classify`:** names, shapes, thresholds, groups by foreign key. Tests: a case per row of the tables of section 3; abbreviations; chains, cycles, composites; always undecided.

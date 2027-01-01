@@ -33,7 +33,7 @@ mod read;
 #[cfg(test)]
 mod tests;
 
-pub use asked::{Backup, Reject};
+pub use asked::{Backup, Reject, backup_files_query};
 pub use cleanup::{Cleanup, Is, Named, Record, Remains, What};
 
 /// What the server refuses with when a proof fails, and never a module's own.
@@ -468,9 +468,13 @@ impl Run {
         let of_phase = |batches: &[Batch]| batches.iter().filter(|b| b.phase == now.phase).count();
         // Each of its questions is asked from the one before.
         let known = !matches!(stage, Stage::Objects(_) | Stage::Links(_) | Stage::Parts(_));
+        let filling = *stage == Stage::Fill;
+        let tables = self.tables.iter().filter(|_| filling);
+        let tables = tables.map(|table| (qualified(&table.schema, &table.name), table.rows));
+        let tables: BTreeMap<_, _> = tables.collect();
         let rows = |batches: &[Batch]| {
             let filled = batches.iter().filter(|batch| batch.phase == Phase::Fill);
-            filled.map(|batch| self.rows_of(&batch.place)).sum()
+            filled.filter_map(|batch| tables.get(&batch.place)).sum()
         };
         Some(Progress {
             phase: now.phase,
@@ -482,9 +486,9 @@ impl Run {
         })
     }
 
-    fn rows_of(&self, place: &str) -> u64 {
-        let is = |table: &&Table| qualified(&table.schema, &table.name) == place;
-        self.tables.iter().find(is).map_or(0, |table| table.rows)
+    /// The backups of the file, the one to restore among them.
+    pub fn backups(&self) -> &[Backup] {
+        &self.backups
     }
 
     /// The tables, with at most three values of each column: they are real, and
@@ -499,6 +503,33 @@ impl Run {
 
     pub fn decisions(&self) -> &[Vec<Option<Decision>>] {
         &self.decisions
+    }
+
+    /// Whether each of [`tables`](Self::tables) is copied, with what is included
+    /// until now: nothing has to be decided of the others.
+    pub fn copied(&self) -> Vec<bool> {
+        let made = self.structure.tables.iter();
+        let made: BTreeSet<_> = made.map(|table| (&*table.schema, &*table.name)).collect();
+        let tables = self.tables.iter();
+        tables
+            .map(|table| made.contains(&(&*table.schema, &*table.name)))
+            .collect()
+    }
+
+    /// The type of each column of [`tables`](Self::tables), as SQL writes it.
+    pub fn types(&self) -> Vec<Vec<String>> {
+        let types = self.tables.iter().zip(&self.whole.tables);
+        types
+            .map(|(table, made)| {
+                let kind = |column: &super::Column| {
+                    let is = |own: &&structure::Column| own.name == column.name;
+                    let own = made.columns.iter().find(is)?;
+                    Some(type_name(&own.kind, own.max_length, column.data))
+                };
+                let kinds = table.columns.iter().map(kind);
+                kinds.map(Option::unwrap_or_default).collect()
+            })
+            .collect()
     }
 
     /// What isn't copied as it is, with what is included until now.
@@ -1585,6 +1616,29 @@ impl Run {
             (None, None) => (Rule::Keep, By::Server),
         }
     }
+}
+
+fn type_name(kind: &str, max_length: i32, data: super::DataType) -> String {
+    use super::DataType::{Binary, Decimal, Text};
+    match data {
+        _ if max_length == -1 && matches!(data, Text(_) | Binary) => format!("{kind}(max)"),
+        Text(Some(length)) => format!("{kind}({length})"),
+        Binary if kind != "image" => format!("{kind}({max_length})"),
+        Decimal { precision, scale } => format!("{kind}({precision},{scale})"),
+        _ => kind.into(),
+    }
+}
+
+/// Whether a database has the name that a run gives to one with real data: the
+/// app that made it may not be there any more.
+pub fn has_real_data(database: &str) -> bool {
+    let Some((rest, suffix)) = database.rsplit_once('_') else {
+        return false;
+    };
+    let run = suffix.len() == 8 && suffix.bytes().all(|c| c.is_ascii_hexdigit());
+    run && ["_datos_reales", "_foto_real"]
+        .iter()
+        .any(|what| rest.ends_with(what))
 }
 
 /// Where a stage goes on from after a cut.

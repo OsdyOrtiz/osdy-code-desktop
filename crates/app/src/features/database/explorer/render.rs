@@ -1,6 +1,7 @@
 //! The explorer's column: its filter, its rows and their menu.
 
 use gentle_core::i18n::tr;
+use gentle_core::sql::anonymize::run::has_real_data;
 use gentle_core::sql::templates::{Template, for_folder};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -413,11 +414,20 @@ impl DatabaseView {
         let open = opens && self.explorer.expanded.contains(&entry.key);
         let selected = self.explorer.selected.as_ref() == Some(&entry.key);
         let (icon, tint) = icon(entry.node.kind(), open);
+        let real = entry.node.kind() == Kind::Database && has_real_data(&entry.node.name);
+        let (icon, tint, ink) = match real {
+            true => (IconName::TriangleAlert, ui::warning(), ui::warning()),
+            false => (icon, tint, ui::fg()),
+        };
         let (text, detail) = (preview(&entry.text()), preview(detail(&entry.node)));
         let tip = if detail.is_empty() {
             text.clone()
         } else {
             format!("{text}\n{detail}")
+        };
+        let tip = match real {
+            true => format!("{tip}\n{}", t("A temporary copy with the real data")),
+            false => tip,
         };
         let selector = |part: &str| {
             let selector = format!("database-{part}-{}", entry.node.label());
@@ -459,7 +469,7 @@ impl DatabaseView {
                 div()
                     .min_w_0()
                     .truncate()
-                    .text_color(ui::fg())
+                    .text_color(ink)
                     .when(selected, |d| d.font_weight(FontWeight::MEDIUM))
                     .child(text),
             )
@@ -597,6 +607,10 @@ fn node_menu(
         }
         menu = menu.item(item(label, open_form(form)));
     }
+    if node.kind() == Kind::Folder(Folder::Databases) {
+        let act: Act = Box::new(|this, window, cx| this.open_anonymizer(None, window, cx));
+        menu = menu.item(item("Anonymize a copy…", act));
+    }
     if matches!(node.kind(), Kind::Folder(_)) {
         menu = menu
             .separator()
@@ -647,6 +661,12 @@ fn database_menu(
                         }
                         menu
                     })
+                }
+                Choice::Anonymize => {
+                    let act: Act = Box::new(move |this, window, cx| {
+                        this.open_anonymizer(Some(database.clone()), window, cx);
+                    });
+                    menu.item(item("Anonymize a copy…", act))
                 }
                 Choice::Diagram => {
                     let act: Act = Box::new(move |this, window, cx| {

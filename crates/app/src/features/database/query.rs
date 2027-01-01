@@ -286,7 +286,8 @@ impl DatabaseView {
             let queries = self.queries.len();
             let diagrams = self.diagrams.iter().map(|diagram| diagram.id);
             let designs = self.designs.iter().map(|design| design.id);
-            let pages: Vec<_> = diagrams.chain(designs).collect();
+            let anonymizers = self.anonymizer_tabs(cx);
+            let pages: Vec<_> = diagrams.chain(designs).chain(anonymizers).collect();
             let count = queries + pages.len();
             let page = |id| pages.iter().position(|page| *page == id);
             let now = match self.shown_page.and_then(page) {

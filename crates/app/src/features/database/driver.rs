@@ -350,6 +350,8 @@ impl Driver {
 pub(super) struct Sent {
     commands: UnboundedReceiver<Command>,
     last: Option<Arc<Cancel>>,
+    /// The last query's.
+    asked: Option<Arc<Cancel>>,
     /// The next one, when it isn't what was asked for.
     waiting: Option<Command>,
     /// Of the last script.
@@ -369,6 +371,7 @@ impl Driver {
         let sent = Sent {
             commands: queue,
             last: None,
+            asked: None,
             waiting: None,
             plans: None,
         };
@@ -399,7 +402,10 @@ impl Sent {
                 self.plans = plans;
                 Asked::Run(batches, on_error)
             }
-            Command::Query { sql, reply, .. } => Asked::Query(sql, reply),
+            Command::Query { sql, reply, cancel } => {
+                self.asked = Some(cancel);
+                Asked::Query(sql, reply)
+            }
             Command::Stream { sql, .. } => panic!("a stream, taken by its own name: {sql}"),
         })
     }
@@ -425,6 +431,11 @@ impl Sent {
             Asked::Run(batches, _) => Some(batches),
             Asked::Query(sql, _) => panic!("a query, not a script: {sql}"),
         }
+    }
+
+    /// Whether the last query was asked to stop.
+    pub(super) fn query_cancelled(&self) -> bool {
+        self.asked.as_ref().is_some_and(|cancel| cancel.requested())
     }
 
     /// Whether the last script, or stream, was asked to stop.

@@ -1158,3 +1158,125 @@ fn print_the_rules() {
     }
     println!("{}", batches.join("\nGO\n"));
 }
+
+/// The texts that a function of `source` gives, whichever it chooses.
+fn given(source: &'static str, function: &str) -> Vec<&'static str> {
+    let mut found = Vec::new();
+    for body in source.split(function).skip(1) {
+        let body = body.split("\n    }\n").next().unwrap();
+        found.extend(body.split('"').skip(1).step_by(2));
+    }
+    found
+}
+
+#[test]
+fn every_text_for_the_screens_is_in_spanish() {
+    use crate::i18n::{Language, tr};
+    use crate::sql::dump::structure::facts_query;
+    let (own, script) = (include_str!("mod.rs"), include_str!("script.rs"));
+    let mut all = given(own, "fn label(self)");
+    all.extend(given(own, "fn text(self)"));
+    all.extend(given(script, "fn label(self)"));
+    all.extend(given(script, "fn text(self)"));
+    all.extend(given(include_str!("run/asked.rs"), "fn text(&self)"));
+    all.push(super::script::NO_MATCHES);
+    for text in [
+        Kind::Nothing.label(),
+        Rule::Keep.label(),
+        Reason::NoSigns.text(),
+        super::script::Phase::Drop.label(),
+        super::script::Trouble::StillThere.text(),
+        super::run::Reject::Policies.text(),
+    ] {
+        assert!(all.contains(&text), "{text}");
+    }
+    // What the server is asked of what isn't copied, and what is known without it.
+    let facts = facts_query("ventas");
+    let facts = facts.split('\'').skip(1).step_by(2);
+    let facts = facts.filter(|name| {
+        name.len() > 2
+            && name.starts_with(|c: char| c.is_ascii_uppercase())
+            && **name == name.to_uppercase()
+    });
+    let mut whats: Vec<_> = facts.collect();
+    assert!(
+        whats.contains(&"CDC") && whats.contains(&"VIEW INDEX"),
+        "{whats:?}"
+    );
+    whats.extend([
+        "SYNONYM",
+        "DYNAMIC SQL",
+        "OPENROWSET",
+        "OPENQUERY",
+        "OPENDATASOURCE",
+        "BULK INSERT",
+        "ENCRYPTED OR HIDDEN",
+        "TRIGGER, DISABLED",
+        "USES [dbo].[a]",
+        "CREATED AS [dbo].[a]",
+        "[FK_a] (FOREIGN KEY)",
+        "[CK_a] (CHECK)",
+        "[a] (DEFAULT)",
+        "[IX_a] (XML index)",
+        "FULLTEXT index",
+    ]);
+    for what in whats {
+        all.push(told(what).unwrap_or_else(|| panic!("{what}")).text);
+    }
+    let english: Vec<_> = all
+        .into_iter()
+        .filter(|text| tr(Language::Spanish, text) == *text && *text != "JSON" && *text != "XML")
+        .collect();
+    assert!(english.is_empty(), "{english:#?}");
+}
+
+#[test]
+fn an_example_has_the_form_of_its_rule() {
+    use super::script::Decision;
+    let show = |rule, data, value: &str| match example(
+        &Decision::Rule(rule),
+        &column("x", data, &[]),
+        value,
+        7,
+    ) {
+        Example::Text(text) => text,
+        Example::Null => "NULL".into(),
+        Example::Same => "same".into(),
+    };
+    let shape = |text: &str| -> String {
+        let one = |c: char| match c {
+            '0'..='9' => '9',
+            'A'..='Z' => 'A',
+            'a'..='z' => 'a',
+            c => c,
+        };
+        text.chars().map(one).collect()
+    };
+    for value in ["0801-1985-02341", "HAB 4821", "12.50", "ab-01"] {
+        let shown = show(Rule::Number, text(40), value);
+        assert_eq!(shape(&shown), shape(value));
+        assert_ne!(shown, value);
+        // The same value, the same one.
+        assert_eq!(shown, show(Rule::Number, text(40), value));
+    }
+    assert!(show(Rule::Number, text(40), "0801").starts_with('0'));
+    assert_eq!(show(Rule::Number, text(40), "000"), "000");
+    let phone = show(Rule::Phone, text(40), "+504 9987-1204");
+    assert!(phone.starts_with("+504 0"), "{phone}");
+    assert!(show(Rule::Email, text(40), "ana@x.hn").ends_with("@correo.invalid"));
+    for room in [10, 22, 34, 100] {
+        let name = show(Rule::Name, text(room), "Karla Banegas");
+        assert!(name.encode_utf16().count() <= room as usize, "{name}");
+        assert_eq!(name.contains(' '), room >= 22);
+    }
+    let date = show(Rule::Date, DataType::Date, "1985-03-14 10:20:30");
+    assert!(date.ends_with(" 10:20:30") && date.starts_with("198"));
+    assert_ne!(date, "1985-03-14 10:20:30");
+    assert_eq!(
+        show(Rule::Date, DataType::Date, "ñandú ñandú ñandú"),
+        "same"
+    );
+    assert_eq!(show(Rule::Keep, text(40), "Tela"), "same");
+    assert_eq!(show(Rule::Empty, text(40), "Tela"), "NULL");
+    assert_eq!(show(Rule::Empty, text(40), " "), "same");
+}

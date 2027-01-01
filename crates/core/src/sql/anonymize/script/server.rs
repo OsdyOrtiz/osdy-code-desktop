@@ -28,7 +28,7 @@ fn batch(phase: Phase, purpose: &'static str, database: &str, name: &str, sql: S
 ///
 /// Never over another database. `REPLACE` isn't there, but that isn't enough: a
 /// backup of its same family overwrites one in `SIMPLE` recovery without it, so
-/// the batch itself looks first. Every one of `files` has a new place of its own
+/// the batch itself looks first ([`Restore::script`]). Every one of `files` has a new place of its own
 /// in `moves`: the others would go where the original's are.
 pub fn restore(
     target: &str,
@@ -60,12 +60,7 @@ pub fn restore(
     let (name, text) = (ident(target), literal(target));
     // Its own triggers would run with the mark.
     let sql = format!(
-        "IF DB_ID({text}) IS NOT NULL
-BEGIN
-    RAISERROR(N'There is already a database with this name: nothing was restored.', 16, 1);
-    RETURN;
-END;
-{sql}RESTRICTED_USER,\n    STATS = 5;
+        "{sql}RESTRICTED_USER,\n    STATS = 5;
 IF @@ERROR <> 0 RETURN;
 IF EXISTS (SELECT 1 FROM sys.databases WHERE name = {text} AND is_read_only = 1)
     ALTER DATABASE {name} SET READ_WRITE WITH ROLLBACK IMMEDIATE;

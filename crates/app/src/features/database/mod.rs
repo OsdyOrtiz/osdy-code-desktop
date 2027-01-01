@@ -15,11 +15,12 @@
 //! `plan` beside them, the changes to its rows (`edits`) and its current
 //! database (`databases`). `tabs` draws the queries' tabs and toolbar, `diagram`
 //! a database's tables and `design` one table's columns, each in one of those
-//! tabs, and `library` keeps the scripts
+//! tabs, `anonymize` makes a copy of one without its personal data, and `library` keeps the scripts
 //! that ran and the favorites. `search`
 //! looks in a database's names and code. Over all of it goes `agent`, the assistant.
 
 mod agent;
+mod anonymize;
 mod chart;
 mod completion;
 mod connections;
@@ -54,5 +55,6 @@ mod values;
 mod view;
 
 pub use agent::AgentEvent;
+pub(in crate::features) use anonymize::ask_to_quit;
 pub use screen::{DatabaseEvent, DatabaseScreen};
 pub use view::{Work, bind_keys};

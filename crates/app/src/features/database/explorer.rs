@@ -430,6 +430,7 @@ enum Choice {
     ScriptAs,
     /// The submenu of [`tasks`].
     Tasks,
+    Anonymize,
     Diagram,
     Search,
     Copy,
@@ -461,7 +462,11 @@ fn choices(node: &Node, system: bool) -> [Vec<Choice>; 6] {
     } else {
         vec![]
     };
-    [first, vec![Tasks], look, people, vec![Copy], vec![Refresh]]
+    let mut tasks = vec![Tasks];
+    if open && !system {
+        tasks.push(Anonymize);
+    }
+    [first, tasks, look, people, vec![Copy], vec![Refresh]]
 }
 
 /// The "Tasks" of a database, by groups, and whether it takes each as it is

@@ -12,6 +12,17 @@ mod desk;
 mod mailbox;
 mod memory;
 mod shares;
+/// What the assistant would be told of `view`, with nothing shared.
+#[cfg(test)]
+pub(super) fn read_for_test(
+    view: &Entity<super::view::DatabaseView>,
+    request: Request,
+    window: &mut Window,
+    cx: &mut App,
+) -> Result<String, String> {
+    desk::answer(view, request, &Shares::default(), &mut None, window, cx)
+}
+
 #[cfg(test)]
 mod tests;
 

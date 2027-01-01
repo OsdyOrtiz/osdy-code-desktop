@@ -212,6 +212,9 @@ impl DatabaseView {
 
     /// The shown diagram or design.
     pub(super) fn focus_page(&self, window: &mut Window, cx: &mut App) {
+        if self.focus_anonymizer(window, cx) {
+            return;
+        }
         let diagram = self.diagram().map(|diagram| &diagram.focus);
         if let Some(focus) = diagram.or(self.design().map(|design| &design.focus)) {
             window.focus(focus, cx);
@@ -229,6 +232,8 @@ impl DatabaseView {
     pub(super) fn close_page(&mut self, id: usize, window: &mut Window, cx: &mut Context<Self>) {
         if self.designs.iter().any(|design| design.id == id) {
             self.close_design(id, window, cx);
+        } else if self.anonymizer(id).is_some() {
+            self.close_anonymizer(id, window, cx);
         } else {
             self.close_diagram(id, window, cx);
         }

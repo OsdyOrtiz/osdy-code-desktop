@@ -9,6 +9,8 @@
 use std::fmt;
 
 mod classify;
+mod example;
+mod left_out;
 mod names;
 pub mod rules;
 pub mod run;
@@ -19,6 +21,8 @@ mod tests;
 mod words;
 
 pub use classify::{alike, classify};
+pub use example::{Example, example};
+pub use left_out::{Told, told};
 
 /// The longest text the lists of real values take.
 const MAX_TEXT: u32 = 400;
@@ -99,7 +103,7 @@ impl Sample {
     }
 
     /// The ones that say something, without the spaces around them.
-    fn values(&self) -> Vec<&str> {
+    pub fn values(&self) -> Vec<&str> {
         let values = self.0.iter().flatten().map(|value| value.trim());
         values.filter(|value| !value.is_empty()).collect()
     }
@@ -206,7 +210,7 @@ impl Kind {
     }
 
     /// What is proposed for it; `None` when a person has to say.
-    fn rule(self) -> Option<Rule> {
+    pub fn rule(self) -> Option<Rule> {
         Some(match self {
             Self::Person => Rule::Name,
             Self::Given => Rule::Given,
@@ -242,7 +246,7 @@ pub enum Rule {
 }
 
 impl Rule {
-    const ALL: [Self; 12] = [
+    pub const ALL: [Self; 12] = [
         Self::Name,
         Self::Given,
         Self::Surname,

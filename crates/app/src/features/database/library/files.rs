@@ -1,5 +1,6 @@
 //! `database-history.json` and `database-favorites.json`: read and changed off
-//! the window's thread, and only for this account's eyes.
+//! the window's thread, and only for this account's eyes. [`save`] also writes
+//! the records of anonymized copies.
 
 use std::io::Write as _;
 use std::path::Path;
@@ -41,7 +42,7 @@ pub(super) fn update<T: Default + Serialize>(
 }
 
 /// Written to a sibling and renamed over.
-fn save(path: &Path, json: &[u8]) -> Result<()> {
+pub(in crate::features::database) fn save(path: &Path, json: &[u8]) -> Result<()> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }

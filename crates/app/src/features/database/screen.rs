@@ -215,6 +215,16 @@ impl DatabaseScreen {
         self.agent.clone()
     }
 
+    pub(super) fn views(&self) -> impl Iterator<Item = &Entity<DatabaseView>> {
+        self.servers.iter().map(|(view, _)| view)
+    }
+
+    /// With `view` instead of the one shown.
+    #[cfg(test)]
+    pub(super) fn put_view(&mut self, view: Entity<DatabaseView>) {
+        self.servers[self.active].0 = view;
+    }
+
     pub(super) fn count(&self) -> usize {
         self.servers.len()
     }

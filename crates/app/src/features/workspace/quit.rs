@@ -6,6 +6,7 @@
 
 use std::collections::HashSet;
 
+use crate::features::database::ask_to_quit;
 use crate::features::terminal::TerminalView;
 use crate::shared::i18n::{language, t};
 use gentle_core::quit::Running;
@@ -70,18 +71,31 @@ impl Workspace {
     /// quit). When work would stop it asks instead, and quits on
     /// "Quit anyway".
     pub fn may_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        let Some(description) = self.running_work(cx).warning(language()) else {
-            return true;
-        };
+        let warning = self.running_work(cx).warning(language());
         let asking = cx.try_global::<Asking>().is_some_and(|asking| asking.0);
         // A question closed by something other than its buttons left the
         // flag set: no dialog up means it isn't asking any more.
         if asking && window.has_active_dialog(cx) {
             return false;
         }
-        cx.set_global(Asking(true));
         // Asked from the Database's own window, which is over this one.
-        if self.database.window.is_some() {
+        let apart = self.database.window.is_some();
+        // What an anonymized copy has on a server can be dropped first.
+        if let Some(screen) = &self.database.screen {
+            let closed = |cx: &mut App| cx.set_global(Asking(false));
+            if ask_to_quit(screen, warning.clone(), closed, window, cx) {
+                cx.set_global(Asking(true));
+                if apart {
+                    window.activate_window();
+                }
+                return false;
+            }
+        }
+        let Some(description) = warning else {
+            return true;
+        };
+        cx.set_global(Asking(true));
+        if apart {
             window.activate_window();
         }
         window.open_alert_dialog(cx, move |alert, _, _| {
