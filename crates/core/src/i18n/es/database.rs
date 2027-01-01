@@ -785,8 +785,8 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
             "El servidor guarda el registro por otro motivo: {reason}."
         }
         "Look it up as log_reuse_wait_desc." => "Búscalo como log_reuse_wait_desc.",
-        "What is in use was at the end of the file. Run it again: by then it is at the beginning." => {
-            "Lo que está en uso estaba al final del archivo. Ejecútalo otra vez: para entonces ya estará al principio."
+        "The server only cuts whole parts of the log, and the one left crosses that size or is in use. A smaller size, or trying again later, may take it further." => {
+            "El servidor solo recorta partes enteras del registro, y la que queda cruza ese tamaño o está en uso. Un tamaño menor, o volver a intentarlo más tarde, puede reducirlo más."
         }
         "Since {since}, session {session}: {who}." => "Desde {since}, sesión {session}: {who}.",
         "Back up its log…" => "Hacer copia del registro…",

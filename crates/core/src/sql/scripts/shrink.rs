@@ -66,7 +66,8 @@ pub fn data_size(used: u64) -> u64 {
 
 /// Whether a file that had to have `target` MB and has `after` bytes is clearly
 /// larger. A log is only cut where one of its parts ends, so a little more is
-/// what was asked for.
+/// what was asked for. It can be much more: since SQL Server 2022 a growth of up to
+/// 64 MB is a single part, which stays whole if the target falls inside it.
 pub fn fell_short(after: u64, target: u64) -> bool {
     after > (target + target.div_ceil(10).max(8)) * MB
 }
@@ -236,7 +237,7 @@ IF HAS_PERMS_BY_NAME(N'msdb.dbo.log_shipping_primary_databases', N'OBJECT', N'SE
 SELECT CASE WHEN d.replica_id IS NULL THEN 0 ELSE 1 END AS in_group,
     CASE WHEN m.mirroring_guid IS NULL THEN 0 ELSE 1 END AS mirror,
     CASE WHEN @shipping > 0 THEN 1 ELSE @shipping END AS shipping,
-    CASE WHEN 1 IN (d.is_published, d.is_merge_published, d.is_cdc_enabled) THEN 1 ELSE 0 END AS replication
+    CASE WHEN 1 IN (d.is_published, d.is_merge_published, d.is_cdc_enabled) THEN 1 ELSE 0 END AS published
 FROM sys.databases AS d
 LEFT JOIN sys.database_mirroring AS m ON m.database_id = d.database_id
 WHERE d.database_id = DB_ID({name});"
@@ -244,7 +245,7 @@ WHERE d.database_id = DB_ID({name});"
 }
 
 pub fn parse_needs(set: &ResultSet) -> Option<Needs> {
-    let names = ["in_group", "mirror", "shipping", "replication"];
+    let names = ["in_group", "mirror", "shipping", "published"];
     let [group, mirror, shipping, replication] = columns(set, names).pop()?;
     Some(Needs {
         group: group == "1",

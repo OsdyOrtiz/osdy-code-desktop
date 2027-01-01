@@ -59,7 +59,7 @@ pub(super) fn why(wait: &Wait) -> String {
 pub(super) fn kept(wait: &Wait) -> String {
     let what = match wait {
         Wait::Nothing => {
-            return t("What is in use was at the end of the file. Run it again: by then it is at the beginning.").into();
+            return t("The server only cuts whole parts of the log, and the one left crosses that size or is in use. A smaller size, or trying again later, may take it further.").into();
         }
         Wait::LogBackup => "Back it up and shrink again. It may take doing both twice.",
         Wait::Transaction => "It has to end, or be undone, before shrinking.",

@@ -1126,8 +1126,8 @@ mod tests {
         File, FileKind, Part, facts_query, parse_facts, parse_space, space_query,
     };
     use gentle_core::sql::scripts::shrink::{
-        self, FileShrink, MB, Shrink, To, fell_short, least, logs_query, needs_query, oldest_query,
-        parse_logs, parse_needs, parse_oldest,
+        self, FileShrink, MB, Shrink, To, least, logs_query, needs_query, oldest_query, parse_logs,
+        parse_needs, parse_oldest,
     };
     use gentle_core::sql::scripts::{
         Attach, AttachTrouble, Detach, Restore, SetState, attach_trouble, attached_files_query,
@@ -2634,25 +2634,18 @@ USE [master]"
             assert!(!complete || logs.complete, "it needs VIEW SERVER STATE");
         }
 
-        let room = |used: u64| To::Size(least(used).max(16));
-        let asked = shrunk(&files(FileKind::Log), &room);
-        let short = || {
-            let now = files(FileKind::Log);
-            asked.files.iter().any(|file| {
-                let now = now.iter().find(|now| now.name == file.name).unwrap();
-                matches!(file.to, To::Size(size) if fell_short(now.size, size))
-            })
-        };
-        // As the form says: what is in use may be at the end the first time.
+        let asked = shrunk(&files(FileKind::Log), &|used| To::Size(least(used)));
+        // Only whole parts go, and the one in use may be the last: what it has
+        // to do is give some back, not get to the size.
         for _ in 0..5 {
             run(&shrink::script(std::slice::from_ref(&asked)).unwrap());
-            if !short() {
+            if size(&files(FileKind::Log)) < size(&grown) {
                 break;
             }
         }
         let after = files(FileKind::Log);
         eprintln!("log: {} → {} bytes", size(&grown), size(&after));
-        assert!(!short() && size(&after) < size(&grown), "{after:?}");
+        assert!(size(&after) < size(&grown), "{after:?}");
 
         let before = files(FileKind::Data);
         let tail = shrunk(&before, &|_| To::Tail).script().unwrap();

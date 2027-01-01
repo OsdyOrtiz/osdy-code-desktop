@@ -199,7 +199,7 @@ fn simple_is_tied_to_whoever_needs_the_log() {
     assert!(query.contains("@name = N'it''s', @shipping"));
     assert!(query.ends_with("WHERE d.database_id = DB_ID(N'it''s');"));
     let needs = |row: &[&str]| {
-        let columns = ["in_group", "mirror", "shipping", "replication"];
+        let columns = ["in_group", "mirror", "shipping", "published"];
         parse_needs(&set(&columns, &[row])).unwrap()
     };
     let free = needs(&["0", "0", "0", "0"]);

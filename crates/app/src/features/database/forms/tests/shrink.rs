@@ -35,7 +35,7 @@ const SPACE: &[&str] = &[
     "free",
 ];
 const BACKUPS: &[&str] = &["kind", "moment", "age", "size", "log_started"];
-const NEEDS: &[&str] = &["in_group", "mirror", "shipping", "replication"];
+const NEEDS: &[&str] = &["in_group", "mirror", "shipping", "published"];
 const OLDEST: &[&str] = &[
     "session_id",
     "login_name",
@@ -196,7 +196,7 @@ DBCC SHRINKFILE (N'V_log', 256);";
 }
 
 const NOT_THERE: &str = "database-form-short: Its log waits for a backup of it: until then it keeps everything. Back it up and shrink again. It may take doing both twice.";
-const LAST_PART: &str = "database-form-short: What is in use was at the end of the file. Run it again: by then it is at the beginning.";
+const LAST_PART: &str = "database-form-short: The server only cuts whole parts of the log, and the one left crosses that size or is in use. A smaller size, or trying again later, may take it further.";
 
 #[gpui_kit::test]
 fn a_log_that_falls_short_says_why_and_goes_to_its_backup(cx: &mut TestAppContext) {
