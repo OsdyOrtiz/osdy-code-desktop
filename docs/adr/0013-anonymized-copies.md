@@ -1,11 +1,11 @@
 # ADR-0013: An anonymized copy is a new database, filled from a temporary one through tables of equivalences
 
-- Status: proposed
+- Status: accepted
 - Date: 2027-01-01
 - Affects: `core::sql::anonymize` (new), `core::sql::{dump, table_script, scripts}`, `features/database/anonymize` (new), `features/database/store.rs`
 - Builds on: [ADR-0011](0011-native-sql-server-client.md) (T-SQL over TDS, nothing installed on the server). [ADR-0012](0012-isolated-database-assistant.md) doesn't change: the assistant gets none of this
 
-Marks: **[K]** known or documented. **[E3]** believed, to be checked by experiment 3 before writing code. **[D]** a decision, not a fact about the server.
+Marks: **[K]** known or documented. **[E3]** seen in experiment 3, on SQL Server 2022. **[D]** a decision, not a fact about the server.
 
 ## Context
 
@@ -16,7 +16,7 @@ Two failures matter, in this order:
 1. Real data is left in the result and nobody knows.
 2. An existing database is lost or harmed.
 
-The person approved the screens (`design/database-next-tools/06-anonimizar.html`) and three later changes: invented addresses look real, identity numbers keep their format and stay unique where they were, and the temporary copy with real data may exist while the columns are decided and is dropped by itself at the end.
+The person approved the screens (`design/database-next-tools/06-anonimizar.html`) and three later changes: invented addresses look real, identity numbers keep their format and stay unique where they were, invented phones start with 0, real values are looked for before the new database exists and again at the end, and the temporary copy with real data may exist while the columns are decided and is dropped by itself at the end.
 
 Everything follows one rule: **the new database has only what the app wrote on purpose.** What the app doesn't know how to copy is absent and listed. It is never present and unnoticed.
 
@@ -61,7 +61,7 @@ Step 8 comes after the data so triggers don't fire, no order of the tables has t
 | Rejected | Why |
 | --- | --- |
 | `DBCC CLONEDATABASE` | From 2012 SP4, 2014 SP2 and 2016 SP1 [K]. It brings everything and we would have to remove what is real: histograms (`NO_STATISTICS` from 2016 SP1), Query Store, users and permissions. What a later version adds would come without notice. It needs `sysadmin`, and Microsoft doesn't support the result as an ordinary database [K] |
-| Changing the restored copy in place | The old values stay in the log, ghost records, free space inside pages (a `.bak` takes whole allocated pages), version store, statistics and Query Store [K] [E10]. No statement cleans all of them for sure |
+| Changing the restored copy in place | The old values stay in the log, ghost records, free space inside pages (a `.bak` takes whole allocated pages), version store, statistics and Query Store [K]. After an `UPDATE` of every row, the old name was still in the bytes of its backup [E10]. No statement cleans all of them for sure |
 | `SELECT … INTO` | It loses keys and defaults, and can't be told which type to keep for changed columns |
 
 ### What happens to each thing
@@ -129,6 +129,7 @@ One pair per kind: `number`, `phone`, `email`, `name`, `given`, `surname`, `comp
 ```sql
 CREATE TABLE osdy_anon.number (
     original nvarchar(400) COLLATE Latin1_General_100_BIN2 NOT NULL PRIMARY KEY,
+    cap      decimal(38, 0) NULL,     -- the smallest maximum of the integer and money types it is in
     canon    varchar(64)   COLLATE Latin1_General_100_BIN2 NULL,  -- see "same value"
     zeros    int           NULL,
     how      tinyint       NULL,      -- 0 invented, 1 may coincide with a real one, 2 kept (only zeros)
@@ -136,14 +137,14 @@ CREATE TABLE osdy_anon.number (
 CREATE TABLE osdy_anon.number_canon (
     canon   varchar(64) COLLATE Latin1_General_100_BIN2 NOT NULL PRIMARY KEY,
     pattern varchar(64) COLLATE Latin1_General_100_BIN2 NULL,
-    cap     decimal(38, 0) NULL,      -- the smallest maximum of the integer types it is in
+    cap     decimal(38, 0) NULL,      -- the smallest of its originals
     seed    binary(64) NULL,
     round   int NULL,
     how     tinyint NOT NULL DEFAULT 0,
     fresh   varchar(64) COLLATE Latin1_General_100_BIN2 NULL);
 ```
 
-The other kinds have the same shape. Their `canon` is `nvarchar(400)`, in the collation said below, and a `room` (the shortest column the value is in) takes the place of `cap`.
+The other kinds have the same shape. Their `canon` is `nvarchar(400)`, in the collation said below, and a `room` (the shortest column the value is in) takes the place of `cap`. Gathering fills `original` and `cap` or `room`; the rest is the rule's.
 
 Each table is read once per kind, whatever its columns:
 
@@ -179,59 +180,60 @@ There is **one list per kind for the whole database**, not per table. So columns
 
 ### Rule: number with the same format
 
-`pattern` is `canon` with `9` for digits and `A` for letters. Full code, and its cost, in experiment 2 [E2]; that each row gets its own random bytes, in experiment 1 [E1].
+`pattern` is `canon` with `9` for digits and `A` for letters. The code is `core`'s `rules::draw`, the one of experiment 2 with `cap` added: 200,000 different numbers took 24 s and one round, with no repeats, no real one and the same lengths [E2]. Each row gets its own random bytes [E1].
 
 1. `canon`, `zeros` and `pattern`, by characters.
 2. Per pattern, the space is `S = 9 · 10^(d−1)` if all are digits, and `26^letters · 10^digits` otherwise, or what fits under `cap`. `u` is how many different ones there are.
 3. **If `4u ≤ S`**, draw. Each round draws for those that lack one and throws away those that equal a real number, another drawn one, or pass `cap`. At least half of the draws are good, so 60 rounds are more than enough. If any is left, the run stops here, before the new database.
-4. **If `4u > S`** there aren't enough numbers, as with codes of 3 digits. The same codes are **dealt**: in a random order, each takes the next one's. They stay unique and in format, and none keeps its own. But they are codes that exist, so for these the app **can't** say that no original is left. The detail and Review say how many.
+4. **If `4u > S`** there aren't enough numbers, as with codes of 3 digits. The same codes are **dealt**: in a random order, each takes the next one's, among the ones with the same `cap`. One alone has nobody to change with, and the run stops here. They stay unique and in format, and none keeps its own. But they are codes that exist, so for these the app **can't** say that no original is left. The detail and Review say how many.
 5. Put back zeros, separators and the case of letters.
 
 An `int` of 10 digits can't pass 2,147,483,647: for a capped number as long as its cap, the first digit is drawn from 1 to the cap's first.
 
 - Any integer, `decimal`, `money` or text column can take it. In an amount the sign, the point and the count of digits stay, so the **order of magnitude stays**: a salary of 31,750 is still of five figures. Said in the detail. `float` and `real` don't take it.
-- Letters outside A–Z (`Ñ`) stay. A value with nothing to change, or with control characters, returns its column to undecided.
+- Letters outside A–Z (`Ñ`) stay. Only zeros and signs (`000`, `-`) are nobody's and stay. Another value with nothing to change, or with control characters, returns its column to undecided: `draw` ends with an error if any value has no invented one or kept its own.
 - **Check digits aren't valid** (cards, IBAN, national documents with one), nor are the year or the town inside an identity number. An application that validates them will refuse them. The person asked for the format, not the algorithm. In exchange nearly none is someone's real number.
 
 ### Rule: phone with the same format
 
-As numbers, in its own list, with two differences:
+As numbers, in its own list, with three differences:
 
-- A known country code after `+` (`502` to `507`, `1`, `52`, `34`) stays and isn't in `canon`, so `+504 9987-1204` and `9987-1204` are the same phone.
-- [D, **to be confirmed by the user**] The first digit of the rest becomes `0` (`1` if some column of the kind is numeric). An invented phone can be a stranger's, and a test application sends messages. No national number in the region starts with 0. The cost: an application that checks the first digit refuses it.
+- A known country code after `+` (`502` to `507`, `1`, `52`, `34`) stays and isn't in `canon`, so `+504 9987-1204` and `9987-1204` are the same phone. Without the `+`, `504 9987-1204` is another number.
+- The first digit of the rest becomes `0` (`1` if some column of the kind is numeric, which would lose the zero). An invented phone can be a stranger's, and a test application sends messages. No national number in the region starts with 0. The cost: an application that checks the first digit refuses it. Under 7 digits it is an extension or an emergency's, and is drawn as a number.
+- The zeros before it stay in `canon`: with them put back, an invented `0123-4567` could equal a real one.
 
 ### Rule: invented email
 
 ```sql
-SELECT w.text + N'.' + CONVERT(nvarchar(20), 1000 + c.r) + N'@correo.invalid'
+w.text + N'.' + CONVERT(nvarchar(20), 1000 + r) + N'@correo.invalid'
 ```
 
-`r` is the place in a random order, so it never repeats. `.invalid` is reserved and never resolves (RFC 2606) [K]. The word is a name without accents. In a column shorter than 32 characters the word is `u`; with less than 24 the rule isn't offered. Everything that isn't empty changes, `N/A` included.
+`r` is the place in a random order, so it never repeats. `.invalid` is reserved and never resolves (RFC 2606) [K]. The word is a name without accents, or `u` where it has no room; with less than 24 characters the rule isn't offered. One that is already in the source, which may be an anonymized copy, is drawn again. Everything that isn't empty changes, `N/A` included.
 
 ### Rule: invented name
 
-`word` has Spanish words of Honduras and Central America, written for this and checked by a person: 120 given names, 150 surnames, 30 openings and 200 words for companies.
+`word` has Spanish words of Honduras and Central America, written for this, still to be read by a person: 120 given names, 150 surnames, 30 openings and 200 words for companies. The commonest names of the region aren't among them, since with them presidents and singers come up: they are in another list, only to recognize real names.
 
 - Column kinds: whole name, given name (`Nombre` in a table that also has `Apellido`, `PrimerNombre`), surname, company. Each has its list.
-- Whole: given name and two surnames (2.7 M), with two given names when `4u > S` (324 M). Two bytes of `seed` choose each word. It is drawn in rounds like numbers, so it never equals a whole real name and never repeats.
+- Whole: given name and two surnames (2.7 M), with two given names when `4u > S` (321 M). Two bytes of `seed` choose each word. It is drawn in rounds like numbers, so it never equals a whole real name and never repeats. A company is `Comercial Ceiba y Roble` (1.2 M), with one word more when they aren't enough (238 M).
 - Given names and surnames alone repeat and coincide with others' real ones: there is no other way. Only the value's own is avoided, and they always have `how = 1`.
 - **Gender isn't guessed.** A woman may be called Óscar. Guessing would fail often and would say something about the real person.
-- Room: 34 characters for the whole form, 22 for one surname, 10 for a given name alone. Under 10 it isn't offered. `core` tests that no form of any word passes its room.
+- Room: 34 characters for the whole form (45 with two given names), 22 for one surname, 10 for a given name alone, 11 for a surname. Companies: 37 (49 with the third word), 24 for `Comercial Ceiba`, 10 for the word alone. Under that it isn't offered, and the short forms, which repeat and have `how = 1`, aren't for a unique column. `core` tests that no form of any word passes its room.
 
 ### Rule: invented address
 
-`Col. Los Almendros, 7.ª calle, 12 avenida, casa 4410`: 80 invented places, street 1 to 30, avenue 1 to 25, house 1 to 9999. In rounds, so it never equals a real one of the database. In less than 52 characters, `Col. Los Almendros, casa 4410`; in less than 30, not offered. It **doesn't keep the city**: another column may still have the real one, as the limits say.
+`Col. Los Almendros, 7.ª calle, 12 avenida, casa 4410`: 80 invented places, street 1 to 30, avenue 1 to 25, house 1 to 9999. In rounds, so it never equals a real one of the database. In less than 53 characters, `Col. Los Almendros, casa 4410`; in less than 29, not offered. It **doesn't keep the city**: another column may still have the real one, as the limits say.
 
 ### Rule: shifted date
 
-[D] The shift is **per day**, equal in all tables: a `day (original date PRIMARY KEY, shift smallint)`, with a random shift from −180 to 180, never 0.
+[D] The shift is **per day**, equal in all tables: a `day (original date PRIMARY KEY, shift smallint)`, with a random shift from −180 to 180, never 0 but for the days that stay.
 
 ```sql
 DATEADD(day, d.shift, s.[FechaNacimiento])   -- the time of the day stays
 ```
 
 - The same birth date gives the same one everywhere.
-- A past day never goes to the future: the shift changes sign. Nor out of the type: `smalldatetime` and `datetime` have their own start.
+- A past day never goes to the future: the shift changes sign. A future one may come to the past. Nor out of the type: `smalldatetime` and `datetime` have their own start.
 - Days that mean "none" stay: 1753-01-01, 1900-01-01, 9999-12-31 and the type's first and last.
 - Rejected: one shift for the whole run (one known birth date undoes all), and one per person (which columns make a person isn't known).
 - **Not kept:** the distance between two dates of a row. The detail of a column warns if its table has another one with the rule. Someone may turn 17. And it's still near: the year and the age can almost be guessed. Said in the detail.
@@ -239,7 +241,7 @@ DATEADD(day, d.shift, s.[FechaNacimiento])   -- the time of the day stays
 ### Fixed text, empty, as is
 
 - **Fixed text:** only text columns, not in a unique index by itself, no longer than the column.
-- **Vaciar:** `NULL`; `N''` or `0x` if it doesn't take `NULL`. Not offered for other `NOT NULL` types.
+- **Vaciar:** `NULL`; `N''` or `0x` if it doesn't take `NULL`. Not offered for other `NOT NULL` types, nor for a column in a unique index by itself. Nor is the shifted date: two days may meet.
 - **Dejar:** the value itself.
 
 ### The `INSERT`
@@ -293,36 +295,50 @@ SELECT COUNT_BIG(*) FROM (<projection>) AS p WHERE NOT (<definition>);
 
 Pure, in `core`, from names and a sample. `TABLESAMPLE (5000 ROWS)` with `TOP (1000)`, and the first 1,000 if that gives fewer: only the first rows would be the oldest ones, often tests. Each text is cut at 200 characters. The sample stays in memory; after classifying, only three values per column are kept to show them, until the wizard closes.
 
-**By name.** Without accents, split by `_`, case changes and digits, and without `tbl`, `col`, `str`, `txt`, `vc`, `c`, `fld`.
+**By name.** Without accents, in words (by `_`, case changes and digits). The long words count anywhere, also glued (`vcnombre`, `TELEFONOCASA`); the short ones, whole. So no prefix has to be known. The whole dictionary is `names.rs`; the first of these that matches decides:
 
-| Kind | Words | Ambiguous: only with the sample |
-| --- | --- | --- |
-| Person | nombre, apellido, titular, beneficiario, cliente, contacto, fullname, firstname, lastname, surname, holder | nom, ape, name, firma |
-| Company | razonsocial, empresa, company | proveedor |
-| Email | correo, email, mail | |
-| Phone | telefono, tel, celular, cel, movil, phone, mobile, fax, whatsapp | |
-| Number | identidad, dni, rtn, cedula, pasaporte, licencia, nit, nss, ssn, cuenta, cta, iban, tarjeta, card, placa, poliza | ced, id, ident, pan |
-| Address | direccion, domicilio, address, calle, colonia, barrio | dir, addr |
-| IP (Vaciar is proposed) | direccionip, ipaddress | ip |
-| Birth | nacimiento, birth, dob, birthday | nac |
-| Others, undecided | salario, sueldo, latitud, longitud, foto, huella, clave, password, token, diagnostico, religion | |
+| Kind | Words |
+| --- | --- |
+| Private, undecided | salario, sueldo, latitud, longitud, foto, huella, clave, password, token, diagnostico, religion, sexo… |
+| Free text, undecided | nota, observacion, comentario, mensaje, detalle… |
+| File name, undecided | archivo, adjunto, ruta, url… |
+| Email | correo, email, mail |
+| IP (Vaciar is proposed) | direccionip, ipaddress, ip |
+| Phone | telefono, tel, celular, cel, movil, phone, mobile, fax, whatsapp |
+| Number | identidad, dni, rtn, cedula, pasaporte, licencia, nit, nss, ssn, dui, rfc, ruc; cuenta, cta, iban, tarjeta, card; placa, poliza, matricula |
+| Birth | nacimiento, birth, dob, nac |
+| Address | direccion, domicilio, address, calle, colonia, barrio, dir, addr |
+| User name, undecided | usuario, username, user, login |
+| Company | razonsocial, empresa, company, proveedor, supplier, patrono |
+| Given name, surname | primernombre, firstname; apellido, surname, lastname, ape. `Nombre` is a given name if its table has a surname |
+| Person | nombre, nom, name, titular, beneficiario, cliente, contacto, arrendatario, aval, fiador, conyuge, representante, empleado, paciente, firma, customer, holder… |
 
-**By sample.** `f` is the share of non-empty values with the shape. Strong shapes: email, IP, IBAN, card (Luhn), Honduran identity or RTN. Weak ones: 8 digits as a phone, a first word from the list of names, `Col.`/`Bo.`/`Res.` or street and number.
+- [D] No word is ambiguous enough to be let go: `name` or `dir` without a sample that confirms them is asked, as `nombre`.
+- A name counts only if the type could hold it: `CorreoEnviado bit` and `SaldoCuenta decimal(18, 2)` have no signs. Nor does `CuentaId`, if it is a number and the sample has none of 7 digits: it's the key of a row.
+
+**By sample.** `f` is the share of non-empty values with the shape. Strong shapes: email, IP, IBAN (with its check), card (15 or 16 digits, Luhn), Honduran identity or RTN, also without its first zero. Weak ones: 8 digits or a `+` as a phone, a first word from the list of names or two from it, `Col.`/`Bo.`/`Res.` or street and number, and 9 to 14 digits alone.
 
 | Name | Sample | Result |
 | --- | --- | --- |
-| Yes | `f ≥ 0.8` | Proposed rule |
-| Yes | less, or fewer than 20 values | Undecided: "¿Nombre?" |
+| Yes | `f ≥ 0.8` of at least 20 values | Proposed rule |
+| Yes | less, or fewer values | Undecided: "¿Nombre?" |
+| Yes | strong for another rule, `f ≥ 0.8` | Undecided: they contradict. A `CodCliente` with identity numbers is here |
+| Yes | its rule doesn't fit in the type, or would repeat in a unique column | Undecided |
 | No | strong, `f ≥ 0.8` | Proposed rule |
-| No | strong, any value under that | Undecided: mixed |
+| No | strong, any value under that, also inside a text | Undecided: mixed |
 | No | weak, `f ≥ 0.3` | Undecided |
+| No | text, fewer than 20 values and more rows than the sample | Undecided: too few |
 | No | none | Stays as is |
 
-**Always undecided**, whatever its name: free text (`max`, over 255 declared, or a fifth of the sample with 4 words or more), XML, JSON (starts with `{` or `[`), binary, `sql_variant`, `hierarchyid`, `geography` and `geometry`, CLR types, names from "Others", and text with no value in the sample but some in the table. A column that is empty **in the whole table**, asked to the server, stays as is.
+For a person, `f` counts what could be a name, and three of each ten have to have a known name or surname: `Silla ejecutiva` could be one, and isn't.
+
+**Always undecided**, whatever its name: XML, JSON (any value starts with `{` or `[`), binary, `sql_variant`, `hierarchyid`, `geography` and `geometry`, CLR types, any type this app doesn't know, and a text or number without values in the sample. **Free text** too (`max`, over 255 declared, or a fifth of the sample with 4 words or more), but when its name and its sample agree: whole names and addresses have 4 words, and changing a whole cell leaks nothing. A column that is empty **in the whole table**, asked to the server, stays as is. What the server writes (computed, `rowversion`) isn't decided.
+
+A column without signs is asked as well if another table has one with its name whose **data** are personal, but for names as `Codigo` or `Numero`.
 
 Reviewable with thousands of columns:
 
-- Foreign keys aren't decided apart. Columns tied by them make a group (also in chains, cycles, composite keys and to themselves), with one rule, shown on the referenced one. In a group, a rule one member can't take isn't offered.
+- Foreign keys aren't decided apart. Columns tied by them make a group (also in chains, cycles, composite keys and to themselves), with one rule, shown on the referenced one. In a group, a rule one member can't take isn't offered, and what is unique in one is in all. If the referenced one has a proposal and the others don't propose another, it is the group's; otherwise any doubt is the group's.
 - A choice is offered to the others with the same name and kind, as drawn.
 - Undecided ones can be given a rule in bulk, but not confirmed in bulk without one.
 - "Quedan igual" shows texts first, then whole numbers of 7 to 14 digits, then the rest: what could be wrong is on top.
@@ -342,6 +358,8 @@ Reviewable with thousands of columns:
 4. **Phones and numbers inside a text** of several words: 8 digits or more once `-` and spaces are out. Same limit.
 
 Anything found returns the column to undecided with its count: "12 filas tienen el nombre o el correo de un cliente". The person can still leave it: false alarms exist (`San José`).
+
+[D] Asked and confirmed: it goes before creating, when deciding otherwise still costs nothing, and the check at the end is another one.
 
 The literals of modules, defaults, checks, filters and computed definitions, taken with `tokens.rs`, are compared with the lists too. Those found are listed with the module's name, not changed.
 
@@ -371,13 +389,13 @@ Words for the result: "En las 92 columnas cambiadas no se encontró ningún valo
 
 | Where | What we do | What is left |
 | --- | --- | --- |
-| Statistics, Query Store, plan cache | Statistics aren't copied. In our statements there are no real values: they are only names of columns [E11] | The plan cache keeps the structure |
+| Statistics, Query Store, plan cache | Statistics aren't copied. In our statements there are no real values: they are only names of columns. Query Store was on by default in the new one, with none of our statements [E11]. In the plan cache there was no plan of ours left to look at | The plan cache keeps the structure |
 | `tempdb` | No real value is saved there by us | Sorts, joins and spills do write some. Its pages are reused and its files made again on restart, without wiping. Said in the report |
 | The files of the temporary ones | `DROP DATABASE` deletes them | The disk's sectors aren't wiped. Nor are the server's own backups or the machine's, if one ran meanwhile |
 | Log of the new one | Never had a real value, but for the columns left as is | |
 | `msdb` | Nothing | The restore's history: names and paths, no data |
 | The `.bak` | Reminded with its path, as drawn | It still has everything |
-| Error messages | 2601, 2627, 2628, 245 and 8114 quote values [K] [E8]. The server's words are only on the screen. The app's log and the report get number, table and step | |
+| Error messages | 2627, 2628 and 245 quote values, 547 doesn't [E8]; 2601 and 8114 do too [K]. Any other is treated as if it did: the server's words are only on the screen. The app's log and the report get number, table and step | |
 | App: history, library, assistant, phones | The wizard writes nothing in them and isn't on the phones. "Abrir en el editor" sends the script, which has no data but the fixed texts; the assistant can read it, as any script | |
 | The server's audits, Extended Events, replicas | Nothing | What the server's administrator has on |
 
@@ -385,16 +403,24 @@ Words for the result: "En las 92 columnas cambiadas no se encontró ningún valo
 
 ## 5. Not losing or harming anything
 
-**Creating.** `RESTORE` **never** has `REPLACE`, and every file goes to a new name with the random suffix (`move_files`). `CREATE DATABASE` fails if the name exists (1801), or its files do (5170) [K]. Checking names before is a courtesy to the person; the protection is the server's. The app only considers its own a database whose creation it saw succeed.
+**Creating.** `RESTORE` **never** has `REPLACE`, and every file goes to a new name with the random suffix (`move_files`). That isn't enough: **without `REPLACE`, a restore overwrites an existing database in `SIMPLE` recovery when the backup is of its same family** [E4]. (In `FULL` with its log unsaved it refuses, 3159; with a backup of another family, 3154.) So the restore's own batch looks first, and refuses:
 
 ```sql
+USE [master];
+IF DB_ID(N'ventas_datos_reales_7f3a91c2') IS NOT NULL
+BEGIN
+    RAISERROR(N'There is already a database with this name: nothing was restored.', 16, 1);
+    RETURN;
+END;
 RESTORE DATABASE [ventas_datos_reales_7f3a91c2] FROM DISK = N'…'
 WITH FILE = 1, MOVE …, RESTRICTED_USER, STATS = 5;
 ```
 
+Between both somebody else could still make one, but not by chance with those 8 random digits. The new database needs nothing else: `CREATE DATABASE` fails if the name exists (1801), or its files do (5170) [K]. The app only considers its own a database whose creation it saw succeed. The Restore form gets the same check when it isn't replacing.
+
 `RESTRICTED_USER` goes in the restore itself: there is no moment when it's open. It lets in `sysadmin`, `dbcreator` **and the copy's own `db_owner` members**, who may have a login with the same SID here [K]. So the screen says "administradores y dueños de la base", not "solo administradores".
 
-**Right after**, in this order: `READ_WRITE` if it came read-only, `RECOVERY SIMPLE`, the server's compatibility level, `DISABLE TRIGGER ALL ON DATABASE` (production's triggers would fire with what we create) [E5], security policies off, the mark:
+**Right after**, in this order: `READ_WRITE` if it came read-only, `RECOVERY SIMPLE`, the server's compatibility level, `DISABLE TRIGGER ALL ON DATABASE` (production's triggers fire with what we create, and `DISABLE` itself doesn't fire them [E5]), security policies off, the mark:
 
 ```sql
 EXEC [ventas_datos_reales_7f3a91c2].sys.sp_addextendedproperty
@@ -426,8 +452,8 @@ ALTER DATABASE [ventas_datos_reales_7f3a91c2] SET SINGLE_USER WITH ROLLBACK IMME
 DROP DATABASE [ventas_datos_reales_7f3a91c2];
 ```
 
-- The random mark is the proof. Name and date are a second one. `database_guid` and the recovery fork were rejected: they come from the backup, or change for reasons of their own, and prove nothing that the mark doesn't [E4].
-- A snapshot can't have a mark. Its proof: `source_database_id` is the source's, plus name and date. Dropping it never touches the source [K].
+- The random mark is the proof. Name and date are a second one. `database_guid` and the recovery fork were rejected: they come from the backup, or change for reasons of their own, and prove nothing that the mark doesn't. A wrong mark was refused, and so was a copy that had been restored over [E4].
+- A snapshot can't have a mark, nor `RESTRICTED_USER` (5093) [E14]: whoever can read the source can read it, which is no more than before. Its proof: `source_database_id` is the source's, plus name and date. Dropping it never touches the source [K].
 - Without proof (left `RESTORING`, without mark, or from another computer) the app **doesn't drop by itself**: it shows name, date and size, and asks to type the name, as Restore does.
 - After it, `DB_ID` must be `NULL`. If not, the end isn't "Lista": "la copia con los datos reales sigue en el servidor", in red, with **Borrar**.
 - It is dropped online: dropping an offline database leaves its files [K].
@@ -437,8 +463,10 @@ DROP DATABASE [ventas_datos_reales_7f3a91c2];
 | Before | Needed |
 | --- | --- |
 | Restoring | Sum of `Size` in `FILELISTONLY`, logs included. The server checks it too (3257) [K] |
-| Preparing | Twice the text of the distinct values, as estimated from the sample |
+| Preparing | 2 KB per distinct value of each kind, as estimated from the sample, its log included. Measured with 200,000 identities: some 400 MB [E2] |
 | Creating | Used pages of the copied tables + 1.2 × the largest index + 10% |
+
+What the lists' 2 KB are made of wasn't measured: by their types the two rows are under 400 bytes, and the rest is likely the log of each step and pages split when the rows grow. What is cheap is done: every statement is its own transaction, so the log is reused between them, and the 64 random bytes aren't written before the round that uses them. Packing them more isn't worth it until `real_anonymize` measures which part is which.
 
 If the volume can't be read (permission, or no database there yet), it says so and lets it go on. During the filling, under 5% or 2 GB free, it stops before the next table.
 
@@ -459,18 +487,22 @@ Rejected: a SQL Agent job that drops it later. It's something installed, Express
 
 **Production.** The mark of the connection asks for the box as drawn. For a live database in production it adds that the snapshot makes each page's first change slower while it exists.
 
-**A live source** is read from a database snapshot: all tables at the same moment, without version store or locks, and nothing is written in the source. Every edition has it from 2016 SP1, before that Enterprise [K] [E14]. If the server refuses (edition, memory-optimized filegroup), it says to use a `.bak` instead. Rejected: `SNAPSHOT` isolation (one transaction of hours, and it has to be on in the source), reading table by table without it (customers and invoices of different moments), and taking a backup by ourselves (another file with real data). If a security policy filters rows in the source, it refuses: rows would be missing. In a restored copy it turns it off.
+**A live source** is read from a database snapshot: all tables at the same moment, without version store or locks, and nothing is written in the source. It keeps the old values while the source changes, which stays `ONLINE` [E14]. Every edition has it from 2016 SP1, before that Enterprise [K]. If the server refuses (edition, memory-optimized filegroup), it says to use a `.bak` instead. Rejected: `SNAPSHOT` isolation (one transaction of hours, and it has to be on in the source), reading table by table without it (customers and invoices of different moments), and taking a backup by ourselves (another file with real data). If a security policy filters rows in the source, it refuses: rows would be missing. In a restored copy it turns it off.
 
-**Permissions.** `dbcreator` should be enough to restore, create and drop, the login being the owner of both [E9]. `sysadmin` isn't asked for. `VIEW SERVER STATE` only adds progress and space.
+**Permissions.** Experiment 9 wasn't allowed: it needed a login of its own. So it **isn't known** whether a `dbcreator` that isn't `sysadmin` can enter the database it restored, mark it, change its options and drop it. By documentation yes, being its owner, but the owner inside comes from the backup. The app doesn't assume it, nor asks for `sysadmin` beforehand. It asks the server:
+
+- Before restoring, `HAS_PERMS_BY_NAME(NULL, NULL, 'CREATE ANY DATABASE')`. If it isn't 1, it says so and doesn't start.
+- Right after, with the local record already written, before reading any column: that it can enter (`HAS_DBACCESS`) and is `db_owner` there (`IS_MEMBER`), and then it marks it and reads the mark back. If anything fails, it says what the server said and that the copy is there; without a mark it isn't dropped by itself, so it offers **Borrar** with its name typed. `RESTORE` leaves the login as the owner in `sys.databases`, which is what `DROP` asks for [K].
+- `VIEW SERVER STATE` only adds the space and the restore's progress. Without it, they aren't shown.
 
 ---
 
 ## 6. Size, time, progress
 
-- One transaction per table. With `SIMPLE`, `TABLOCK` and an empty table it is minimally logged; documented for heaps, and from practice for an empty clustered index [E6]. In batches the second would already be fully logged, and there would be half tables to understand. The price: cancelling a large table takes as long as undoing it.
+- One transaction per table. With `SIMPLE`, `TABLOCK` and an empty table it is minimally logged; documented for heaps; into an empty clustered index, 5,000 rows wrote 8.6 KB of log, 69 KB without `TABLOCK` [E6]. In batches the second would already be fully logged, and there would be half tables to understand. The price: cancelling a large table takes as long as undoing it.
 - The log of the new one grows with its largest index, not with the whole.
-- Two connections: one works, the other asks. Progress of the restore as today (`progress_query`). Of a table, its rows or pages so far in `sys.dm_db_partition_stats` [E7]; if it doesn't say, only the finished tables and the time. Remaining time appears after 5% of the rows, from the real speed.
-- Tables go from smallest to largest, so an error of structure shows early. Columns with the longest lists decide the cost: about 1 KB per distinct value, at most.
+- Two connections: one works, the other asks. Progress of the restore as today (`progress_query`). Of the filling, **only the finished tables**, the name of the one in course and the time: asking for its rows so far waits until it ends (1222) [E7]. Remaining time appears after tables with 5% of the rows are done, from the real speed.
+- Tables go from smallest to largest, so an error of structure shows early. Columns with the longest lists decide the cost: 200,000 distinct values, 24 s.
 - Not measured: the test server only takes databases of 8 MB. Expected: up to 50 GB and 50 million rows within an hour or two. Above 100 GB, or 20 million distinct values in a kind, it warns and lets it go on. The first real use is the real measure.
 - A statement isn't limited in time. The driver gives up after 10,000 statements without an answer in a batch: the rounds are a few hundred [K].
 
@@ -478,7 +510,7 @@ Rejected: a SQL Agent job that drops it later. It's something installed, Express
 
 ## What the screens have to change
 
-The drawing was approved; these differences come from the above and need the person's yes.
+The drawing was approved; these differences come from the above. The person said yes to the first and to phones with 0; the others are to be shown with the screens.
 
 1. **The search of originals in what stays as is goes before Review**, with its progress. In the drawing it was at the end, with **Vaciar la columna** there. By then the new database has those values in its files and log, and an `UPDATE` doesn't take them out (section 1). In "Listo" there is no longer anything to review.
 2. The script says "tabla de equivalencias", not "la clave": there is no key and no `[anon]` functions. In "Falló a medias", the reason to start from the first table changes too: a half-filled database can't be proved right.
@@ -497,13 +529,13 @@ What it must always say: the three limits already drawn (people recognized by am
 
 ## 7. Building it
 
-Each is a commit with its tests. Nothing of 5 onward without the experiments answered.
+Each is a commit with its tests. 2 and 3 are done.
 
 1. **`table_script`, `dump`:** clustered apart, other keys and indexes after, the data step. Tests: today's scripts don't change; the order with a foreign key cycle; each thing of section 1's table is listed.
 2. **`anonymize/classify`:** names, shapes, thresholds, groups by foreign key. Tests: a case per row of the tables of section 3; abbreviations; chains, cycles, composites; always undecided.
-3. **`anonymize/words`, `anonymize/rules`:** lists and the SQL of each kind. Tests: no form passes its room; no repeated words; which rule each type takes, with unique and `NOT NULL`.
+3. **`anonymize/words`, `anonymize/rules`:** lists and the SQL of each kind. Tests: no form passes its room; no repeated words nor well-known people; which rule each type takes, with unique and `NOT NULL`.
 4. **`anonymize/script`:** lists, projection, checks before, filling, check after. Tests: it refuses with an undecided column; every column appears; none has the real value as its alternative; names with `]` and `'`; 2012's syntax only (no `STRING_AGG`, `TRANSLATE`, `SESSION_CONTEXT`, `DROP … IF EXISTS`).
-5. **`anonymize/run`:** the steps as a machine like `Dump`, the local record, mark, proof and `DROP`, cleaning after each cut. Tests: each cut gives its steps; without proof there is no `DROP`; `REPLACE` is never there.
+5. **`anonymize/run`:** the steps as a machine like `Dump`, the local record, mark, proof and `DROP`, cleaning after each cut. Tests: each cut gives its steps; without proof there is no `DROP`; `REPLACE` is never there and `DB_ID` is always asked first.
 6. **Real server, `real_anonymize` (`--ignored`), before the screens:** a database of 8 MB with a mark in every text column and a table of each kind. It runs all, backs up the result without compression and looks for the marks **in the bytes of the `.bak`** in both encodings, as experiment 10. It also cuts the run at each step and looks at what is left. An independent reviewer runs it.
 7. **Screens 1 and 2**, with the restore and the sample.
 8. **Screens 3 to 5**, with failure, cancel, report.
@@ -515,383 +547,46 @@ Each is a commit with its tests. Nothing of 5 onward without the experiments ans
 
 ## Experiments
 
-On SQL Server 2022, with databases of 8 MB. `<DATA>` and `<BACKUP>` are the server's folders with their final separator:
+Done on SQL Server 2022, with databases of 8 MB and invented data, removed afterwards. All but 9.
+
+| | Asked | Seen |
+| --- | --- | --- |
+| 1 | Is `CRYPT_GEN_RANDOM` different in each row of an `UPDATE`? | 20,000 of 20,000 |
+| 2 | The whole rule of numbers: `0801-1985-…`, with and without dashes or zeros, `001` and `1`, letters in both cases, signs, 40 digits | As expected. 200,000 different identities: 24 s, one round, none repeated, real or of another length. The lists took some 400 MB |
+| 3 | Does `BIN2` ignore spaces at the end? Are blanks empty? `'001' = 1`? Does an `INSERT` cut? | Yes, yes, yes. It fails (2628) instead of cutting |
+| 4 | What identifies a restored copy, and what protects an existing one | The mark does. A restore without `REPLACE` **overwrote** one in `SIMPLE` of the same family; 3159 in `FULL` with its log unsaved; 3154 from another family. One left `RESTORING` is dropped, files included |
+| 5 | Do the triggers of the restored one fire? | Yes, until `DISABLE TRIGGER ALL ON DATABASE`, which doesn't fire them |
+| 6 | Log of filling 5,000 rows | 8.6 KB with `TABLOCK`, 69 KB without |
+| 7 | Rows so far of an `INSERT` in course, from outside | It waits (1222) |
+| 8 | Which errors quote values? | 2628, 245, 2627. Not 547 |
+| 9 | What a `dbcreator` can do | **Not done**: no login allowed. See Permissions |
+| 10 | Is a real name left in the bytes? | Changed in place, yes, in its backup. In the new database, no: backup, `.mdf` and `.ldf` |
+| 11 | In the plan cache or Query Store? | No plan of ours was left to look at. Query Store on by default, none of our statements |
+| 12 | Names in a text by pairs of words; a check run over the projection | Found the two rows it had to, and counted 4,997 broken |
+| 13 | Identity, `rowversion`, computed, temporal | Kept or made again as section 1 says; the next identity follows |
+| 14 | Reading from a snapshot while the source changes | The old values; the source stays `ONLINE`. It refuses `RESTRICTED_USER` (5093) |
+
+That server's default backup folder didn't exist (OS error 3): a form that suggests it has to survive that.
+
+### What `real_anonymize` uses again
+
+`<DATA>` and `<BACKUP>` are the server's folders with their final separator. Names start with `osdy_e_`; if one exists, it stops.
+
+Looking for a mark in the bytes (10), of a backup without compression:
 
 ```sql
-SELECT SERVERPROPERTY('InstanceDefaultDataPath'), SERVERPROPERTY('InstanceDefaultBackupPath');
-```
-
-Every name starts with `osdy_e_`. If one already exists, stop: the script must not be changed to replace it. Run them in order; each says what is expected.
-
-### Setup
-
-```sql
-CREATE DATABASE osdy_e_src;
-GO
-ALTER DATABASE osdy_e_src SET RECOVERY SIMPLE;
-GO
-USE osdy_e_src;
-GO
-CREATE SCHEMA osdy_anon;
-GO
-CREATE TABLE osdy_anon.n (i int NOT NULL PRIMARY KEY);
-INSERT osdy_anon.n SELECT TOP (400) ROW_NUMBER() OVER (ORDER BY (SELECT 1)) FROM sys.all_columns;
-CREATE TABLE dbo.Clientes (
-    Id int IDENTITY(1, 1) NOT NULL CONSTRAINT PK_Clientes PRIMARY KEY,
-    RTN varchar(20) NOT NULL CONSTRAINT UQ_RTN UNIQUE,
-    Nombre nvarchar(120) NOT NULL, Notas nvarchar(200) NULL,
-    Version rowversion, Clave AS (UPPER(RTN)) PERSISTED);
-INSERT dbo.Clientes (RTN, Nombre, Notas)
-SELECT TOP (5000) '0801-1985-' + RIGHT('0000' + CONVERT(varchar(5), ROW_NUMBER() OVER (ORDER BY (SELECT 1))), 5),
-       N'OSDYMARCA Mejía', N'Llamar a OSDYMARCA'
-FROM sys.all_columns AS a CROSS JOIN sys.all_columns AS b;
-```
-
-### 1. Is the random value different in each row?
-
-```sql
-USE osdy_e_src;
-SELECT TOP (20000) CONVERT(varbinary(64), NULL) AS seed INTO dbo.e1
-FROM sys.all_columns AS a CROSS JOIN sys.all_columns AS b;
-UPDATE dbo.e1 SET seed = CRYPT_GEN_RANDOM(64);
-SELECT COUNT(*) AS rows_, COUNT(DISTINCT seed) AS seeds FROM dbo.e1;
-DROP TABLE dbo.e1;
-```
-
-Expected: 20000 and 20000.
-
-### 2. Numbers with the same format, whole
-
-```sql
-USE osdy_e_src;
-GO
-CREATE TABLE osdy_anon.number (
-    original nvarchar(400) COLLATE Latin1_General_100_BIN2 NOT NULL PRIMARY KEY,
-    canon varchar(64) COLLATE Latin1_General_100_BIN2 NULL, zeros int NULL, how tinyint NULL,
-    fresh nvarchar(400) COLLATE Latin1_General_100_BIN2 NULL);
-CREATE TABLE osdy_anon.number_canon (
-    canon varchar(64) COLLATE Latin1_General_100_BIN2 NOT NULL PRIMARY KEY,
-    pattern varchar(64) COLLATE Latin1_General_100_BIN2 NULL, seed binary(64) NULL,
-    round int NULL, how tinyint NOT NULL DEFAULT 0,
-    fresh varchar(64) COLLATE Latin1_General_100_BIN2 NULL);
-GO
-SET STATISTICS TIME ON;
-INSERT osdy_anon.number (original)
-SELECT DISTINCT CONVERT(nvarchar(400), RTN) COLLATE Latin1_General_100_BIN2 FROM dbo.Clientes
-UNION SELECT v FROM (VALUES (N'0801-1985-99999'), (N'0801198599999'), (N'801198599999'), (N'001'), (N'1'),
-    (N'000'), (N'HAB 4821'), (N'hab4821'), (N'a&b<9 7>'), (N'Ñ-12345'), (N'-31750.00'),
-    (N'1234567890123456789012345678901234567890')) AS x (v);
-INSERT osdy_anon.number (original) VALUES (N'2'), (N'3'), (N'4');
-
-UPDATE m SET canon = UPPER(COALESCE(x.text, N''))
-FROM osdy_anon.number AS m
-CROSS APPLY (SELECT SUBSTRING(m.original, n.i, 1) AS [text()] FROM osdy_anon.n AS n
-             WHERE n.i <= LEN(m.original) AND SUBSTRING(m.original, n.i, 1) LIKE N'[0-9A-Za-z]'
-             ORDER BY n.i FOR XML PATH('')) AS x (text);
-UPDATE osdy_anon.number SET zeros =
-    CASE WHEN canon LIKE '%[^0-9]%' THEN 0 ELSE PATINDEX('%[^0]%', canon + 'x') - 1 END;
-UPDATE osdy_anon.number SET canon = SUBSTRING(canon, zeros + 1, 64);
-UPDATE osdy_anon.number SET how = 2, fresh = original WHERE canon = '';
-
-INSERT osdy_anon.number_canon (canon, pattern, seed)
-SELECT d.canon, x.text, CRYPT_GEN_RANDOM(64)
-FROM (SELECT DISTINCT canon FROM osdy_anon.number WHERE canon <> '') AS d
-CROSS APPLY (SELECT CASE WHEN SUBSTRING(d.canon, n.i, 1) LIKE '[0-9]' THEN '9' ELSE 'A' END AS [text()]
-             FROM osdy_anon.n AS n WHERE n.i <= LEN(d.canon) ORDER BY n.i FOR XML PATH('')) AS x (text);
-
-WITH k AS (SELECT pattern, COUNT_BIG(*) AS used, LEN(pattern) AS size,
-                  LEN(pattern) - LEN(REPLACE(pattern, 'A', '')) AS letters
-           FROM osdy_anon.number_canon GROUP BY pattern)
-UPDATE c SET how = 1
-FROM osdy_anon.number_canon AS c JOIN k ON k.pattern = c.pattern
-WHERE 4.0 * k.used > CASE WHEN k.letters = 0 THEN 9 * POWER(CONVERT(float, 10), k.size - 1)
-    ELSE POWER(CONVERT(float, 26), k.letters) * POWER(CONVERT(float, 10), k.size - k.letters) END;
-
-DECLARE @round int = 0;
-WHILE @round < 60 AND EXISTS (SELECT 1 FROM osdy_anon.number_canon WHERE how = 0 AND fresh IS NULL)
-BEGIN
-    SET @round += 1;
-    UPDATE osdy_anon.number_canon SET seed = CRYPT_GEN_RANDOM(64), round = @round
-    WHERE how = 0 AND fresh IS NULL;
-    UPDATE c SET fresh = x.text
-    FROM osdy_anon.number_canon AS c
-    CROSS APPLY (SELECT CASE
-            WHEN SUBSTRING(c.pattern, n.i, 1) = 'A' THEN CHAR(65 + CONVERT(int, SUBSTRING(c.seed, n.i, 1)) % 26)
-            WHEN n.i = 1 AND c.pattern NOT LIKE '%A%' THEN CHAR(49 + CONVERT(int, SUBSTRING(c.seed, n.i, 1)) % 9)
-            ELSE CHAR(48 + CONVERT(int, SUBSTRING(c.seed, n.i, 1)) % 10) END AS [text()]
-        FROM osdy_anon.n AS n WHERE n.i <= LEN(c.pattern) ORDER BY n.i FOR XML PATH('')) AS x (text)
-    WHERE c.how = 0 AND c.round = @round;
-    UPDATE c SET fresh = NULL
-    FROM osdy_anon.number_canon AS c
-    WHERE c.how = 0 AND c.round = @round
-      AND (EXISTS (SELECT 1 FROM osdy_anon.number_canon AS r WHERE r.canon = c.fresh)
-        OR EXISTS (SELECT 1 FROM osdy_anon.number_canon AS o WHERE o.how = 0 AND o.fresh = c.fresh
-                   AND (o.round < c.round OR (o.round = c.round AND o.canon < c.canon))));
-END;
-SELECT @round AS rounds;
-
-WITH o AS (SELECT canon, pattern, ROW_NUMBER() OVER (PARTITION BY pattern ORDER BY seed, canon) AS r,
-                  COUNT(*) OVER (PARTITION BY pattern) AS u
-           FROM osdy_anon.number_canon WHERE how = 1)
-UPDATE c SET fresh = b.canon
-FROM osdy_anon.number_canon AS c JOIN o AS a ON a.canon = c.canon
-JOIN o AS b ON b.pattern = a.pattern AND b.r = a.r % a.u + 1;
-
-UPDATE m SET how = c.how, fresh = x.v.value('.', 'nvarchar(400)')
-FROM osdy_anon.number AS m JOIN osdy_anon.number_canon AS c ON c.canon = m.canon
-CROSS APPLY (SELECT CASE
-        WHEN q.ch NOT LIKE N'[0-9A-Za-z]' THEN q.ch
-        WHEN q.k <= m.zeros THEN N'0'
-        WHEN q.ch LIKE N'[a-z]' THEN LOWER(SUBSTRING(c.fresh, q.k - m.zeros, 1))
-        ELSE SUBSTRING(c.fresh, q.k - m.zeros, 1) END AS [text()]
-    FROM (SELECT n.i, SUBSTRING(m.original, n.i, 1) AS ch,
-                 SUM(CASE WHEN SUBSTRING(m.original, n.i, 1) LIKE N'[0-9A-Za-z]' THEN 1 ELSE 0 END)
-                     OVER (ORDER BY n.i ROWS UNBOUNDED PRECEDING) AS k
-          FROM osdy_anon.n AS n WHERE n.i <= LEN(m.original)) AS q
-    ORDER BY q.i FOR XML PATH(''), TYPE) AS x (v);
-SET STATISTICS TIME OFF;
-
-SELECT original, fresh, canon, zeros, how FROM osdy_anon.number WHERE original NOT LIKE N'0801-1985-0%';
-SELECT COUNT(*) AS all_, COUNT(fresh) AS with_fresh, COUNT(DISTINCT fresh) AS different,
-       SUM(CASE WHEN LEN(fresh) <> LEN(original) THEN 1 ELSE 0 END) AS other_length,
-       SUM(CASE WHEN fresh = original AND how <> 2 THEN 1 ELSE 0 END) AS the_same,
-       SUM(CASE WHEN how = 0 AND EXISTS (SELECT 1 FROM osdy_anon.number AS r WHERE r.original = m.fresh)
-           THEN 1 ELSE 0 END) AS real_ones
-FROM osdy_anon.number AS m;
-```
-
-Expected: the first three rows with the same digits (zero and dashes apart); `001` ends in the digit of `1`; `1` to `4` are dealt (`how` 1); `HAB 4821` and `hab4821` with the same letters and digits, each in its form; `a&b<9 7>` with its signs and space; `000` the same. In the totals, the first three equal and the last three 0. Note the times and the rounds: they are the only measure of cost we'll have.
-
-### 3. Same value: spaces, zeros, conversions
-
-```sql
-USE osdy_e_src;
-SELECT CASE WHEN N'a' COLLATE Latin1_General_100_BIN2 = N'a  ' THEN 1 ELSE 0 END AS pads,
-       CASE WHEN N'   ' = N'' THEN 1 ELSE 0 END AS blank_is_empty,
-       CASE WHEN '001' = 1 THEN 1 ELSE 0 END AS zeros_equal,
-       (SELECT COUNT(*) FROM (SELECT DISTINCT v COLLATE Latin1_General_100_BIN2 AS v
-            FROM (VALUES (N'a'), (N'a '), (N'A')) AS x (v)) AS d) AS different,
-       COLLATIONPROPERTY('Modern_Spanish_CI_AS', 'ComparisonStyle') AS ci_as,
-       COLLATIONPROPERTY('Modern_Spanish_CS_AS', 'ComparisonStyle') AS cs_as;
-CREATE TABLE dbo.e3 (a int NULL, b money NULL, c decimal(12, 2) NULL, d varchar(5) NULL);
-INSERT dbo.e3 (a, b, c) SELECT CONVERT(int, v), CONVERT(money, v), CONVERT(decimal(12, 2), v) FROM (SELECT N'7412' AS v) AS x;
-INSERT dbo.e3 (d) SELECT v FROM (SELECT CONVERT(nvarchar(400), N'123456') AS v) AS x;
-SELECT * FROM dbo.e3;
-DROP TABLE dbo.e3;
-```
-
-Expected: 1, 1, 1, 2; `ci_as` with the bit 1 and `cs_as` without it; the second `INSERT` **fails** (2628) instead of cutting.
-
-### 4. What identifies a restored copy
-
-```sql
-BACKUP DATABASE osdy_e_src TO DISK = N'<BACKUP>osdy_e_src.bak' WITH COPY_ONLY, NO_COMPRESSION, INIT;
-GO
-RESTORE DATABASE osdy_e_tmp FROM DISK = N'<BACKUP>osdy_e_src.bak'
-WITH MOVE N'osdy_e_src' TO N'<DATA>osdy_e_tmp.mdf', MOVE N'osdy_e_src_log' TO N'<DATA>osdy_e_tmp_log.ldf',
-     RESTRICTED_USER;
-GO
-EXEC osdy_e_tmp.sys.sp_addextendedproperty @name = N'osdy.anonymize', @value = N'run-1';
-SELECT d.name, d.database_id, CONVERT(nvarchar(30), d.create_date, 126) AS created, d.user_access_desc,
-       d.is_broker_enabled, d.is_trustworthy_on, SUSER_SNAME(d.owner_sid) AS owner_, r.database_guid, r.recovery_fork_guid, r.family_guid
-FROM sys.databases AS d JOIN sys.database_recovery_status AS r ON r.database_id = d.database_id
-WHERE d.name LIKE N'osdy[_]e[_]%';
-GO
-RESTORE DATABASE osdy_e_tmp FROM DISK = N'<BACKUP>osdy_e_src.bak'
-WITH MOVE N'osdy_e_src' TO N'<DATA>osdy_e_tmp.mdf', MOVE N'osdy_e_src_log' TO N'<DATA>osdy_e_tmp_log.ldf';
-GO
-CREATE DATABASE osdy_e_tmp;
-```
-
-Expected: the copy's `create_date` is the restore's, not the source's; `RESTRICTED_USER`, broker and trustworthy off; the last two fail without touching it. Then run section 5's `DROP` batch with this name **and a wrong `run`**: it must refuse, and the database must go on there.
-
-Left halfway:
-
-```sql
-RESTORE DATABASE osdy_e_half FROM DISK = N'<BACKUP>osdy_e_src.bak'
-WITH MOVE N'osdy_e_src' TO N'<DATA>osdy_e_half.mdf', MOVE N'osdy_e_src_log' TO N'<DATA>osdy_e_half_log.ldf', NORECOVERY;
-SELECT name, state_desc, create_date, DATABASEPROPERTYEX(name, 'Status') AS status_ FROM sys.databases WHERE name = N'osdy_e_half';
-DROP DATABASE osdy_e_half;
-SELECT DB_ID(N'osdy_e_half') AS gone;
-```
-
-Expected: `RESTORING`, and `DROP` works on it. Look at whether both files are gone.
-
-### 5. Triggers of the restored database
-
-```sql
-USE osdy_e_tmp;
-GO
-CREATE TRIGGER e5 ON DATABASE FOR DDL_DATABASE_LEVEL_EVENTS AS
-BEGIN RAISERROR(N'fired', 16, 1); ROLLBACK; END;
-GO
-CREATE SCHEMA e5a;
-GO
-DISABLE TRIGGER ALL ON DATABASE;
-GO
-CREATE SCHEMA e5b;
-GO
-EXEC sys.sp_addextendedproperty @name = N'e5', @value = N'x';
-SELECT name FROM sys.schemas WHERE name LIKE N'e5%';
-```
-
-Expected: the first `CREATE SCHEMA` fails; `DISABLE` doesn't fire it, and the rest works: only `e5b`.
-
-### 6. How much log the filling writes
-
-```sql
-CREATE DATABASE osdy_e_new;
-GO
-ALTER DATABASE osdy_e_new SET RECOVERY SIMPLE;
-GO
-USE osdy_e_tmp;
-GO
-CREATE TABLE osdy_e_new.dbo.ConTab (Id int NOT NULL PRIMARY KEY CLUSTERED, RTN varchar(20) NOT NULL, Nombre nvarchar(120) NOT NULL);
-CREATE TABLE osdy_e_new.dbo.SinTab (Id int NOT NULL PRIMARY KEY CLUSTERED, RTN varchar(20) NOT NULL, Nombre nvarchar(120) NOT NULL);
-GO
-BEGIN TRAN;
-INSERT INTO osdy_e_new.dbo.ConTab WITH (TABLOCK) (Id, RTN, Nombre)
-SELECT s.Id, m.fresh, N'Marta Solís Paz' FROM dbo.Clientes AS s
-LEFT JOIN osdy_anon.number AS m ON m.original = CONVERT(nvarchar(400), s.RTN) COLLATE Latin1_General_100_BIN2;
-SELECT DB_NAME(database_id) AS db, database_transaction_log_record_count AS records, database_transaction_log_bytes_used AS bytes
-FROM sys.dm_tran_database_transactions
-WHERE transaction_id = (SELECT transaction_id FROM sys.dm_tran_current_transaction);
-COMMIT;
-GO
-BEGIN TRAN;
-INSERT INTO osdy_e_new.dbo.SinTab (Id, RTN, Nombre)
-SELECT s.Id, m.fresh, N'Marta Solís Paz' FROM dbo.Clientes AS s
-LEFT JOIN osdy_anon.number AS m ON m.original = CONVERT(nvarchar(400), s.RTN) COLLATE Latin1_General_100_BIN2;
-SELECT DB_NAME(database_id) AS db, database_transaction_log_record_count AS records, database_transaction_log_bytes_used AS bytes
-FROM sys.dm_tran_database_transactions
-WHERE transaction_id = (SELECT transaction_id FROM sys.dm_tran_current_transaction);
-COMMIT;
-```
-
-Experiment 2 must have run before the backup of 4, so that the copy has the lists. Expected: with `TABLOCK`, several times less. If they are alike, the space for the log has to count the largest table whole.
-
-### 7. Progress of an `INSERT` in course, seen from outside
-
-Session A:
-
-```sql
-USE osdy_e_tmp;
-CREATE TABLE osdy_e_new.dbo.Lenta (Id int NOT NULL PRIMARY KEY CLUSTERED, Nombre nvarchar(120) NOT NULL);
-BEGIN TRAN;
-INSERT INTO osdy_e_new.dbo.Lenta WITH (TABLOCK) (Id, Nombre) SELECT Id, N'x' FROM dbo.Clientes;
--- Don't close it yet.
-```
-
-Session B:
-
-```sql
-SET LOCK_TIMEOUT 3000;
-SELECT p.row_count, p.used_page_count FROM osdy_e_new.sys.dm_db_partition_stats AS p
-JOIN osdy_e_new.sys.tables AS t ON t.object_id = p.object_id WHERE t.name = N'Lenta';
-```
-
-Then `COMMIT; DROP TABLE osdy_e_new.dbo.Lenta;` in A. Expected: B answers without waiting, with rows or at least pages. If it waits (1222) or says 0, only finished tables are shown.
-
-### 8. Which errors quote values
-
-```sql
-USE osdy_e_tmp;
-CREATE TABLE dbo.e8 (a varchar(5) NULL, b int NULL, c int NULL CONSTRAINT ck_e8 CHECK (c > 0), d varchar(20) NULL CONSTRAINT uq_e8 UNIQUE);
-GO
-INSERT dbo.e8 (a) SELECT Nombre FROM dbo.Clientes WHERE Id = 1;
-GO
-INSERT dbo.e8 (b) SELECT Nombre FROM dbo.Clientes WHERE Id = 1;
-GO
-INSERT dbo.e8 (c) VALUES (-5);
-GO
-INSERT dbo.e8 (d) SELECT 'OSDYMARCA' UNION ALL SELECT 'OSDYMARCA';
-GO
-DROP TABLE dbo.e8;
-```
-
-Expected: 2628, 245 and 2627 with the value in the message, 547 without it. Any other number that quotes one goes to the list.
-
-### 9. Permissions of a `dbcreator`
-
-With a login made for this, whose password isn't written here, and removed afterwards (`DROP LOGIN osdy_e_login`):
-
-```sql
-CREATE LOGIN osdy_e_login WITH PASSWORD = N'<password>';
-ALTER SERVER ROLE dbcreator ADD MEMBER osdy_e_login;
-```
-
-Connected as `osdy_e_login`:
-
-```sql
-RESTORE DATABASE osdy_e_perm FROM DISK = N'<BACKUP>osdy_e_src.bak'
-WITH MOVE N'osdy_e_src' TO N'<DATA>osdy_e_perm.mdf', MOVE N'osdy_e_src_log' TO N'<DATA>osdy_e_perm_log.ldf', RESTRICTED_USER;
-GO
-USE osdy_e_perm;
-SELECT USER_NAME() AS me, IS_MEMBER(N'db_owner') AS is_owner, (SELECT COUNT(*) FROM dbo.Clientes) AS rows_;
-EXEC sys.sp_addextendedproperty @name = N'osdy.anonymize', @value = N'run-9';
-ALTER DATABASE osdy_e_perm SET RECOVERY SIMPLE;
-GO
-USE master;
-SELECT * FROM sys.dm_os_volume_stats(DB_ID(N'osdy_e_perm'), 1);
-DROP DATABASE osdy_e_perm;
-```
-
-Expected: `dbo`, 1, 5000, and everything works but the volumes (it asks for `VIEW SERVER STATE`). If it can't enter the restored one, the screen has to ask for `sysadmin`.
-
-### 10. What a change in place leaves, and what a new database doesn't
-
-```sql
-USE osdy_e_tmp;
-UPDATE dbo.Clientes SET Nombre = N'x', Notas = NULL;
-CHECKPOINT;
-BACKUP DATABASE osdy_e_tmp TO DISK = N'<BACKUP>osdy_e_tmp.bak' WITH COPY_ONLY, NO_COMPRESSION, INIT;
 BACKUP DATABASE osdy_e_new TO DISK = N'<BACKUP>osdy_e_new.bak' WITH COPY_ONLY, NO_COMPRESSION, INIT;
-GO
-SELECT 'in place' AS which, CHARINDEX(CONVERT(varbinary(40), N'OSDYMARCA'), b.BulkColumn) AS utf16,
-       CHARINDEX(CONVERT(varbinary(40), 'OSDYMARCA'), b.BulkColumn) AS ascii_, DATALENGTH(b.BulkColumn) AS bytes
-FROM OPENROWSET(BULK N'<BACKUP>osdy_e_tmp.bak', SINGLE_BLOB) AS b
-UNION ALL
-SELECT 'new', CHARINDEX(CONVERT(varbinary(40), N'OSDYMARCA'), b.BulkColumn),
-       CHARINDEX(CONVERT(varbinary(40), 'OSDYMARCA'), b.BulkColumn), DATALENGTH(b.BulkColumn)
+SELECT CHARINDEX(CONVERT(varbinary(40), N'OSDYMARCA'), b.BulkColumn) AS utf16,
+       CHARINDEX(CONVERT(varbinary(40), 'OSDYMARCA'), b.BulkColumn) AS ascii_
 FROM OPENROWSET(BULK N'<BACKUP>osdy_e_new.bak', SINGLE_BLOB) AS b;
 ```
 
-Expected: in place, a place above 0 though no row has it; in the new one, 0 and 0. This is the proof behind the whole design, and how `real_anonymize` looks for leaks. Then the same on the new one's own files, offline:
+The same over the `.mdf` and the `.ldf`, with the database `OFFLINE`.
+
+Names inside a text (12), with `real_names (v)` and the texts of `dbo.e12 (Id, Titulo)`:
 
 ```sql
-USE master;
-ALTER DATABASE osdy_e_new SET OFFLINE WITH ROLLBACK IMMEDIATE;
-SELECT CHARINDEX(CONVERT(varbinary(40), N'OSDYMARCA'), b.BulkColumn) AS data_ FROM OPENROWSET(BULK N'<DATA>osdy_e_new.mdf', SINGLE_BLOB) AS b;
-SELECT CHARINDEX(CONVERT(varbinary(40), N'OSDYMARCA'), b.BulkColumn) AS log_ FROM OPENROWSET(BULK N'<DATA>osdy_e_new_log.ldf', SINGLE_BLOB) AS b;
-ALTER DATABASE osdy_e_new SET ONLINE;
-```
-
-Expected: 0 and 0. The names of the files may be others, or the service may not be allowed: note it.
-
-### 11. Plan cache and Query Store
-
-```sql
-SELECT COUNT(*) AS plans, SUM(CASE WHEN CONVERT(nvarchar(max), p.query_plan) LIKE N'%OSDYMARCA%' OR t.text LIKE N'%OSDYMARCA%' THEN 1 ELSE 0 END) AS with_real
-FROM sys.dm_exec_cached_plans AS c
-CROSS APPLY sys.dm_exec_sql_text(c.plan_handle) AS t
-CROSS APPLY sys.dm_exec_query_plan(c.plan_handle) AS p
-WHERE t.text LIKE N'%osdy[_]e[_]new.dbo.ConTab%' AND t.text NOT LIKE N'%dm_exec_cached_plans%';
-GO
-USE osdy_e_new;
-SELECT actual_state_desc FROM sys.database_query_store_options;
-SELECT COUNT(*) AS ours FROM sys.query_store_query_text WHERE query_sql_text LIKE N'%osdy[_]anon%';
-```
-
-Expected: `with_real` 0; Query Store may be on by default in 2022, with 0 of our statements, since they ran from the temporary one.
-
-### 12. Names inside a text, and the checks before filling
-
-```sql
-USE osdy_e_src;
-CREATE TABLE dbo.e12 (Id int NOT NULL, Titulo nvarchar(200) NULL);
-INSERT dbo.e12 VALUES (1, N'Llamar a Ana Lucía Mejía, mañana'), (2, N'Revisar contrato'), (3, N'ana  lucia mejia'), (4, N'Ana Pérez'), (5, NULL);
-WITH real_names AS (SELECT v FROM (VALUES (N'Ana Lucía Mejía'), (N'Roberto Pineda')) AS x (v)),
-texts AS (SELECT 0 AS id, v AS t, 1 AS is_name FROM real_names
+WITH texts AS (SELECT 0 AS id, v AS t, 1 AS is_name FROM real_names
           UNION ALL SELECT Id, LEFT(Titulo, 400), 0 FROM dbo.e12 WHERE Titulo LIKE N'%_ _%'),
 clean AS (SELECT id, is_name, t AS whole, N' ' + REPLACE(REPLACE(REPLACE(REPLACE(t, N',', N' '), N'.', N' '), N';', N' '), N':', N' ') + N' ' AS t FROM texts),
 words AS (SELECT c.id, c.is_name, c.whole, n.i,
@@ -901,73 +596,20 @@ words AS (SELECT c.id, c.is_name, c.whole, n.i,
 pairs AS (SELECT id, is_name, word AS a, LEAD(word) OVER (PARTITION BY is_name, id, whole ORDER BY i) AS b FROM words)
 SELECT DISTINCT t.id FROM pairs AS t JOIN pairs AS r ON r.is_name = 1 AND r.a = t.a AND r.b = t.b
 WHERE t.is_name = 0 AND LEN(t.a) >= 3 AND LEN(t.b) >= 3;
-GO
--- A check and a filter over the changed values, with their own text.
-ALTER TABLE dbo.Clientes ADD CONSTRAINT ck_rtn CHECK (RTN LIKE '0801%' AND LEN(RTN) = 15);
-GO
-DECLARE @sql nvarchar(max) = N'SELECT COUNT_BIG(*) AS broken FROM (SELECT s.[Id],
-    CONVERT(varchar(20), m.fresh) AS [RTN] FROM dbo.Clientes AS s
-    LEFT JOIN osdy_anon.number AS m ON m.original = CONVERT(nvarchar(400), s.[RTN]) COLLATE Latin1_General_100_BIN2) AS p
-    WHERE NOT (' + (SELECT definition FROM sys.check_constraints WHERE name = N'ck_rtn') + N');';
-EXEC (@sql);
-ALTER TABLE dbo.Clientes DROP CONSTRAINT ck_rtn;
-DROP TABLE dbo.e12;
 ```
 
-Expected: rows 1 and 3. `broken` near 5000: the check's text works over the projection and counts.
-
-### 13. Identity, `rowversion`, temporal
+The totals of a list (2). A subquery can't go inside `SUM`, hence the `OUTER APPLY`:
 
 ```sql
-USE osdy_e_src;
-CREATE TABLE dbo.Hist (Id int NOT NULL PRIMARY KEY, A int NULL,
-    Desde datetime2 GENERATED ALWAYS AS ROW START HIDDEN NOT NULL, Hasta datetime2 GENERATED ALWAYS AS ROW END HIDDEN NOT NULL,
-    PERIOD FOR SYSTEM_TIME (Desde, Hasta)) WITH (SYSTEM_VERSIONING = ON (HISTORY_TABLE = dbo.Hist_old));
-INSERT dbo.Hist (Id, A) VALUES (1, 1);
-GO
-CREATE TABLE osdy_e_new.dbo.Hist (Id int NOT NULL PRIMARY KEY, A int NULL, Desde datetime2 NOT NULL, Hasta datetime2 NOT NULL);
-INSERT osdy_e_new.dbo.Hist WITH (TABLOCK) (Id, A, Desde, Hasta) SELECT Id, A, Desde, Hasta FROM dbo.Hist;
-SELECT * FROM osdy_e_new.dbo.Hist;
-GO
-DELETE dbo.Clientes WHERE Id > 4990;
-CREATE TABLE osdy_e_new.dbo.Clientes (Id int IDENTITY(1, 1) NOT NULL PRIMARY KEY, RTN varchar(20) NOT NULL, Version rowversion, Clave AS (UPPER(RTN)) PERSISTED);
-SET IDENTITY_INSERT osdy_e_new.dbo.Clientes ON;
-INSERT osdy_e_new.dbo.Clientes WITH (TABLOCK) (Id, RTN) SELECT Id, RTN FROM dbo.Clientes;
-SET IDENTITY_INSERT osdy_e_new.dbo.Clientes OFF;
-SELECT last_value FROM sys.identity_columns WHERE object_id = OBJECT_ID(N'dbo.Clientes');
-GO
-USE osdy_e_new;
-DBCC CHECKIDENT (N'dbo.Clientes', RESEED, 5000);
-INSERT dbo.Clientes (RTN) VALUES ('nuevo');
-SELECT Id, Clave FROM dbo.Clientes WHERE RTN = 'nuevo';
+SELECT COUNT(*) AS all_, COUNT(fresh) AS with_fresh, COUNT(DISTINCT fresh) AS different,
+       SUM(CASE WHEN LEN(fresh) <> LEN(original) THEN 1 ELSE 0 END) AS other_length,
+       SUM(CASE WHEN fresh = original AND how <> 2 THEN 1 ELSE 0 END) AS the_same,
+       SUM(CASE WHEN how = 0 AND r.x = 1 THEN 1 ELSE 0 END) AS real_ones
+FROM osdy_anon.number AS m
+OUTER APPLY (SELECT 1 AS x FROM osdy_anon.number AS o WHERE o.original = m.fresh) AS r;
 ```
 
-Expected: the temporal row whole, `last_value` 5000, and the new row with 5001 and `NUEVO`.
-
-### 14. Reading from a snapshot of a live database
-
-```sql
-CREATE DATABASE osdy_e_foto ON (NAME = N'osdy_e_src', FILENAME = N'<DATA>osdy_e_foto.ss') AS SNAPSHOT OF osdy_e_src;
-GO
-UPDATE osdy_e_src.dbo.Clientes SET Nombre = N'después' WHERE Id = 1;
-SELECT Nombre FROM osdy_e_foto.dbo.Clientes WHERE Id = 1;
-SELECT name, source_database_id, DB_ID(N'osdy_e_src') AS source_, is_read_only, user_access_desc, create_date FROM sys.databases WHERE name = N'osdy_e_foto';
-ALTER DATABASE osdy_e_foto SET RESTRICTED_USER;
-GO
-USE osdy_e_foto;
-CREATE TABLE osdy_e_new.dbo.DeFoto (Id int NOT NULL PRIMARY KEY, Nombre nvarchar(120) NOT NULL);
-INSERT osdy_e_new.dbo.DeFoto WITH (TABLOCK) SELECT Id, Nombre FROM dbo.Clientes;
-GO
-USE master;
-DROP DATABASE osdy_e_foto;
-SELECT state_desc FROM sys.databases WHERE name = N'osdy_e_src';
-```
-
-Expected: the snapshot has the old name; its source is right; the source stays `ONLINE`. Whether `RESTRICTED_USER` is accepted on a snapshot isn't known: if not, whoever can read the source can read its snapshot, which is no more than today.
-
-### At the end
-
-`osdy_e_src`, `osdy_e_tmp` and `osdy_e_new` with `DROP DATABASE`, and by hand the three files `osdy_e_*.bak`.
+The first three equal (kept ones included) and the last three 0.
 
 ---
 
@@ -978,6 +620,8 @@ Expected: the snapshot has the old name; its source is right; the source stays `
 - **The temporary copy** has everything for as long as the person decides, with other administrators able to read it, and outlives a crash of the app.
 - **Names inside texts** are found by pairs of words: one surname alone isn't.
 - **Time and space** on large databases, not measured.
+- **Permissions** of a login that isn't `sysadmin`, not tried.
+- **A birth date under another name** (`Fecha1`) stays: its values look like any other date's. So does a name in under a third of a column's rows, which the search before creating is for.
 - **SQL Server 2012 to 2019** aren't tested: the syntax is theirs by documentation.
 - **Things of SQL Server this document doesn't name:** they don't come over, but the list of what is missing can lack them.
 
