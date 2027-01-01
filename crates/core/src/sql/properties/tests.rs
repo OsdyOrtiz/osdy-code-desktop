@@ -600,6 +600,10 @@ fn a_name_stays_a_name_however_deep_its_text_is() {
     }
     // Inside a text of the script, its quotes double again.
     assert!(backups_query(name).contains("@name sysname = N''it''''s]''"));
-    assert!(space_query(name).contains("EXEC [it's]]].sys.sp_executesql N'"));
-    assert!(tables_query(name).contains("EXEC [it's]]].sys.sp_executesql N'"));
+    assert!(space_query(name).contains("@run nvarchar(300) = N'[it''s]]].sys.sp_executesql';"));
+    // Or an offline one fails whole, before its `IF` is read.
+    assert!(space_query(name).contains("EXEC @run N'") && !space_query(name).contains("EXEC ["));
+    assert!(tables_query(name).contains("@run nvarchar(300) = N'[it''s]]].sys.sp_executesql';"));
+    // Or an offline one fails whole, before its `IF` is read.
+    assert!(tables_query(name).contains("EXEC @run N'") && !tables_query(name).contains("EXEC ["));
 }

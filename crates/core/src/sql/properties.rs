@@ -467,6 +467,14 @@ pub fn parse_facts(set: &ResultSet) -> Option<Facts> {
     })
 }
 
+/// `sp_executesql` inside `database`, for an `EXEC @run`. Written out after the
+/// `EXEC`, the server would open the database to compile even the branch that
+/// doesn't run, and refuse the whole query when it is offline (942).
+fn run_in(database: &str) -> String {
+    let name = literal(&format!("{}.sys.sp_executesql", ident(database)));
+    format!("DECLARE @run nvarchar(300) = {name};")
+}
+
 /// For [`parse_space`]. What is used is only known from inside the database; the
 /// disks are asked apart, as many logins may not.
 pub fn space_query(database: &str) -> String {
@@ -489,20 +497,21 @@ CROSS APPLY sys.dm_os_volume_stats({id}, f.file_id) AS v{};",
             }
         )
     };
-    let inside = format!("EXEC {}.sys.sp_executesql ", ident(database));
+    let run = run_in(database);
     format!(
         "SET NOCOUNT ON;
+{run}
 DECLARE @denied bit = 0;
 DECLARE @files TABLE (file_id int, name sysname, path nvarchar(260), type int, filegroup int, size bigint,
     used bigint, growth bigint, is_percent bit, max_size bigint);
 DECLARE @volumes TABLE (file_id int, mount nvarchar(512), total bigint, free bigint);
 IF HAS_DBACCESS({name}) = 1
-    INSERT @files {inside}{files_inside};
+    INSERT @files EXEC @run {files_inside};
 ELSE
     INSERT @files EXEC ({files_outside});
 BEGIN TRY
     IF HAS_DBACCESS({name}) = 1
-        INSERT @volumes {inside}{volumes_inside};
+        INSERT @volumes EXEC @run {volumes_inside};
     ELSE
         INSERT @volumes EXEC ({volumes_outside});
 END TRY
@@ -792,12 +801,13 @@ ELSE
         only("denied")
     );
     format!(
-        "IF HAS_DBACCESS({}) = 1
-    EXEC {}.sys.sp_executesql {};
+        "{}
+IF HAS_DBACCESS({}) = 1
+    EXEC @run {};
 ELSE
     {}",
+        run_in(database),
         literal(database),
-        ident(database),
         literal(&inside),
         only("closed")
     )
