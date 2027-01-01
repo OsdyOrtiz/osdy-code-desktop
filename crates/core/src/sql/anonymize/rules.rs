@@ -124,7 +124,9 @@ pub fn setup() -> Vec<String> {
         })
         .collect();
     let mut batches = vec![
-        "CREATE SCHEMA osdy_anon;".into(),
+        // Alone in its batch, or the server refuses it: what runs it puts the
+        // proof of its database before.
+        "EXEC (N'CREATE SCHEMA osdy_anon;');".into(),
         "CREATE TABLE osdy_anon.n (i int NOT NULL PRIMARY KEY);
 INSERT INTO osdy_anon.n (i)
 SELECT TOP (400) ROW_NUMBER() OVER (ORDER BY (SELECT 1)) FROM sys.all_columns;

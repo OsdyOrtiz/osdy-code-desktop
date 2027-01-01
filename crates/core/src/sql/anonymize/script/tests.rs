@@ -690,6 +690,17 @@ fn asked(batch: &Batch) -> Vec<(Trouble, &str)> {
         .collect()
 }
 
+/// The proof goes before a batch, and the server takes these only first.
+#[test]
+fn what_must_be_first_in_its_batch_runs_as_a_text() {
+    for batch in super::super::rules::setup() {
+        let text = batch.trim_start();
+        for first in ["SCHEMA", "VIEW", "PROCEDURE", "FUNCTION", "TRIGGER"] {
+            assert!(!text.starts_with(&format!("CREATE {first}")), "{first}");
+        }
+    }
+}
+
 #[test]
 fn nothing_is_written_with_an_undecided_column() {
     let mut case = Case::new();
