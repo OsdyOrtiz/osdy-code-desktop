@@ -508,6 +508,7 @@ fn tasks(node: &Node, system: bool) -> [Vec<(&'static str, Form, bool)>; 4] {
         vec![
             ("Take offline…", state(true), own),
             ("Bring online…", state(false), offline),
+            ("Shrink…", Form::Shrink { database: of() }, own),
         ],
         vec![
             ("Back up…", Form::Backup { database: of() }, own),
@@ -540,6 +541,7 @@ fn forms(node: &Node) -> Vec<(&'static str, Form)> {
             ("New database…", Form::CreateDatabase),
             ("Attach…", Form::Attach),
             ("Restore…", Form::Restore { database: None }),
+            ("Shrink logs…", Form::ShrinkLogs),
         ],
         (Kind::Folder(Folder::Logins), _) => vec![("New login…", Form::CreateLogin)],
         (Kind::Login, _) => vec![

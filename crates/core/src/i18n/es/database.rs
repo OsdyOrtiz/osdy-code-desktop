@@ -713,6 +713,160 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
             "Ya hay una base de datos con ese nombre en el servidor."
         }
         "Type another name to attach it as." => "Escribe otro nombre para adjuntarla.",
+        // Giving back what a database's files don't use.
+        "Shrink…" => "Reducir…",
+        "Shrink logs…" => "Reducir registros…",
+        "Shrink “{name}”" => "Reducir “{name}”",
+        "Shrink logs" => "Reducir registros",
+        "Its log" => "Su registro",
+        "The database" => "La base de datos",
+        "It takes" => "Ocupa",
+        "In use" => "En uso",
+        "Free" => "Libre",
+        "Leave it at (MB)" => "Dejarlo en (MB)",
+        "To give back" => "A devolver",
+        "Recovery" => "Recuperación",
+        "Reading how much its files take…" => "Leyendo cuánto ocupan sus archivos…",
+        "Reading how much the files take now…" => "Leyendo cuánto ocupan ahora los archivos…",
+        "How much the files take now couldn't be read: what came of it isn't known." => {
+            "No se pudo leer cuánto ocupan ahora los archivos: no se sabe qué se logró."
+        }
+        "the sizes of its files" => "el tamaño de sus archivos",
+        "It takes being db_owner of the database, or sysadmin." => {
+            "Hace falta ser db_owner de la base de datos, o sysadmin."
+        }
+        "“{file}”: type a whole number of MB." => "“{file}”: escribe un número entero de MB.",
+        "“{file}”: type a size smaller than it has now." => {
+            "“{file}”: escribe un tamaño menor que el que tiene ahora."
+        }
+        "“{file}” can't be left at less than {least} MB: what is in use and some room." => {
+            "“{file}” no puede quedar en menos de {least} MB: lo que está en uso y algo de margen."
+        }
+        "With these sizes there is nothing to give back." => {
+            "Con estos tamaños no hay nada que devolver."
+        }
+        "There is no file to shrink." => "No hay ningún archivo que reducir.",
+        "That size is less than what the file has in use and some room." => {
+            "Ese tamaño es menor que lo que el archivo tiene en uso y algo de margen."
+        }
+        "Its log waits for a backup of it: until then it keeps everything." => {
+            "Su registro espera una copia de seguridad del registro: hasta entonces lo guarda todo."
+        }
+        "Back it up and shrink again. It may take doing both twice." => {
+            "Haz esa copia y vuelve a reducirlo. Puede que haya que hacer las dos cosas dos veces."
+        }
+        "Someone's transaction is open, and the log keeps all that came after it began." => {
+            "Alguien tiene una transacción abierta, y el registro guarda todo lo que vino desde que empezó."
+        }
+        "It has to end, or be undone, before shrinking." => {
+            "Tiene que terminar, o deshacerse, antes de reducir."
+        }
+        "A backup or a restore is running, which needs the log." => {
+            "Hay una copia de seguridad o una restauración en marcha, que necesita el registro."
+        }
+        "Wait until it ends." => "Espera a que termine.",
+        "Replication or change data capture hasn't read the log yet." => {
+            "La replicación o la captura de datos modificados todavía no leyó el registro."
+        }
+        "Check that its log reader, or its capture job, is running." => {
+            "Comprueba que esté en marcha su lector del registro, o su trabajo de captura."
+        }
+        "A replica or its mirror is behind, and the log keeps what it lacks." => {
+            "Una réplica o su espejo está atrasado, y el registro guarda lo que le falta."
+        }
+        "Check that it is connected and catching up." => {
+            "Comprueba que esté conectado y poniéndose al día."
+        }
+        "The server is about to let go of part of the log." => {
+            "El servidor está por soltar una parte del registro."
+        }
+        "Try again in a moment." => "Vuelve a intentarlo en un momento.",
+        "The server keeps the log for another reason: {reason}." => {
+            "El servidor guarda el registro por otro motivo: {reason}."
+        }
+        "Look it up as log_reuse_wait_desc." => "Búscalo como log_reuse_wait_desc.",
+        "The server only cuts whole parts of the log, and the one left crosses that size or is in use. A smaller size, or trying again later, may take it further." => {
+            "El servidor solo recorta partes enteras del registro, y la que queda cruza ese tamaño o está en uso. Un tamaño menor, o volver a intentarlo más tarde, puede reducirlo más."
+        }
+        "Since {since}, session {session}: {who}." => "Desde {since}, sesión {session}: {who}.",
+        "Back up its log…" => "Hacer copia del registro…",
+        "Who needs its log couldn't be read, so changing it to SIMPLE recovery isn't offered." => {
+            "No se pudo leer quién necesita su registro, así que no se ofrece pasarla a recuperación SIMPLE."
+        }
+        "It is in an availability group, which needs its log: it can't change to SIMPLE recovery." => {
+            "Está en un grupo de disponibilidad, que necesita su registro: no puede pasar a recuperación SIMPLE."
+        }
+        "It is mirrored, which needs its log: it can't change to SIMPLE recovery." => {
+            "Tiene un espejo, que necesita su registro: no puede pasar a recuperación SIMPLE."
+        }
+        "Its log is shipped to another server, whose copy would stop: changing to SIMPLE recovery isn't offered." => {
+            "Su registro se envía a otro servidor, cuya copia se detendría: no se ofrece pasarla a recuperación SIMPLE."
+        }
+        "Its log empties by itself and stops being backed up. What is lost: the database can't be restored to a moment in time any more, only to its last full or differential backup." => {
+            "Su registro se vacía solo y deja de tener copias de seguridad. Lo que se pierde: la base ya no se puede restaurar a un momento exacto, solo a su última copia completa o diferencial."
+        }
+        "Its log was backed up on {at}. Whatever makes those backups will fail from now on." => {
+            "Su registro tuvo una copia de seguridad el {at}. Lo que haga esas copias fallará desde ahora."
+        }
+        "This server has no backups of its log." => {
+            "Este servidor no tiene copias de seguridad de su registro."
+        }
+        "This login can't see whether its log is backed up. Ask before changing it." => {
+            "Este inicio de sesión no puede ver si su registro tiene copias de seguridad. Pregunta antes de cambiarla."
+        }
+        "This login can't see whether its log is shipped to another server." => {
+            "Este inicio de sesión no puede ver si su registro se envía a otro servidor."
+        }
+        "It has replication or change data capture. They go on, and keep the log until they read it." => {
+            "Tiene replicación o captura de datos modificados. Siguen funcionando, y el registro se guarda hasta que lo leen."
+        }
+        "Change it to SIMPLE recovery first" => "Pasarla antes a recuperación SIMPLE",
+        "Only the free end" => "Solo lo libre del final",
+        "Move data to free more" => "Mover datos para liberar más",
+        "Gives back what is free at the end of each file, at once and without moving anything." => {
+            "Devuelve lo que está libre al final de cada archivo, al momento y sin mover nada."
+        }
+        "Moves what is at the end of each file to the gaps before it. It is slow, writes a lot in the log and leaves the indexes out of order, which makes queries slower. A file that will grow again isn't worth it." => {
+            "Mueve lo que está al final de cada archivo a los huecos de antes. Es lento, escribe mucho en el registro y deja los índices desordenados, con lo que las consultas van más lentas. Si el archivo va a volver a crecer, no vale la pena."
+        }
+        "Rebuild its indexes after" => "Reconstruir sus índices después",
+        "Puts them in order again, table by table. It needs room, and the file may grow with it." => {
+            "Los vuelve a ordenar, tabla por tabla. Necesita espacio, y el archivo puede crecer con ello."
+        }
+        "The server moved what it could. Running it again may move more." => {
+            "El servidor movió lo que pudo. Si se ejecuta otra vez puede que mueva más."
+        }
+        "There was nothing free at the end of the file. To give back more, data has to be moved." => {
+            "No había nada libre al final del archivo. Para devolver más hay que mover datos."
+        }
+        "What was already given back stays, and no data is lost by stopping." => {
+            "Lo que ya se devolvió queda así, y al detenerlo no se pierde ningún dato."
+        }
+        "It is in SIMPLE recovery now, and its log empty. Run it again to shrink it." => {
+            "Ya está en recuperación SIMPLE, con el registro vacío. Ejecútalo otra vez para reducirlo."
+        }
+        "It is in SIMPLE recovery now." => "Ya está en recuperación SIMPLE.",
+        "Its recovery model didn't change." => "Su modelo de recuperación no cambió.",
+        "Its log has several files, or this login can't see them: shrink it from its own menu." => {
+            "Su registro tiene varios archivos, o este inicio de sesión no puede verlos: redúcelo desde su propio menú."
+        }
+        "Choose at least one database." => "Elige al menos una base de datos.",
+        "The ones already shrunk stay so, and no data is lost by stopping. The rest stay as they were." => {
+            "Los que ya se redujeron quedan así, y al detenerlo no se pierde ningún dato. Los demás siguen como estaban."
+        }
+        "The logs with most to give back first. The size proposed for each leaves it room to work without growing again at once." => {
+            "Primero, los registros con más para devolver. El tamaño propuesto para cada uno le deja margen para trabajar sin volver a crecer enseguida."
+        }
+        "Reading the server's logs…" => "Leyendo los registros del servidor…",
+        "This login can't see any database whose log could be shrunk." => {
+            "Este inicio de sesión no ve ninguna base de datos cuyo registro se pueda reducir."
+        }
+        "This login can't see the whole server: only the databases it can enter are here." => {
+            "Este inicio de sesión no puede ver todo el servidor: aquí solo están las bases de datos en las que puede entrar."
+        }
+        "Line {line}: in SIMPLE recovery the log isn't backed up, and the database can't be restored to a moment in time" => {
+            "Línea {line}: con recuperación SIMPLE el registro no tiene copias de seguridad, y la base no se puede restaurar a un momento exacto"
+        }
         // Execution plans: what the buttons and the tab say.
         "Plan" => "Plan",
         "Execution plan" => "Plan de ejecución",
@@ -1135,7 +1289,6 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
         }
         "{size} in {count} file" => "{size} en {count} archivo",
         "{size} in {count} files" => "{size} en {count} archivos",
-        "In use" => "En uso",
         "Free inside" => "Libre dentro",
         "Free in the disk" => "Libre en el disco",
         "Grows by" => "Crece de a",

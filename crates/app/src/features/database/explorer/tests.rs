@@ -623,6 +623,59 @@ fn the_column_is_dragged_within_its_limits(cx: &mut TestAppContext) {
     assert!((drag(990.) - 600.).abs() < 1.);
 }
 
+/// The whole name of what the pointer is on, but not over a menu.
+#[gpui_kit::test]
+fn a_menu_is_not_covered_by_the_tooltip_of_its_row(cx: &mut TestAppContext) {
+    let temp = Temp::new();
+    let (_view, cx, _server, dialed) = connect(cx, &temp);
+    dialed.answer(cx, "sys.databases", DATABASES);
+    let at = cx.debug_bounds("database-node-ventas").unwrap().center();
+    let wait = |cx: &mut VisualTestContext| {
+        cx.executor()
+            .advance_clock(std::time::Duration::from_secs(1));
+        cx.run_until_parked();
+        shown(cx, "database-tip")
+    };
+    let none = Modifiers::none();
+    let rest = |cx: &mut VisualTestContext, at| {
+        cx.simulate_mouse_move(at, None, Modifiers::none());
+    };
+    rest(cx, at);
+    assert!(wait(cx));
+    let empty = cx.debug_bounds("database-explorer").unwrap();
+    let empty = empty.origin + gpui_kit::point(px(60.), empty.size.height - px(20.));
+    rest(cx, empty);
+    cx.run_until_parked();
+    assert!(!shown(cx, "database-tip"));
+    // Pressed before it showed.
+    rest(cx, at);
+    cx.simulate_mouse_down(at, MouseButton::Right, none);
+    cx.simulate_mouse_up(at, MouseButton::Right, none);
+    cx.run_until_parked();
+    assert!(!wait(cx), "over the menu");
+    let other = cx.debug_bounds("database-node-Databases").unwrap();
+    rest(cx, other.origin + gpui_kit::point(px(20.), px(6.)));
+    assert!(!wait(cx), "another row's");
+    // Closed, they are back.
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    rest(cx, empty);
+    rest(cx, at);
+    assert!(wait(cx));
+    // Also when it is closed by another press, where there is no menu.
+    rest(cx, empty);
+    cx.simulate_mouse_move(at, None, none);
+    cx.simulate_mouse_down(at, MouseButton::Right, none);
+    cx.simulate_mouse_up(at, MouseButton::Right, none);
+    cx.run_until_parked();
+    rest(cx, empty);
+    cx.simulate_mouse_down(empty, MouseButton::Right, none);
+    cx.simulate_mouse_up(empty, MouseButton::Right, none);
+    cx.run_until_parked();
+    rest(cx, at);
+    assert!(wait(cx));
+}
+
 #[gpui_kit::test]
 fn a_menu_opens_a_form_but_not_over_a_system_database(cx: &mut TestAppContext) {
     let temp = Temp::new();
@@ -742,6 +795,7 @@ fn a_databases_tasks_are_all_shown_and_only_the_ones_it_takes_enabled() {
         vec![
             ("Take offline…", state(true)),
             ("Bring online…", state(false)),
+            ("Shrink…", Form::Shrink { database: of() }),
         ],
         vec![
             ("Back up…", Form::Backup { database: of() }),
@@ -773,6 +827,7 @@ fn a_databases_tasks_are_all_shown_and_only_the_ones_it_takes_enabled() {
         "Detach…",
         "Attach…",
         "Take offline…",
+        "Shrink…",
         "Back up…",
         "Restore…",
         "Generate scripts…",
@@ -959,6 +1014,7 @@ fn each_node_opens_its_own_forms() {
                 ("New database…", Form::CreateDatabase),
                 ("Attach…", Form::Attach),
                 ("Restore…", Form::Restore { database: None }),
+                ("Shrink logs…", Form::ShrinkLogs),
             ],
         ),
         (logins.clone(), vec![("New login…", Form::CreateLogin)]),

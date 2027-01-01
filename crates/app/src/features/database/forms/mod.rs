@@ -16,6 +16,7 @@ mod login;
 mod permissions;
 mod restore;
 mod runner;
+mod shrink;
 mod state;
 #[cfg(test)]
 mod tests;
@@ -37,6 +38,8 @@ use self::permissions::Permissions;
 use self::restore::Restore;
 pub(super) use self::runner::confirm;
 use self::runner::{Page, Runner, open, open_on};
+use self::shrink::Shrink;
+use self::shrink::logs::ShrinkLogs;
 use self::state::SetState;
 use self::user::{CreateUser, User};
 use super::view::{DatabaseView, warn};
@@ -49,6 +52,10 @@ pub(super) enum Form {
     /// Bring back a database from its files.
     Attach,
     Backup {
+        database: String,
+    },
+    /// The same form, for its log.
+    BackupLog {
         database: String,
     },
     /// `None`: into a database that doesn't exist yet.
@@ -66,6 +73,12 @@ pub(super) enum Form {
         /// Nobody can be using it.
         offline: bool,
     },
+    /// Give the disk what its log, or its data files, don't use.
+    Shrink {
+        database: String,
+    },
+    /// The logs of the server's databases.
+    ShrinkLogs,
     CreateLogin,
     /// Password, enabled or not, and server roles.
     Login {
@@ -109,6 +122,14 @@ impl DatabaseView {
             Form::Backup { database } => {
                 open(self, |w, cx| Backup::new(database, w, cx), window, cx);
             }
+            Form::BackupLog { database } => {
+                open(
+                    self,
+                    |w, cx| Backup::new(database, w, cx).of(BackupKind::Log),
+                    window,
+                    cx,
+                );
+            }
             Form::Restore { database } => {
                 open(self, |w, cx| Restore::new(database, w, cx), window, cx);
             }
@@ -120,6 +141,13 @@ impl DatabaseView {
                 let file = self.connections.file.clone().ok();
                 let form = |on| Detach::new(database, offline, file.map(|file| (file, on)));
                 self.open_on_master(|_, _, on| form(on), window, cx);
+            }
+            Form::Shrink { database } => {
+                let form = |on: Connection| Shrink::new(database, on.production);
+                self.open_on_master(|_, _, on| form(on), window, cx);
+            }
+            Form::ShrinkLogs => {
+                self.open_on_master(|_, _, _| ShrinkLogs::new(), window, cx);
             }
             Form::CreateLogin => {
                 open(self, CreateLogin::new, window, cx);
@@ -161,7 +189,8 @@ impl DatabaseView {
         );
     }
 
-    /// For a form that closes or opens a database: the login's own may be it.
+    /// For a form that closes, opens or shrinks databases: the login's own may
+    /// be one of them.
     /// It gets the connection it is on.
     fn open_on_master<F: Page>(
         &self,

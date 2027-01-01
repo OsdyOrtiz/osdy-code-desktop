@@ -32,6 +32,7 @@ use super::runner::{Page, Runner, open};
 use super::user::User;
 
 mod attach;
+mod shrink;
 
 /// Assertions on a script with it don't print what they compare.
 const PASSWORD: &str = "S3cret'word";
@@ -637,6 +638,11 @@ fn a_detach_that_fails_gives_the_database_back_and_a_good_one_does_not(cx: &mut 
     form.say(cx, finished(false));
     assert!(form.sent.next().is_none());
     assert!(cx.debug_bounds("database-form-closed").is_none());
+    // Nothing is left to detach; where its files are stays in sight.
+    assert!(cx.debug_bounds("database-form-close-box").is_none());
+    assert!(cx.debug_bounds("database-form-file-1").is_some());
+    click(cx, "database-form-run");
+    assert!(form.ran().is_none());
 }
 
 #[gpui_kit::test]
@@ -821,6 +827,12 @@ fn restoring_into_a_new_database_moves_its_files(cx: &mut TestAppContext) {
     fill(&runner, cx, |form| &form.target, "Copia");
     let expected = "USE [master]
 GO
+-- Without REPLACE the server can still overwrite a database that is there: one in SIMPLE recovery that this backup came from.
+IF DB_ID(N'Copia') IS NOT NULL
+BEGIN
+    RAISERROR(N'There is already a database named “%s”: nothing was restored.', 16, 1, N'Copia');
+    RETURN;
+END;
 RESTORE DATABASE [Copia]
 FROM DISK = N'D:\\v.bak'
 WITH FILE = 4,
@@ -1084,7 +1096,14 @@ fn every_form_opens_on_its_own_connection(cx: &mut TestAppContext) {
         Form::Backup {
             database: database(),
         },
+        Form::BackupLog {
+            database: database(),
+        },
         Form::Restore { database: None },
+        Form::Shrink {
+            database: database(),
+        },
+        Form::ShrinkLogs,
         Form::CreateLogin,
         Form::Login {
             login: "ana".into(),

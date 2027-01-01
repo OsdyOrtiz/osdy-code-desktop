@@ -19,6 +19,9 @@ pub enum Danger {
     /// `ALTER DATABASE … SET` that cuts people off: offline, for one or a few
     /// users, or closing what is open. And `sp_detach_db`.
     Unavailable,
+    /// `ALTER DATABASE … SET RECOVERY SIMPLE`: its log can't be backed up from
+    /// then on, and it can't be restored to a moment in time.
+    EndsLogBackups,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -214,7 +217,11 @@ fn danger(tokens: &[Token], at: usize) -> Option<Danger> {
     }
     if token.is("ALTER") {
         next.filter(|next| next.is("DATABASE"))?;
-        return cuts_off(&tokens[at + 2..]).then_some(Danger::Unavailable);
+        let rest = &tokens[at + 2..];
+        return match cuts_off(rest) {
+            true => Some(Danger::Unavailable),
+            false => ends_log_backups(rest).then_some(Danger::EndsLogBackups),
+        };
     }
     if token.is("RESTORE") {
         return next
@@ -281,6 +288,17 @@ fn cuts_off(rest: &[Token]) -> bool {
         before = token;
     }
     false
+}
+
+/// Whether what follows `ALTER DATABASE` sets the `SIMPLE` recovery model.
+fn ends_log_backups(rest: &[Token]) -> bool {
+    if !rest.get(1).is_some_and(|word| word.is("SET")) {
+        return false;
+    }
+    let mut statement = rest[2..]
+        .iter()
+        .take_while(|token| !token.symbol(";") && !token.is_any(STARTS));
+    statement.any(|token| token.is("RECOVERY")) && statement.next().is_some_and(|w| w.is("SIMPLE"))
 }
 
 fn number(token: &Token) -> bool {
@@ -375,7 +393,7 @@ mod tests {
         for script in [
             "ALTER DATABASE a SET ONLINE",
             "ALTER DATABASE a SET MULTI_USER",
-            "ALTER DATABASE a SET RECOVERY SIMPLE; SELECT 1 AS offline",
+            "ALTER DATABASE a SET RECOVERY BULK_LOGGED; SELECT 1 AS offline, 2 AS simple",
             "ALTER DATABASE a SET READ_ONLY WITH NO_WAIT",
             "ALTER DATABASE a SET RECOVERY FULL ROLLBACK",
             "ALTER DATABASE [offline] MODIFY NAME = b",
@@ -387,6 +405,28 @@ mod tests {
             "SELECT [sp_detach_db] FROM a -- EXEC sp_detach_db",
             "CREATE PROCEDURE p AS EXEC sp_detach_db 'a'",
             "EXEC sp_attach_db 'a', N'x'",
+        ] {
+            assert_eq!(dangers(script), [], "{script}");
+        }
+    }
+
+    #[test]
+    fn a_recovery_model_that_ends_the_logs_backups_is_found() {
+        for script in [
+            "ALTER DATABASE a SET RECOVERY SIMPLE",
+            "alter database [simple] set recovery simple with no_wait;",
+            "ALTER DATABASE CURRENT SET AUTO_CLOSE OFF, RECOVERY SIMPLE",
+        ] {
+            assert_eq!(dangers(script), [Danger::EndsLogBackups], "{script}");
+        }
+        for script in [
+            "ALTER DATABASE a SET RECOVERY FULL; SELECT 1 AS simple",
+            "ALTER DATABASE simple SET RECOVERY FULL",
+            "ALTER DATABASE a SET RECOVERY FULL -- SIMPLE",
+            "SELECT recovery, simple FROM a",
+            // It loses nothing. It does write: see `writes`.
+            "DBCC SHRINKFILE (N'a_log', 256)",
+            "DBCC SHRINKDATABASE (a)",
         ] {
             assert_eq!(dangers(script), [], "{script}");
         }
@@ -470,6 +510,10 @@ mod tests {
             "SELECT NEXT VALUE FOR dbo.s",
             "CREATE PROCEDURE p AS SELECT 1",
             "CREATE DATABASE a ON (FILENAME = N'x') FOR ATTACH",
+            "DBCC SHRINKFILE (N'a_log', 256)",
+            "dbcc shrinkdatabase (a, TRUNCATEONLY)",
+            "ALTER DATABASE a SET RECOVERY SIMPLE",
+            "ALTER DATABASE a SET RECOVERY FULL",
         ] {
             assert!(writes(script), "{script}");
         }

@@ -1123,9 +1123,15 @@ mod tests {
     use gentle_core::sql::activity::{self, Blocker, Cut, Refused};
     use gentle_core::sql::batches::split;
     use gentle_core::sql::plan::Plan;
-    use gentle_core::sql::properties::{self, FileKind, Issue, Part};
+    use gentle_core::sql::properties::{
+        self, File, FileKind, Issue, Part, facts_query, parse_facts, parse_space, space_query,
+    };
+    use gentle_core::sql::scripts::shrink::{
+        self, FileShrink, MB, Shrink, To, least, logs_query, needs_query, oldest_query, parse_logs,
+        parse_needs, parse_oldest,
+    };
     use gentle_core::sql::scripts::{
-        Attach, AttachTrouble, Detach, SetState, attach_trouble, attached_files_query,
+        Attach, AttachTrouble, Detach, Restore, SetState, attach_trouble, attached_files_query,
         database_files_query, file_exists_query, folder_query, folder_way, instance_query,
         parse_attached_files, parse_database_files, parse_file_exists, parse_folder,
         parse_instance, parse_primary_files, parse_primary_name, primary_files_query,
@@ -2428,6 +2434,259 @@ IF EXISTS (SELECT 1 FROM sys.databases WHERE name = {text} AND user_access_desc 
             assert_eq!(state(&driver, &name)[0], "OFFLINE");
             detached("offline", &offline);
         });
+    }
+
+    /// How the files of a database were, and its recovery model.
+    struct Measures {
+        name: String,
+        recovery: String,
+        /// Its logical name, whether it is a log, and its 8 KB pages.
+        files: Vec<(String, bool, u64)>,
+    }
+
+    /// The table that makes the files of a database grow.
+    const FILLER: &str = "dbo.osdy_shrink_test";
+
+    impl Measures {
+        fn read(driver: &Driver, name: &str) -> Self {
+            let text = literal(name);
+            let recovery = format!(
+                "SELECT recovery_model_desc FROM sys.databases WHERE database_id = DB_ID({text});"
+            );
+            let files = format!(
+                "SELECT name, type, size FROM {}.sys.database_files WHERE type IN (0, 1) ORDER BY file_id;",
+                ident(name)
+            );
+            let files = ask(driver, files).into_iter().map(|row| {
+                let size = row[2].parse().unwrap();
+                (row[0].clone(), row[1] == "1", size)
+            });
+            Self {
+                files: files.collect(),
+                recovery: ask(driver, recovery)[0][0].clone(),
+                name: name.to_owned(),
+            }
+        }
+
+        /// Whatever happened: without the table, and with the sizes and the
+        /// recovery model it had. On a connection of its own.
+        fn give_back(&self) {
+            let (driver, events, _) = real("master");
+            let run = |script: String| {
+                driver.run(split(&script), OnError::Stop);
+                let (seen, finished) = until_finished(&events);
+                assert!(!finished.failed, "{script}: {:?}", errors(&seen));
+            };
+            let of = ident(&self.name);
+            run(format!(
+                "USE {of}
+GO
+IF OBJECT_ID({}) IS NOT NULL
+    DROP TABLE {FILLER};
+ALTER DATABASE {of} SET RECOVERY SIMPLE;",
+                literal(FILLER)
+            ));
+            // Its pages are let go a moment after the table, and a log in
+            // more than one try.
+            for _ in 0..10 {
+                let now = Self::read(&driver, &self.name);
+                let larger = now.files.iter().zip(&self.files);
+                let larger: Vec<_> = larger.filter(|(now, was)| now.2 > was.2).collect();
+                if larger.is_empty() {
+                    break;
+                }
+                for (_, (name, is_log, pages)) in larger {
+                    // A log is only cut between its parts: less, and then grown.
+                    let to = if *is_log { 1 } else { pages / 128 };
+                    let name = literal(name);
+                    run(format!(
+                        "USE {of}\nGO\nCHECKPOINT;\nDBCC SHRINKFILE ({name}, {to});"
+                    ));
+                }
+                std::thread::sleep(Duration::from_secs(1));
+            }
+            let now = Self::read(&driver, &self.name);
+            for (now, (name, _, pages)) in now.files.iter().zip(&self.files) {
+                if now.2 < *pages {
+                    let (name, size) = (ident(name), pages * 8);
+                    run(format!(
+                        "ALTER DATABASE {of} MODIFY FILE (NAME = {name}, SIZE = {size} KB);"
+                    ));
+                }
+            }
+            run(format!(
+                "ALTER DATABASE {of} SET RECOVERY {};",
+                self.recovery
+            ));
+            let now = Self::read(&driver, &self.name);
+            assert_eq!(
+                (now.files, now.recovery),
+                (self.files.clone(), self.recovery.clone())
+            );
+        }
+    }
+
+    /// The scripts of Shrink, and what its forms ask. It makes the files of the
+    /// database named by `OSDY_SQL_DISPOSABLE` grow some 90 MB each with a table
+    /// of its own, shrinks them, and leaves them with the sizes and the recovery
+    /// model they had; under `FULL`, the chain of its log's backups ends. It
+    /// needs the same as `real_detach`: `… cargo test -p gentle-shell-gpui
+    /// real_shrink -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "needs a SQL Server with a database to shrink"]
+    fn real_shrink() {
+        let name = var("OSDY_SQL_DISPOSABLE");
+        let to_simple = Shrink {
+            database: name.clone(),
+            to_simple: true,
+            ..Shrink::default()
+        };
+        // Refuses a system database, before anything is sent.
+        let to_simple = to_simple.script().unwrap();
+        let disposable = Disposable::read(name.clone());
+        disposable.lend(|| {
+            let (driver, events, _) = real("master");
+            let was = Measures::read(&driver, &name);
+            // Needed if this process is killed.
+            eprintln!("it was {} with {:?} (8 KB pages)", was.recovery, was.files);
+            let steps = catch_unwind(AssertUnwindSafe(|| {
+                shrink_steps(&driver, &events, &name, &to_simple);
+            }));
+            drop(driver);
+            let left = catch_unwind(AssertUnwindSafe(|| was.give_back()));
+            if let Err(failed) = steps {
+                if left.is_err() {
+                    eprintln!("and its sizes weren't left as they were");
+                }
+                resume_unwind(failed);
+            }
+            if let Err(failed) = left {
+                resume_unwind(failed);
+            }
+        });
+    }
+
+    fn shrink_steps(driver: &Driver, events: &Receiver<Event>, name: &str, to_simple: &str) {
+        let query = |sql: String| driver.query(sql).recv_blocking().unwrap().unwrap();
+        let run = |script: &str| {
+            driver.run(split(script), OnError::Stop);
+            let (seen, finished) = until_finished(events);
+            assert!(!finished.failed, "{script}: {:?}", errors(&seen));
+        };
+        let files = |kind: FileKind| -> Vec<File> {
+            let Part::Known(space) = parse_space(&query(space_query(name))) else {
+                panic!("its sizes can't be read");
+            };
+            let files = space.files.into_iter();
+            files.filter(|file| file.kind == kind).collect()
+        };
+        let size = |files: &[File]| files.iter().map(|file| file.size).sum::<u64>();
+        let shrunk = |files: &[File], to: &dyn Fn(u64) -> To| Shrink {
+            database: name.to_owned(),
+            is_simple: true,
+            files: (files.iter())
+                .map(|file| FileShrink {
+                    name: file.name.clone(),
+                    used: file.used.unwrap(),
+                    to: to(file.used.unwrap()),
+                })
+                .collect(),
+            ..Shrink::default()
+        };
+
+        let needs = parse_needs(&query(needs_query(name))).unwrap();
+        assert_eq!(needs.tied(), None, "{needs:?}");
+        parse_oldest(&query(oldest_query(name)));
+
+        let of = ident(name);
+        let exists = format!("SELECT OBJECT_ID({});", literal(&format!("{of}.{FILLER}")));
+        assert_eq!(ask(driver, exists), [[""]], "the table is someone's");
+        run(&format!(
+            "USE {of}
+GO
+CREATE TABLE {FILLER} (filler char(8000) NOT NULL);
+GO
+INSERT {FILLER} (filler)
+SELECT TOP (10000) 'x' FROM sys.all_columns AS a CROSS JOIN sys.all_columns AS b;
+GO
+DROP TABLE {FILLER};
+GO
+USE [master]"
+        ));
+        let grown = files(FileKind::Log);
+        assert!(size(&grown) > 60 * MB, "the log didn't grow: {grown:?}");
+
+        run(to_simple);
+        let facts = parse_facts(&query(facts_query(name))).unwrap();
+        assert_eq!(facts.recovery, gentle_core::sql::scripts::Recovery::Simple);
+
+        // The server's list, as read at once and database by database.
+        let whole = logs_query();
+        let each = whole.replace("THEN 1 ELSE 0 END;", "THEN 0 ELSE 0 END;");
+        assert_ne!(whole, each);
+        for (sql, complete) in [(whole, true), (each, false)] {
+            let logs = parse_logs(&query(format!("USE [master];\n{sql}")));
+            let own = logs.found.iter().find(|log| log.database == name).unwrap();
+            let about = own.size.abs_diff(size(&grown));
+            assert!(about < MB, "{own:?} {grown:?}");
+            assert!(own.used < own.size && own.recovery == "SIMPLE", "{own:?}");
+            let file = (grown.len() == 1).then(|| grown[0].name.clone());
+            assert_eq!(own.file, file);
+            assert!(!complete || logs.complete, "it needs VIEW SERVER STATE");
+        }
+
+        let asked = shrunk(&files(FileKind::Log), &|used| To::Size(least(used)));
+        // Only whole parts go, and the one in use may be the last: what it has
+        // to do is give some back, not get to the size.
+        for _ in 0..5 {
+            run(&shrink::script(std::slice::from_ref(&asked)).unwrap());
+            if size(&files(FileKind::Log)) < size(&grown) {
+                break;
+            }
+        }
+        let after = files(FileKind::Log);
+        eprintln!("log: {} → {} bytes", size(&grown), size(&after));
+        assert!(size(&after) < size(&grown), "{after:?}");
+
+        let before = files(FileKind::Data);
+        let tail = shrunk(&before, &|_| To::Tail).script().unwrap();
+        // The table's pages are let go a moment after it.
+        for _ in 0..10 {
+            run(&tail);
+            if size(&files(FileKind::Data)) < size(&before) {
+                break;
+            }
+            std::thread::sleep(Duration::from_secs(1));
+        }
+        let after = files(FileKind::Data);
+        eprintln!("data: {} → {} bytes", size(&before), size(&after));
+        assert!(size(&after) < size(&before), "{after:?}");
+
+        let moved = Shrink {
+            rebuild: true,
+            ..shrunk(&after, &|used| To::Size(least(used)))
+        };
+        run(&moved.script().unwrap());
+    }
+
+    /// A restore that isn't to replace refuses a name that is taken before it
+    /// looks at its file, which doesn't exist: nothing changes. `… cargo test -p
+    /// gentle-shell-gpui real_restore -- --ignored`, as `real_detach`.
+    #[test]
+    #[ignore = "needs a SQL Server with a database to restore over"]
+    fn real_restore_refuses_a_taken_name() {
+        let restore = Restore {
+            target: var("OSDY_SQL_DISPOSABLE"),
+            path: "osdy-there-is-no-such-backup.bak".into(),
+            position: 1,
+            ..Restore::default()
+        };
+        let (driver, events, _) = real("master");
+        driver.run(split(&restore.script().unwrap()), OnError::Stop);
+        let (seen, finished) = until_finished(&events);
+        let numbers: Vec<_> = errors(&seen).iter().map(|(number, _)| *number).collect();
+        assert!(finished.failed);
+        assert_eq!(numbers, [50000], "{:?}", errors(&seen));
     }
 
     /// What the form to attach asks and runs, on the same database as

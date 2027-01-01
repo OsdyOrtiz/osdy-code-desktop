@@ -335,7 +335,7 @@ impl Amount {
         let Self::Exact { units, scale } = self else {
             let number = self.number();
             return scientific(number)
-                .unwrap_or_else(|| decimal_in(language, number, places(number).max(2)));
+                .unwrap_or_else(|| rounded(language, number, places(number).max(2)));
         };
         let scale = scale as usize;
         let digits = format!("{:0>width$}", units.unsigned_abs(), width = scale + 1);
@@ -365,13 +365,28 @@ fn places(number: f64) -> usize {
     (2. - number.abs().log10().floor()).max(0.) as usize
 }
 
+/// Half away from zero, as people round, and by the decimals it is written
+/// with: a float's own aren't those, and `format!` rounds half to even.
+fn rounded(language: Language, number: f64, decimals: usize) -> String {
+    let number = match Amount::parse(&number.to_string()) {
+        Some(Amount::Exact { units, scale }) if scale as usize > decimals => {
+            let step = 10i128.pow(scale - decimals as u32);
+            let units = (units + units.signum() * step / 2) / step;
+            let scale = decimals as u32;
+            Amount::Exact { units, scale }.number()
+        }
+        _ => number,
+    };
+    decimal_in(language, number, decimals)
+}
+
 /// A number that would be mostly zeros: `1.2e300`.
 fn scientific(number: f64) -> Option<String> {
     let plain = number == 0. || (1e-6..1e15).contains(&number.abs());
     (!plain).then(|| format!("{number:.1e}"))
 }
 
-/// A number for an axis or next to its bar: `1.25 M`, `84.2 mil` (`84.2k` in
+/// A number for an axis, or next to its bar when it doesn't fit whole: `1.25 M`, `84.2 mil` (`84.2k` in
 /// English), `950.5`, `0.025`.
 pub fn short(language: Language, number: f64) -> String {
     if let Some(text) = scientific(number) {
@@ -385,7 +400,7 @@ pub fn short(language: Language, number: f64) -> String {
         // `-0.` is zero too.
         _ => (number + 0., places(number).max(1), ""),
     };
-    let text = decimal_in(language, number, decimals);
+    let text = rounded(language, number, decimals);
     let text = text.trim_end_matches('0').trim_end_matches('.');
     format!("{text}{unit}")
 }

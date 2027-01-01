@@ -11,7 +11,7 @@ use gpui_kit::{
     ClipboardEntry, Entity, Modifiers, TestAppContext, VisualTestContext, hsla, point, px,
 };
 
-use super::plot::{Look, Plot, Shape, cut, svg};
+use super::plot::{Look, Plot, Shape, Side, cut, svg};
 use super::{Charting, Picture};
 use crate::features::database::driver::Event;
 use crate::features::database::edits::tests::{SELECT, editing, ran, type_over};
@@ -419,6 +419,67 @@ fn bars_go_both_ways_from_zero() {
     };
     assert!((up.1 + up.3 - down.1).abs() < 0.01);
     assert!((up.3 - down.3 * 2.).abs() < 0.01);
+}
+
+#[test]
+fn a_bar_says_its_value_whole_while_it_fits() {
+    let rows: &[&[&str]] = &[
+        &["a", "1234567890.25"],
+        &["b", "1250000"],
+        &["c", "300.75"],
+        &["d", "45.25"],
+    ];
+    let set = table(&["x", "#y"], rows);
+    let drawn = shapes(&plot(&set, Kind::Horizontal, &[1], false), 0.0..300.);
+    let said = drawn.iter().filter_map(|shape| match shape {
+        Shape::Text { side, text, .. } if *side == Side::Start => Some(text.as_str()),
+        _ => None,
+    });
+    let said: Vec<_> = said.collect();
+    assert_eq!(said, ["1.23B", "1250000", "300.75", "45.25"]);
+}
+
+/// Of few bars, the axis is right under the last one; of many, at the bottom.
+#[gpui_kit::test]
+fn the_axis_goes_under_the_last_bar(cx: &mut TestAppContext) {
+    let temp = Temp::new();
+    let (view, cx, server, _) = start(cx, &temp);
+    let axis = |cx: &mut VisualTestContext| {
+        let plot = cx.debug_bounds("database-chart-plot").unwrap();
+        let axis = cx.debug_bounds("database-chart-axis").unwrap();
+        (
+            f32::from(axis.top() - plot.top()),
+            f32::from(plot.bottom() - axis.bottom()),
+        )
+    };
+    answer(&view, cx, &server, clients(3));
+    click(cx, CHART);
+    let (over, under) = axis(cx);
+    assert!((over - 94.).abs() < 1., "{over}");
+    assert!(under > 20., "{under}");
+    // So does the image, which is no taller than what it has.
+    click(cx, "database-chart-copy");
+    let item = cx.read_from_clipboard().unwrap();
+    let [ClipboardEntry::Image(copied)] = item.entries() else {
+        panic!("it isn't an image");
+    };
+    let png = image::ImageFormat::Png;
+    let image = image::load_from_memory_with_format(copied.bytes(), png).unwrap();
+    assert!(image.height() < 2 * (94 + 20 + 80), "{}", image.height());
+
+    // Over nothing, no bar is read.
+    let plot = cx.debug_bounds("database-chart-plot").unwrap();
+    let bar = plot.origin + gpui_kit::point(px(200.), px(20.));
+    cx.simulate_mouse_move(bar, None, Modifiers::none());
+    let hot = |cx: &VisualTestContext| read(&view, cx, |charting| charting.hot.is_some());
+    assert!(hot(cx));
+    let below = gpui_kit::point(bar.x, plot.bottom() - px(4.));
+    cx.simulate_mouse_move(below, None, Modifiers::none());
+    assert!(!hot(cx));
+
+    answer(&view, cx, &server, clients(40));
+    let (over, under) = axis(cx);
+    assert!(over > 94. && under.abs() < 1., "{over} {under}");
 }
 
 #[test]

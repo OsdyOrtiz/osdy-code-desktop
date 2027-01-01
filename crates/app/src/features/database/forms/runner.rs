@@ -110,6 +110,10 @@ pub(super) trait Page: Sized + 'static {
     /// The script ran without errors.
     fn done(_: &mut Runner<Self>, _: &mut Window, _: &mut Context<Runner<Self>>) {}
 
+    /// The script ended, however it did, with the connection still there:
+    /// stopped or failed too, it may have done a part.
+    fn ran(_: &mut Runner<Self>, _: &mut Window, _: &mut Context<Runner<Self>>) {}
+
     fn fields(runner: &Runner<Self>, cx: &mut Context<Runner<Self>>) -> Div;
 
     /// What to say of the last run, over the server's own words.
@@ -409,6 +413,12 @@ impl<F: Page> Runner<F> {
         !self.said.iter().any(|said| matches!(said, Entry::Said(_)))
     }
 
+    /// The last run ended by itself and without errors.
+    pub(super) fn went_well(&self) -> bool {
+        let finished = self.finished.as_ref();
+        finished.is_some_and(|finished| !finished.failed && !finished.cancelled)
+    }
+
     pub(super) fn is_running(&self) -> bool {
         self.run.is_some()
     }
@@ -597,6 +607,7 @@ impl<F: Page> Runner<F> {
         } else {
             self.left = Some(run.if_stopped);
         }
+        F::ran(self, window, cx);
         // Failed or stopped, it may have done a part. `reopen` tells it itself.
         if !F::SAYS_WRITTEN && !reopens {
             let _ = (self.view).update(cx, |view, cx| view.explorer_changed(cx));
@@ -806,7 +817,9 @@ impl<F: Page> Runner<F> {
                         .child(message.text.clone())
                 }
             }))
-            .children(self.left.clone().map(|text| line(text, ui::warning())));
+            .children(self.left.clone().map(|text| {
+                line(text, ui::warning()).debug_selector(|| "database-form-left".into())
+            }));
         Some(answers)
     }
 
@@ -1070,6 +1083,8 @@ pub(super) fn explain(missing: Missing) -> String {
         Missing::Login => "Choose the login.",
         Missing::Principal => "Choose who the permissions are for.",
         Missing::Permission => "Change at least one permission.",
+        Missing::File => "There is no file to shrink.",
+        Missing::Size => "That size is less than what the file has in use and some room.",
     })
     .into()
 }

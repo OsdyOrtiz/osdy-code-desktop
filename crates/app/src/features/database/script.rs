@@ -183,6 +183,9 @@ pub(super) fn describe(finding: &Finding, first: usize) -> String {
         Danger::Unavailable => {
             t("Line {line}: the database stops being available to others, or cuts them off").into()
         }
+        Danger::EndsLogBackups => {
+            t("Line {line}: in SIMPLE recovery the log isn't backed up, and the database can't be restored to a moment in time").into()
+        }
         Danger::Restore => t("Line {line}: RESTORE replaces what the database holds now").into(),
     };
     text.replace("{line}", &line)

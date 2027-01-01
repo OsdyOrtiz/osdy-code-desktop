@@ -235,7 +235,7 @@ impl Plot {
         self.kind == Kind::Horizontal
     }
 
-    /// The height of every horizontal bar; else, the plot's.
+    /// The height of every horizontal bar, which the axis goes under; else, the plot's.
     pub(super) fn height(&self) -> f32 {
         match self.is_horizontal() {
             true => self.top + self.step * self.chart.points.len() as f32,
@@ -371,7 +371,8 @@ impl Plot {
             let mut y = middle - thick * point.len() as f32 / 2.;
             let gap = if point.len() > 1 { s } else { 0. };
             for (series, amount) in point.iter().enumerate() {
-                if let Some(value) = amount.map(Amount::number) {
+                if let Some(amount) = *amount {
+                    let value = amount.number();
                     let (from, to) = (self.x(value.min(0.)), self.x(value.max(0.)));
                     over.push(Shape::Box {
                         x: from,
@@ -382,7 +383,11 @@ impl Plot {
                         color: look.tones[series % look.tones.len()],
                     });
                     if point.len() == 1 {
-                        let text = short(self.language, value);
+                        // After the longest bar there is no more than this.
+                        let room = self.right - 7. * s;
+                        let text = Some(amount.full(self.language))
+                            .filter(|whole| measure(whole, false) <= room)
+                            .unwrap_or_else(|| short(self.language, value));
                         let x = to + 7. * s;
                         written.push((x..x + measure(&text, false), middle));
                         over.push(self.text(x, middle, Side::Start, text, look.muted));
