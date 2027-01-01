@@ -6,11 +6,11 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
-use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use super::environment;
 use super::screen::DatabaseScreen;
-use super::view::{production_chip, sign_in};
+use super::view::sign_in;
 use crate::shared::i18n::t;
 use crate::shared::ui;
 
@@ -70,9 +70,10 @@ fn render_row(row: &Row) -> Div {
                                 .text_color(ui::fg())
                                 .child(row.connection.title().to_owned()),
                         )
-                        .when(row.connection.production, |name| {
-                            name.child(production_chip())
-                        }),
+                        .children(environment::chip(
+                            &row.connection,
+                            "database-menu-environment",
+                        )),
                 )
                 .child(
                     div()
@@ -174,6 +175,10 @@ impl Render for ServerPicker {
             None => about.clone(),
         };
         let weak = self.screen.clone();
+        let edge = shown.as_ref().and_then(environment::color);
+        let chip = shown
+            .as_ref()
+            .and_then(|shown| environment::chip(shown, "database-server-environment"));
         Button::new("database-server")
             .debug_selector(|| "database-server".into())
             .ghost()
@@ -182,7 +187,7 @@ impl Render for ServerPicker {
             .px_2()
             .bg(ui::well())
             .border_1()
-            .border_color(ui::input())
+            .border_color(edge.map_or_else(ui::input, |color| color.opacity(0.75)))
             .tooltip(tip)
             .child(
                 h_flex()
@@ -196,13 +201,19 @@ impl Render for ServerPicker {
                             .min_w_0()
                             .items_start()
                             .child(
-                                div()
+                                h_flex()
                                     .max_w_full()
-                                    .truncate()
-                                    .text_size(rems(13. / 16.))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(ui::fg())
-                                    .child(name),
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_size(rems(13. / 16.))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(ui::fg())
+                                            .child(name),
+                                    )
+                                    .children(chip),
                             )
                             .child(
                                 div()

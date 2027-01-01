@@ -666,6 +666,26 @@ pub fn chip(text: impl Into<SharedString>, color: Hsla) -> Div {
         .child(text.into())
 }
 
+/// How much of a tone [`wash`] has.
+const WASH: f32 = 0.15;
+
+/// A solid surface in `color`'s tone, for what is marked with it and has text
+/// on it: see [`ink_on`].
+pub fn wash(color: Hsla) -> Hsla {
+    popover_bg().blend(color.opacity(WASH))
+}
+
+/// `color` as text on the solid `surface`: itself or, when it wouldn't read
+/// (4.5:1), nudged by the least toward white or black.
+pub fn ink_on(color: Hsla, surface: Hsla) -> Hsla {
+    use gentle_core::contrast::{AA_TEXT, Rgb, readable};
+    let solid = |color: Hsla| {
+        let color = gpui_kit::Rgba::from(color);
+        Rgb([color.r, color.g, color.b].map(f64::from))
+    };
+    rgb(readable(solid(color), &[solid(surface)], AA_TEXT).to_hex()).into()
+}
+
 /// "Press ⌃C again to close" (`Ctrl+C` off macOS) for a double Ctrl+C's
 /// window (`gentle_core::double_interrupt::WINDOW`), placed by the pane that
 /// shows it: on the pane's own surface so it reads over its content, in the
@@ -1004,6 +1024,7 @@ pub fn segmented(
             let on_select = on_select.clone();
             div()
                 .id((id, i))
+                .debug_selector(move || format!("{id}-{i}"))
                 .px_2p5()
                 .py_1()
                 .rounded_md()
@@ -1977,6 +1998,25 @@ mod tests {
             }
         }
         assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    #[test]
+    fn text_on_a_washed_surface_meets_aa_in_every_theme() {
+        use gentle_core::contrast::{AA_TEXT, Rgb, ratio};
+        let solid = |color: Hsla| {
+            let color = gpui_kit::Rgba::from(color);
+            Rgb([color.r, color.g, color.b].map(f64::from))
+        };
+        for theme in crate::shared::themes::test_catalog() {
+            let p = Palette::new(&theme, Glass::DEFAULT);
+            for tone in [p.danger, p.success, p.teal, p.info, p.purple, p.muted] {
+                let surface = p.popover.blend(tone.opacity(WASH));
+                for text in [p.fg, p.muted, p.warning, tone] {
+                    let found = ratio(solid(ink_on(text, surface)), solid(surface));
+                    assert!(found >= AA_TEXT - 0.01, "{}: {found:.2}", theme.name);
+                }
+            }
+        }
     }
 
     #[test]

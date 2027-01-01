@@ -11,12 +11,12 @@ use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::{Disableable as _, Sizable as _, WindowExt as _, h_flex, v_flex};
-use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::features::database::driver::{Driver, Event, Problem};
 use crate::features::database::edits::check_database;
-use crate::features::database::view::{DatabaseView, Origin, connecting_line, production_chip};
+use crate::features::database::environment;
+use crate::features::database::view::{DatabaseView, Origin, connecting_line};
 use crate::shared::i18n::t;
 use crate::shared::ui;
 
@@ -201,7 +201,7 @@ pub(in super::super) fn show<S: Sheet>(
                     .text_color(ui::muted())
                     .child(connection.server.clone()),
             )
-            .when(connection.production, |row| row.child(production_chip()));
+            .children(environment::chip(connection, "database-form-environment"));
         let closing = sheet.clone();
         dialog
             .title(title)

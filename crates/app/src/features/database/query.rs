@@ -54,8 +54,9 @@ pub(super) struct QueryLink {
     pub(super) connected: bool,
     /// Tells it from the connections before and after it.
     pub(super) session: Rc<()>,
-    /// Its `@@SPID`, once connected.
-    pub(super) server_id: Option<i32>,
+    /// As the server told it once connected; what the query is on now is its
+    /// own `database`.
+    pub(super) on: Option<Session>,
     pub(super) _work: Task<()>,
 }
 
@@ -362,7 +363,7 @@ impl DatabaseView {
             driver,
             connected: false,
             session: Rc::default(),
-            server_id: None,
+            on: None,
             _work: work,
         });
         cx.notify();
@@ -377,7 +378,7 @@ impl DatabaseView {
         };
         if let Some(link) = &mut query.link {
             link.connected = true;
-            link.server_id = Some(session.id);
+            link.on = Some(session.clone());
         }
         match query.database.clone().filter(|kept| *kept != database) {
             Some(kept) => {

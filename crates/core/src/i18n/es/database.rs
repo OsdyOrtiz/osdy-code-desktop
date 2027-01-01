@@ -69,7 +69,22 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
         "Someone on the network could pose as the server and read the password and the data." => {
             "Alguien en la red podría hacerse pasar por el servidor y leer la contraseña y los datos."
         }
-        "Production: ask before changing anything" => "Producción: preguntar antes de cambiar algo",
+        "Environment" => "Entorno",
+        "Testing" => "Pruebas",
+        "Development" => "Desarrollo",
+        "Asks before changing anything." => "Pregunta antes de cambiar algo.",
+        "Only asks before what can't be undone, like a DROP or a DELETE without WHERE." => {
+            "Solo pregunta ante lo irreversible, como un DROP o un DELETE sin WHERE."
+        }
+        "The connection has no mark. Only asks before what can't be undone, like a DROP or a DELETE without WHERE." => {
+            "La conexión queda sin marca. Solo pregunta ante lo irreversible, como un DROP o un DELETE sin WHERE."
+        }
+        "Turquoise" => "Turquesa",
+        "No color" => "Sin color",
+        "Production is always red, and nothing else can be." => {
+            "Producción siempre va en rojo, y ninguna otra puede usarlo."
+        }
+        "This is how it looks" => "Así se ve",
         "Type the server's name or address." => "Escribe el nombre o la dirección del servidor.",
         "The port is a number from 1 to 65535." => "El puerto es un número del 1 al 65535.",
         "Type the user." => "Escribe el usuario.",
@@ -281,6 +296,11 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
         "COMMIT to keep the changes or ROLLBACK to undo them" => {
             "COMMIT para conservar los cambios o ROLLBACK para deshacerlos"
         }
+        "Disconnected" => "Desconectado",
+        "Encrypted connection: what goes to the server and comes back can't be read on the way" => {
+            "Conexión cifrada: lo que va y vuelve del servidor no se puede leer en el camino"
+        }
+        "Login and session: {login}" => "Inicio de sesión y sesión: {login}",
         // Editing the rows of a result.
         "Edit the rows of this result" => "Editar las filas de este resultado",
         "Editing {table}. Nothing is written until you run the script." => {

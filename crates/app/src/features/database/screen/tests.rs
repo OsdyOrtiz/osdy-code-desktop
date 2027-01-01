@@ -190,6 +190,12 @@ fn a_server_without_anything_to_keep_is_let_go(cx: &mut TestAppContext) {
     cx.run_until_parked();
     let shown = view(&screen, cx);
     assert!(!shown.read_with(cx, |view, _| view.picking));
+    for place in [
+        "database-server-environment: Production",
+        "database-tab-environment: Production",
+    ] {
+        assert!(cx.debug_bounds(place).is_some(), "{place}");
+    }
     write(&shown, cx, "INSERT a VALUES (1)");
     run(&shown, cx);
     assert!(asks(cx));

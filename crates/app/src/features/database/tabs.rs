@@ -13,6 +13,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use super::editing;
+use super::environment;
 use super::query::Query;
 use super::view::{DatabaseView, Divider, RunScript, SaveScript, ViewEvent, panel, trouble_card};
 use crate::shared::i18n::t;
@@ -51,7 +52,7 @@ pub(super) fn level_gutter(editor: Entity<EditorState>, background: Hsla) -> imp
 }
 
 /// A tab, as the workspace's own.
-fn tab_frame(id: ElementId, active: bool) -> Stateful<Div> {
+pub(super) fn tab_frame(id: ElementId, active: bool) -> Stateful<Div> {
     h_flex()
         .id(id)
         .group("database-query")
@@ -117,7 +118,7 @@ impl DatabaseView {
     }
 
     pub(super) fn is_results_tight(&self) -> bool {
-        // An open transaction has its notice and its buttons there too.
+        // An open transaction has its buttons there too.
         let more = if self.query().open_transaction {
             280.
         } else {
@@ -174,6 +175,7 @@ impl DatabaseView {
             .rounded_lg()
             .overflow_hidden()
             .bg(ui::popover_bg())
+            .map(|editor| environment::edged(editor, self.shown_connection()))
             .child(
                 Editor::new(&query.script.editor)
                     .appearance(false)
@@ -236,6 +238,7 @@ impl DatabaseView {
             }))
             .child(self.render_toolbar(cx))
             .child(body)
+            .child(self.render_status_bar(cx))
     }
 
     fn under_search(&self, page: Div, cx: &mut Context<Self>) -> Div {
@@ -375,6 +378,13 @@ impl DatabaseView {
                         .font_weight(FontWeight::NORMAL)
                         .text_color(ui::muted())
                         .child(database),
+                )
+            })
+            // They are all of one server: without room, the shown one says it.
+            .when(active || !self.is_tight(), |tab| {
+                let connection = self.shown_connection();
+                tab.children(
+                    connection.and_then(|c| environment::chip(c, "database-tab-environment")),
                 )
             })
             .when(query.script.unsaved, |tab| {

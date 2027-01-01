@@ -61,6 +61,9 @@ pub struct Session {
     /// `@@SPID`.
     pub id: i32,
     pub login: String,
+    /// What goes after the sign-in is too, whatever was asked for: the server
+    /// has its say.
+    pub encrypted: bool,
 }
 
 /// `PRINT`, a warning or an error, as the server sent it.
@@ -454,6 +457,7 @@ async fn open(
         database: next(),
         id: next().parse().unwrap_or_default(),
         login: next(),
+        encrypted: client.is_encrypted(),
     };
     Ok((client, session))
 }
@@ -1420,6 +1424,8 @@ mod tests {
             encryption: Encryption::Mandatory,
             trust_certificate: false,
             production: false,
+            environment: None,
+            color: None,
         };
         Driver::connect(connection, "s3cret-word".into())
     }
@@ -1477,6 +1483,8 @@ mod tests {
             encryption: Encryption::Mandatory,
             trust_certificate: true,
             production: false,
+            environment: None,
+            color: None,
         };
         let (driver, events) = Driver::connect(connection, var("OSDY_SQL_PASSWORD"));
         let Event::Connected(session) = events.recv_blocking().unwrap() else {
@@ -1493,7 +1501,12 @@ mod tests {
     fn real_server() {
         let (driver, events, session) = real("tempdb");
         assert_eq!(session.database, "tempdb");
-        assert!(session.id > 0 && !session.version.is_empty() && !session.login.is_empty());
+        assert!(
+            session.encrypted
+                && session.id > 0
+                && !session.version.is_empty()
+                && !session.login.is_empty()
+        );
 
         let run = |script: &str| {
             driver.run(split(script), OnError::Continue);

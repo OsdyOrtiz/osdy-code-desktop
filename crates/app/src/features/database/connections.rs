@@ -2,7 +2,7 @@
 
 use std::path::PathBuf;
 
-use gentle_core::sql::connection::{Auth, Connection, Encryption, Invalid};
+use gentle_core::sql::connection::{Auth, Connection, Encryption, Environment, Invalid, Tone};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
@@ -11,10 +11,10 @@ use gpui_kit::component::{Disableable as _, Icon, Sizable as _, WindowExt as _, 
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use super::environment;
 use super::store;
-use super::view::{
-    DatabaseView, Link, ViewEvent, connecting_line, production_chip, sign_in, trouble_card, warn,
-};
+use super::tabs::tab_frame;
+use super::view::{DatabaseView, Link, ViewEvent, connecting_line, sign_in, trouble_card, warn};
 use crate::shared::i18n::{Message, t};
 use crate::shared::ui;
 
@@ -95,7 +95,8 @@ pub(super) struct Form {
     windows: bool,
     encryption: Encryption,
     trust: bool,
-    production: bool,
+    environment: Option<Environment>,
+    tone: Tone,
     /// Keep the password in the credential store.
     pub(super) remember: bool,
     pub(super) wrong: Option<(Field, String)>,
@@ -156,7 +157,8 @@ impl Form {
             windows: of.is_some_and(|c| c.auth == Auth::Windows),
             encryption: of.map_or(Encryption::default(), |c| c.encryption),
             trust: of.is_some_and(|c| c.trust_certificate),
-            production: of.is_some_and(|c| c.production),
+            environment: of.and_then(|c| c.environment()),
+            tone: of.map_or(Tone::None, |c| c.tone()),
             remember: true,
             wrong: None,
             _submit: submit.into(),
@@ -165,7 +167,7 @@ impl Form {
 
     fn typed(&self, cx: &App) -> Connection {
         let text = |input: &Entity<InputState>| input.read(cx).value().to_string();
-        Connection {
+        let mut typed = Connection {
             id: self.id.clone(),
             name: text(&self.name),
             server: text(&self.server),
@@ -179,8 +181,12 @@ impl Form {
             database: text(&self.database),
             encryption: self.encryption,
             trust_certificate: self.trust,
-            production: self.production,
-        }
+            production: false,
+            environment: None,
+            color: None,
+        };
+        typed.mark(self.environment, self.tone);
+        typed
     }
 }
 
@@ -573,7 +579,7 @@ impl DatabaseView {
                                     .text_sm()
                                     .child(connection.title().to_owned()),
                             )
-                            .when(connection.production, |row| row.child(production_chip())),
+                            .children(environment::chip(connection, "database-row-environment")),
                     )
                     .child(
                         div()
@@ -664,6 +670,11 @@ impl DatabaseView {
             .gap_3()
             .child(input("Name", &form.name))
             .child(input("Server", &form.server).children(wrong(Field::Server)))
+            .child(render_environment(form, &view))
+            .when(form.environment.is_some(), |card| {
+                card.child(render_color(form, &view))
+                    .child(render_preview(&form.typed(cx)))
+            })
             .child(h_flex().child(sign_in))
             .when(form.windows, |card| {
                 card.child(line(
@@ -706,12 +717,6 @@ impl DatabaseView {
                         if form.trust { ui::warning() } else { ui::muted() },
                     )),
             )
-            .child(check(
-                "database-form-production",
-                "Production: ask before changing anything",
-                form.production,
-                |form, on| form.production = on,
-            ))
             .child(
                 h_flex()
                     .gap_2()
@@ -756,6 +761,138 @@ impl DatabaseView {
 
 fn line(text: impl Into<SharedString>, color: Hsla) -> Div {
     div().text_xs().text_color(color).child(text.into())
+}
+
+/// What the server is for, and what the app does there.
+fn render_environment(form: &Form, view: &WeakEntity<DatabaseView>) -> Div {
+    const ENVIRONMENTS: [Option<Environment>; 4] = [
+        Some(Environment::Production),
+        Some(Environment::Testing),
+        Some(Environment::Development),
+        None,
+    ];
+    let words = ENVIRONMENTS.map(|of| of.map_or_else(|| t("None"), environment::word));
+    let choice = ui::segmented(
+        "database-form-environment",
+        &words,
+        ENVIRONMENTS.iter().position(|of| *of == form.environment),
+        change(view, |form, at| {
+            form.environment = ENVIRONMENTS[at];
+            form.tone = form.environment.map_or(Tone::None, Environment::tone);
+        }),
+    );
+    let asks = match form.environment {
+        Some(Environment::Production) => "Asks before changing anything.",
+        Some(_) => "Only asks before what can't be undone, like a DROP or a DELETE without WHERE.",
+        None => {
+            "The connection has no mark. Only asks before what can't be undone, like a DROP or a DELETE without WHERE."
+        }
+    };
+    v_flex()
+        .gap_1()
+        .child(line(t("Environment"), ui::muted()))
+        .child(h_flex().child(choice))
+        .child(line(t(asks), ui::muted()))
+}
+
+fn swatch(color: Option<Hsla>) -> Div {
+    let dot = div().flex_none().size(rems(11. / 16.)).rounded_full();
+    match color {
+        Some(color) => dot.bg(color),
+        None => dot.border_1().border_dashed().border_color(ui::muted()),
+    }
+}
+
+/// Production's is red and can't be another's; the rest have a choice.
+fn render_color(form: &Form, view: &WeakEntity<DatabaseView>) -> Div {
+    const TONES: [(Tone, &str); 5] = [
+        (Tone::Green, "Green"),
+        (Tone::Teal, "Turquoise"),
+        (Tone::Blue, "Blue"),
+        (Tone::Purple, "Violet"),
+        (Tone::None, "No color"),
+    ];
+    let row = h_flex().flex_wrap().gap_1p5().text_xs();
+    let choice = if form.environment == Some(Environment::Production) {
+        row.child(swatch(Some(ui::danger())))
+            .child(t("Red"))
+            .child(line(
+                t("Production is always red, and nothing else can be."),
+                ui::muted(),
+            ))
+    } else {
+        row.children(TONES.iter().enumerate().map(|(at, (tone, label))| {
+            let (on, pick) = (
+                *tone == form.tone,
+                change(view, |form, at| form.tone = TONES[at].0),
+            );
+            h_flex()
+                .id(("database-form-color", at))
+                .debug_selector(move || format!("database-form-color-{at}"))
+                .gap_1p5()
+                .px_2p5()
+                .py_1()
+                .rounded_lg()
+                .border_1()
+                .cursor_pointer()
+                .map(|button| match on {
+                    true => button
+                        .bg(ui::raised())
+                        .border_color(ui::input())
+                        .font_weight(FontWeight::SEMIBOLD),
+                    false => button
+                        .bg(ui::well())
+                        .border_color(ui::border())
+                        .hover(|button| button.bg(ui::surface_hover())),
+                })
+                .child(swatch(environment::tone(*tone)))
+                .child(t(label))
+                .on_click(move |_, window, cx| pick(&at, window, cx))
+        }))
+    };
+    v_flex()
+        .gap_1()
+        .child(line(t("Color"), ui::muted()))
+        .child(choice)
+}
+
+/// A query's tab and its editor, as the connection would have them.
+fn render_preview(connection: &Connection) -> Div {
+    let word = |text: &'static str| div().text_color(ui::accent()).child(text);
+    let editor = h_flex()
+        .px_3()
+        .py_1p5()
+        .gap_1p5()
+        .rounded_lg()
+        .bg(ui::popover_bg())
+        .font_family(ui::mono())
+        .text_size(ui::code_rems(12.))
+        .child(word("SELECT"))
+        .child("Nombre")
+        .child(word("FROM"))
+        .child("dbo.Clientes;");
+    let tab = tab_frame("database-form-preview".into(), true)
+        .pr(rems(10. / 16.))
+        .cursor_default()
+        .child(
+            Icon::new(IconName::FileCode)
+                .xsmall()
+                .text_color(ui::petal()),
+        )
+        .child(t("Query {number}").replace("{number}", "1"))
+        .children(environment::chip(connection, "database-form-preview"));
+    v_flex()
+        .gap_1()
+        .child(line(t("This is how it looks"), ui::muted()))
+        .child(
+            v_flex()
+                .p_2()
+                .gap_1p5()
+                .rounded_lg()
+                .bg(ui::panel())
+                .child(h_flex().child(tab))
+                .child(environment::edged(editor, Some(connection))),
+        )
 }
 
 /// A segmented control's choice, applied to the open form.

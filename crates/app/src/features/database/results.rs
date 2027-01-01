@@ -14,7 +14,6 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenuItem};
-use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::table::{Column, DataTable, TableDelegate, TableEvent, TableState};
 use gpui_kit::component::{Disableable as _, Icon, Selectable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -1131,7 +1130,7 @@ impl DatabaseView {
                     .when(results.tab == Tab::Results, |d| {
                         d.children(self.render_filter(cx))
                     })
-                    .child(self.render_status(cx))
+                    .children(self.render_status(cx))
                     .children(self.render_share_with_assistant(cx))
                     .when(results.tab == Tab::Results, |d| {
                         d.child(self.render_edit_toggle(cx))
@@ -1278,52 +1277,41 @@ impl DatabaseView {
         Some(button)
     }
 
-    /// How the last run went, or goes.
-    fn render_status(&self, cx: &mut Context<Self>) -> Div {
+    /// How the last run went, when it isn't just fine, and the ends of an open
+    /// transaction. The bar under the query has the rest.
+    fn render_status(&self, cx: &mut Context<Self>) -> Option<Div> {
         let query = self.query();
         let results = &query.results;
+        let last = results.finished.as_ref().filter(|_| query.run.is_none());
+        let said = last.and_then(|last| Some((last, outcome(last, results, cx)?)));
+        if said.is_none() && !query.open_transaction {
+            return None;
+        }
         let bar = h_flex()
             .debug_selector(|| "database-status".into())
             .flex_none()
             .gap_2()
             .text_xs()
-            .text_color(ui::muted());
-        let bar = if let Some(run) = &query.run {
-            let seconds = run.started.elapsed().as_secs() * 1000;
-            bar.child(Spinner::new().xsmall())
-                .child(t(if run.stopping {
-                    "Stopping…"
+            .text_color(ui::muted())
+            .children(said.map(|(finished, text)| {
+                let (icon, tone) = if finished.cancelled {
+                    (IconName::Ban, ui::warning())
+                } else if finished.failed {
+                    (IconName::CircleAlert, ui::danger())
                 } else {
-                    "Running…"
-                }))
-                .child(ui::format_duration(seconds))
-                .child(ui::each_second())
-        } else if let Some(finished) = &results.finished {
-            let (icon, tone) = if finished.cancelled {
-                (IconName::Ban, ui::warning())
-            } else if finished.failed {
-                (IconName::CircleAlert, ui::danger())
-            } else {
-                (IconName::CircleCheck, ui::success())
-            };
-            bar.child(Icon::new(icon).xsmall().text_color(tone)).child({
-                let text = outcome(finished, results, cx);
-                div().debug_selector(|| text.clone()).child(text)
-            })
-        } else {
-            bar
-        };
-        bar.when(query.open_transaction, |bar| {
-            let what = t("COMMIT to keep the changes or ROLLBACK to undo them");
-            bar.child(
-                ui::chip(t("Open transaction"), ui::warning())
-                    .id("database-open-transaction")
-                    .debug_selector(|| "database-open-transaction".into())
-                    .flex_none()
-                    .tooltip(move |window, cx| ui::tooltip(what).build(window, cx)),
-            )
-            .children(self.render_transaction_ends(cx))
-        })
+                    (IconName::CircleCheck, ui::success())
+                };
+                let selector = format!("database-outcome: {text}");
+                h_flex()
+                    .debug_selector(move || selector)
+                    .gap_2()
+                    .child(Icon::new(icon).xsmall().text_color(tone))
+                    .child(text)
+            }))
+            .when(query.open_transaction, |bar| {
+                bar.children(self.render_transaction_ends(cx))
+            });
+        Some(bar)
     }
 
     /// Keep what the open transaction did, or undo it.
@@ -1373,27 +1361,27 @@ pub(super) fn seconds(ms: u64) -> String {
     }
 }
 
-/// "10 rows · 0.04 s"
-pub(super) fn outcome(finished: &Finished, results: &Results, cx: &App) -> String {
+/// "Finished with errors · 1 of 3 rows"; `None` when all the rows are there
+/// and nothing went wrong.
+fn outcome(finished: &Finished, results: &Results, cx: &App) -> Option<String> {
     let left = results.part(cx).filter(|_| results.tab == Tab::Results);
     let left = left.filter(|part| part.filtered);
     let left = left.and_then(|part| Some((part.rows?.len(), part.set.rows.len())));
-    let rows = match left {
-        Some((left, all)) => Some(
-            t("{shown} of {count} rows")
-                .replace("{shown}", &left.to_string())
-                .replace("{count}", &all.to_string()),
-        ),
-        None => (!results.sets.is_empty()).then(|| rows_label(results.rows())),
-    };
+    let left = left.map(|(left, all)| {
+        t("{shown} of {count} rows")
+            .replace("{shown}", &left.to_string())
+            .replace("{count}", &all.to_string())
+    });
     let ended = if finished.cancelled {
         Some(t("Cancelled"))
     } else if finished.failed {
         Some(t("Finished with errors"))
     } else {
-        rows.is_none().then(|| t("Finished"))
+        results.sets.is_empty().then(|| t("Finished"))
     };
-    let elapsed = seconds(finished.elapsed.as_millis() as u64);
-    let parts = [ended.map(str::to_owned), rows, Some(elapsed)];
-    parts.into_iter().flatten().collect::<Vec<_>>().join(" · ")
+    let parts: Vec<_> = [ended.map(str::to_owned), left]
+        .into_iter()
+        .flatten()
+        .collect();
+    (!parts.is_empty()).then(|| parts.join(" · "))
 }

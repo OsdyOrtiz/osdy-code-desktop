@@ -282,6 +282,7 @@ database/
 ├── screen.rs, view.rs, servers.rs     # the screen, a view per server, switching between them
 ├── explorer.rs, names.rs, search.rs   # the tree and its menus, what each database holds, searching the code
 ├── query.rs, script.rs, tabs.rs       # a query, its editor and toolbar; editing.rs and completion.rs change the text
+├── status.rs, environment.rs          # the bar under a query, and how a connection's environment looks everywhere
 ├── results.rs, filter.rs, export.rs   # the grid, whose order is in results/sort.rs; edits.rs keeps the changes to its rows
 ├── diagram.rs, design.rs              # tabs beside the queries that aren't one
 ├── library.rs                         # history and favorites

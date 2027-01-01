@@ -226,6 +226,7 @@ Surface order, back to front: window (`window_bg`) → `panel` → `card` (`surf
 | `card()` | `rounded_xl` column, `surface`, `border` border | Tool cards, Settings sections, usage cards. |
 | `well_box()` | `rounded_lg` column, `well`, `ui::mono()`, `text_xs` | Code, command outputs, diffs, stderr. |
 | `chip(text, color)` | 10.5 px pill: `color` text, `color.opacity(0.12)` background, `color.opacity(0.22)` border | Model, state, counts, "current", "N unsaved". |
+| `wash(color)` + `ink_on(color, surface)` | A solid surface with 15 % of a tone, and text on it nudged to 4.5:1 | What is marked with a color and has text on it: a database connection's environment (chip, status bar). The word always goes with the color. |
 | `kbd(text)` | 20 px key in `ui::mono()` | Shortcut hints that are not an action on their own: `↑↓`, `←→`. |
 | `key_button(id, text)` | `kbd` with a pointer; hover lifts the text to `fg` and the border to `petal().opacity(0.6)` | A hint that stands for one action in a footer legend or dialog (`↵` run/submit, `esc` cancel); add `.on_click` doing what the key does. Screen headers don't show `esc`: they have the close X, and Esc still closes. |
 | `section_label(text)` | 10 px `SEMIBOLD` in `faint`, uppercase | Heading of a group. |

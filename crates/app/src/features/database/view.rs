@@ -375,7 +375,7 @@ impl DatabaseView {
     /// and what each is, in words.
     pub(super) fn own_sessions(&self) -> Vec<(i32, String)> {
         let queries = self.queries.iter().filter_map(|query| {
-            let id = query.link.as_ref()?.server_id?;
+            let id = query.link.as_ref()?.on.as_ref()?.id;
             let name = match query.open_transaction {
                 true => t("{query} (open transaction)").replace("{query}", &query.name()),
                 false => query.name(),
@@ -400,6 +400,14 @@ impl DatabaseView {
                 Some(&connection.id)
             }
             Link::Off => self.selected.as_deref(),
+        }
+    }
+
+    /// The connection that `link` uses or, without one, the one it would.
+    pub(super) fn shown_connection(&self) -> Option<&Connection> {
+        match &self.link {
+            Link::Connecting { connection, .. } | Link::On { connection, .. } => Some(connection),
+            Link::Off => self.connection.as_ref(),
         }
     }
 
@@ -575,6 +583,8 @@ impl DatabaseView {
         {
             on.name.clone_from(&connection.name);
             on.production = connection.production;
+            on.environment = connection.environment;
+            on.color = connection.color;
         }
         self.selected = Some(connection.id.clone());
         self.connection = Some(connection.clone());
@@ -701,10 +711,6 @@ pub(super) fn sign_in(auth: &Auth) -> &str {
         Auth::Sql { user } => user,
         Auth::Windows => t("Windows / Active Directory"),
     }
-}
-
-pub(super) fn production_chip() -> Div {
-    ui::chip(t("Production"), ui::warning()).flex_none()
 }
 
 pub(super) fn connecting_line(server: &str) -> Div {

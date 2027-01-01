@@ -60,6 +60,8 @@ pub(super) fn connection(production: bool) -> Connection {
         encryption: Encryption::Mandatory,
         trust_certificate: false,
         production,
+        environment: None,
+        color: None,
     }
 }
 
@@ -221,7 +223,7 @@ pub(crate) fn put_to_work(
             driver: Driver::recorded().0,
             connected: true,
             session: Default::default(),
-            server_id: None,
+            on: None,
             _work: Task::ready(()),
         });
         (query.run, query.open_transaction) = (run, transaction);
@@ -312,10 +314,11 @@ pub(crate) fn scripts(screen: &Entity<DatabaseScreen>, cx: &App) -> Vec<String> 
 
 pub(super) fn session() -> Session {
     Session {
-        version: "16.0".into(),
+        version: "16.0.4115.5 Developer Edition (64-bit)".into(),
         database: "master".into(),
         id: 51,
         login: "sa".into(),
+        encrypted: true,
     }
 }
 

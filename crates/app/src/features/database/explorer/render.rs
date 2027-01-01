@@ -12,7 +12,7 @@ use gpui_kit::component::{Disableable as _, Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 
 use super::super::results::preview;
-use super::super::view::{Divider, Link, Trouble, connecting_line, panel, production_chip};
+use super::super::view::{Divider, Link, Trouble, connecting_line, panel};
 use super::*;
 use crate::shared::ui;
 
@@ -164,10 +164,6 @@ impl DatabaseView {
 
     /// The server, and its objects while there is a connection.
     fn render_column(&self, cx: &mut Context<Self>) -> Div {
-        let production = match &self.link {
-            Link::On { connection, .. } => connection.production,
-            _ => (self.connection.as_ref()).is_some_and(|connection| connection.production),
-        };
         panel()
             .debug_selector(|| "database-explorer".into())
             .flex_none()
@@ -177,9 +173,6 @@ impl DatabaseView {
             .max_w(relative(MAX_SHARE))
             .pt_2()
             .children(self.picker.clone().map(|picker| div().px_2().child(picker)))
-            .when(production, |column| {
-                column.child(h_flex().px_2().pt_2().child(production_chip()))
-            })
             .map(|column| {
                 if self.link.is_on() {
                     column
