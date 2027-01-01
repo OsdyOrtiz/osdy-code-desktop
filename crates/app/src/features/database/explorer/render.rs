@@ -357,6 +357,8 @@ impl DatabaseView {
                     let Some((entry, system)) = pane.read(cx).pointed_node() else {
                         return menu;
                     };
+                    let opened = cx.entity();
+                    pane.update(cx, |pane, cx| pane.menu_opened(&opened, cx));
                     let can = Can {
                         read: pane.read(cx).has_explorer(),
                         switch: pane.read(cx).query().is_ready(),
@@ -396,7 +398,9 @@ impl DatabaseView {
                     .cursor_pointer()
                     .child(Icon::new(IconName::RefreshCw).xsmall())
                     .child(div().flex_1().min_w_0().truncate().child(preview(error)))
-                    .tooltip(move |window, cx| ui::tooltip(tip.clone()).build(window, cx))
+                    .when(self.open_menu.is_none(), |row| {
+                        row.tooltip(move |window, cx| Tip::of(tip.clone(), window, cx))
+                    })
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if let Some(folder) = &folder {
                             this.retry(folder, cx);
@@ -468,7 +472,9 @@ impl DatabaseView {
                     .text_color(ui::muted())
                     .child(detail),
             )
-            .tooltip(move |window, cx| ui::tooltip(tip.clone()).build(window, cx))
+            .when(self.open_menu.is_none(), |row| {
+                row.tooltip(move |window, cx| Tip::of(tip.clone(), window, cx))
+            })
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(move |this, _, window, cx| {
@@ -487,6 +493,24 @@ impl DatabaseView {
     fn pointed_node(&self) -> Option<(Rc<Entry>, bool)> {
         let row = &self.explorer.rows[self.explorer.selected_row()?];
         Some((row.entry()?.clone(), row.is_system()))
+    }
+}
+
+/// A row's tooltip, which the tests find.
+struct Tip(AnyView);
+
+impl Tip {
+    fn of(text: String, window: &mut Window, cx: &mut App) -> AnyView {
+        let tip = ui::tooltip(text).build(window, cx);
+        cx.new(|_| Self(tip)).into()
+    }
+}
+
+impl Render for Tip {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .debug_selector(|| "database-tip".into())
+            .child(self.0.clone())
     }
 }
 

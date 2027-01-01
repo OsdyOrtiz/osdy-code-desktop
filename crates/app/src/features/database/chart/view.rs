@@ -581,7 +581,8 @@ impl DatabaseView {
             .children(tip.map(|tip| tip.debug_selector(move || selector)))
     }
 
-    /// The plot; horizontal bars scroll over their axis.
+    /// The plot; horizontal bars scroll over their axis, which is right under
+    /// them when they are few.
     fn render_shapes(
         &self,
         plot: Rc<Plot>,
@@ -599,9 +600,15 @@ impl DatabaseView {
                     plot::paint(&plot.foot(&look), bounds.origin, window, cx);
                 },
             )
-            .flex_none()
-            .w_full()
-            .h(px(FOOT * s))
+            .size_full()
+        });
+        let foot = foot.map(|foot| {
+            div()
+                .debug_selector(|| "database-chart-axis".into())
+                .flex_none()
+                .w_full()
+                .h(px(FOOT * s))
+                .child(foot)
         });
         let shapes = canvas(|_, _, _| {}, {
             let plot = plot.clone();
@@ -618,8 +625,11 @@ impl DatabaseView {
             let Some(charting) = this.charting_mut() else {
                 return;
             };
-            let at = event.position - charting.scroll.bounds().origin - charting.scroll.offset();
-            let point = plot.hit(f32::from(at.x), f32::from(at.y));
+            let bounds = charting.scroll.bounds();
+            let at = event.position - bounds.origin - charting.scroll.offset();
+            let point = plot
+                .hit(f32::from(at.x), f32::from(at.y))
+                .filter(|_| bounds.contains(&event.position));
             let hot = point.map(|point| Hot {
                 point,
                 by_key: false,
@@ -634,15 +644,18 @@ impl DatabaseView {
             .size_full()
             .overflow_y_scroll()
             .track_scroll(&charting.scroll)
-            .on_mouse_move(over)
             .child(shapes.w_full().h(px(height)));
         v_flex()
             .size_full()
+            .on_mouse_move(over)
             .child(
                 div()
                     .relative()
-                    .flex_1()
                     .min_h_0()
+                    .map(|rows| match lying {
+                        true => rows.h(px(height)),
+                        false => rows.flex_1(),
+                    })
                     .child(rows)
                     .when(lying, |rows| rows.vertical_scrollbar(&charting.scroll)),
             )

@@ -352,6 +352,11 @@ fn numbers_are_short_on_the_axis_and_full_when_read() {
         (0.025, "0.025", "0.025"),
         (1.25, "1.25", "1.25"),
         (842.44, "842.4", "842.4"),
+        // Half away from zero, by what is written and not by its float.
+        (145.25, "145.3", "145.3"),
+        (-145.25, "-145.3", "-145.3"),
+        (1.005, "1.01", "1.01"),
+        (84_250., "84.3 mil", "84.3k"),
         (-9_500., "-9,500", "-9500"),
         (12_500., "12.5 mil", "12.5k"),
         (200_000., "200 mil", "200k"),
@@ -375,6 +380,8 @@ fn numbers_are_short_on_the_axis_and_full_when_read() {
     }
     assert_eq!(Amount::Float(1_234.567).full(ES), "1,234.57");
     assert_eq!(Amount::Float(0.).full(ES), "0.00");
+    assert_eq!(Amount::Float(0.125).full(ES), "0.125");
+    assert_eq!(Amount::Float(300.125).full(ES), "300.13");
 }
 
 #[test]

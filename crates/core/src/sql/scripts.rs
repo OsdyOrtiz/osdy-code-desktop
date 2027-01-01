@@ -9,6 +9,8 @@ use super::results::ResultSet;
 use super::tokens::{Kind, pieces};
 use super::{ident, literal, qualified};
 
+pub mod shrink;
+
 /// The field a script can't be written without: empty, or not valid.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Missing {
@@ -22,6 +24,10 @@ pub enum Missing {
     Login,
     Principal,
     Permission,
+    /// A file to shrink.
+    File,
+    /// One smaller than what the file has in use.
+    Size,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -95,6 +101,7 @@ pub struct Restore {
     pub position: u32,
     /// Logical name, new physical name.
     pub moves: Vec<(String, String)>,
+    /// Without it the script refuses a name that is taken.
     pub replace: bool,
     /// Only with `replace`: there is nobody to disconnect otherwise.
     pub close_connections: bool,
@@ -926,7 +933,22 @@ impl Restore {
             "RESTORE DATABASE {target}\nFROM DISK = {path}\n{};",
             with(&options)
         );
-        if !(self.replace && self.close_connections) {
+        if !self.replace {
+            return Ok(in_database(
+                "master",
+                &format!(
+                    "-- Without REPLACE the server can still overwrite a database that is there: one in SIMPLE recovery that this backup came from.
+IF DB_ID({name}) IS NOT NULL
+BEGIN
+    RAISERROR(N'There is already a database named “%s”: nothing was restored.', 16, 1, {name});
+    RETURN;
+END;
+{restore}",
+                    name = literal(&self.target)
+                ),
+            ));
+        }
+        if !self.close_connections {
             return Ok(in_database("master", &restore));
         }
         // After NORECOVERY the database is RESTORING, so the last check only
@@ -1742,12 +1764,25 @@ WITH COPY_ONLY,
             restore.script().unwrap(),
             "USE [master]
 GO
+-- Without REPLACE the server can still overwrite a database that is there: one in SIMPLE recovery that this backup came from.
+IF DB_ID(N'New') IS NOT NULL
+BEGIN
+    RAISERROR(N'There is already a database named “%s”: nothing was restored.', 16, 1, N'New');
+    RETURN;
+END;
 RESTORE DATABASE [New]
 FROM DISK = N'/b/it''s.bak'
 WITH FILE = 2,
     MOVE N'a''b' TO N'/d/New.mdf',
     STATS = 5;"
         );
+        // In the same batch: nothing can make the database in between, and a
+        // failed check has to stop the restore.
+        restore.target = "It's]".into();
+        let batches = split(&restore.script().unwrap());
+        assert_eq!(batches.len(), 2);
+        assert!(batches[1].sql.contains("IF DB_ID(N'It''s]') IS NOT NULL"));
+        assert!(batches[1].sql.contains("RESTORE DATABASE [It's]]]"));
         restore.moves[0].1.clear();
         assert_eq!(restore.script(), Err(Missing::Path));
         restore.position = 0;

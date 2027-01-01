@@ -44,6 +44,11 @@ impl Backup {
             can_compress: true,
         }
     }
+
+    pub(super) fn of_log(mut self) -> Self {
+        self.kind = BackupKind::Log;
+        self
+    }
 }
 
 impl Page for Backup {

@@ -30,6 +30,8 @@ pub(super) struct Detach {
     using: Option<Using>,
     /// On the server; none if this login can't see them.
     files: Option<Vec<DatabaseFile>>,
+    /// It isn't on the server any more: there is nothing left to run.
+    done: bool,
     /// Where to remember them, and through which connection.
     keep: Option<(PathBuf, Connection)>,
 }
@@ -46,6 +48,7 @@ impl Detach {
             close: false,
             using: None,
             files: None,
+            done: false,
             keep,
         }
     }
@@ -119,6 +122,10 @@ impl Page for Detach {
     }
 
     fn script(&self, _: Secret, _: &App) -> Result<String, String> {
+        if self.done {
+            // The status says it; `draft` is what ran.
+            return Err(String::new());
+        }
         if self.files.is_none() {
             // Once detached, the server can't tell them.
             return Err(t("Reading where its files are…").into());
@@ -163,6 +170,7 @@ impl Page for Detach {
     fn done(runner: &mut Runner<Self>, _: &mut Window, _: &mut Context<Runner<Self>>) {
         // What an earlier try left closed isn't there any more.
         runner.closed = None;
+        runner.form.done = true;
     }
 
     fn fields(runner: &Runner<Self>, cx: &mut Context<Runner<Self>>) -> Div {
@@ -174,7 +182,7 @@ impl Page for Detach {
                 ui::fg(),
             ))
             .children(form.render_files())
-            .when(!form.offline, |fields| {
+            .when(!form.offline && !form.done, |fields| {
                 fields.children(who(
                     form.using.as_ref(),
                     form.close,

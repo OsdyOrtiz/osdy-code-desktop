@@ -9,6 +9,7 @@ use async_channel::Receiver;
 use gentle_core::sql::connection::{Auth, Connection};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::ButtonVariant;
+use gpui_kit::component::menu::PopupMenu;
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::{Icon, Sizable as _, WindowExt as _, h_flex};
@@ -267,6 +268,10 @@ pub struct DatabaseView {
     pub(super) picker: Option<Entity<ServerPicker>>,
     /// The screen's. To be read only while drawing: it writes here.
     pub(super) agent: Option<Entity<DatabaseAgent>>,
+    /// A menu is open over a row, until one of these says that it closed: no row shows
+    /// its tooltip meanwhile, which would cover it. The pointer may have asked
+    /// for one just before the press, and GPUI shows it all the same.
+    pub(super) open_menu: Option<[Subscription; 2]>,
     /// As last drawn, in px at 100 %.
     pub(super) width: f32,
     /// The screen is in a window of its own.
@@ -316,12 +321,27 @@ impl DatabaseView {
             copied: None,
             picker: None,
             agent: None,
+            open_menu: None,
             width: f32::MAX,
             detached: false,
             banner: banner::read_config(&pi_rpc::resolve_homes().config),
             _focused: Self::follow_focus(&focus, window, cx),
             focus,
         }
+    }
+
+    /// To call while `menu` is built.
+    pub(super) fn menu_opened(&mut self, menu: &Entity<PopupMenu>, cx: &mut Context<Self>) {
+        let closed = |this: &mut Self, cx: &mut Context<Self>| {
+            this.open_menu = None;
+            cx.notify();
+        };
+        // A press that opens another in its place drops it before it can tell.
+        self.open_menu = Some([
+            cx.subscribe(menu, move |this, _, _: &DismissEvent, cx| closed(this, cx)),
+            cx.observe_release(menu, move |this, _, cx| closed(this, cx)),
+        ]);
+        cx.notify();
     }
 
     fn follow_focus(
