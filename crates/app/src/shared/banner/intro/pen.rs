@@ -157,7 +157,7 @@ impl Pen<'_> {
     /// A one-color SVG whose `canvas` units `m` takes to scene px. It is
     /// rasterized once, `rest` px wide, and only its transform moves: a new
     /// size per frame would fill GPUI's atlas.
-    fn sprite(
+    pub fn sprite(
         &mut self,
         path: &'static str,
         canvas: [f32; 2],

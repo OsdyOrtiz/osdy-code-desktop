@@ -1,13 +1,19 @@
 //! `database-connections.json`, the saved connections, and their passwords,
-//! which only go to the system's credential store: never a file.
+//! which only go to the system's credential store: never a file. An entry of its
+//! own in that list, `{"intro": "query"}`, is the last opening shown over them:
+//! not a connection, so a version that doesn't know it skips it.
 
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, Result, anyhow};
 use gentle_core::sql::connection::{Auth, Connection, parse};
 use gpui_kit::{App, Task};
+use serde_json::{Value, json};
 
 use crate::shared::data_dir;
+
+/// The key of the entry that isn't a connection.
+const INTRO: &str = "intro";
 
 pub fn path() -> Result<PathBuf> {
     let dir = data_dir::app().context("this system has no data directory")?;
@@ -25,22 +31,53 @@ pub fn update(path: &Path, change: impl FnOnce(&mut Vec<Connection>)) -> Result<
 
 /// A missing file is an empty list; one that can't be read is an error.
 pub fn load(path: &Path) -> Result<Vec<Connection>> {
-    let text = match std::fs::read_to_string(path) {
-        Ok(text) => text,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(error) => return Err(error).with_context(|| path.display().to_string()),
-    };
-    parse(&text).with_context(|| path.display().to_string())
+    parse(&read(path)?).with_context(|| path.display().to_string())
 }
 
-/// Written to a sibling and renamed over, and never over a file that can't be
-/// read: it may still be recovered by hand.
+fn read(path: &Path) -> Result<String> {
+    match std::fs::read_to_string(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok("[]".into()),
+        read => read.with_context(|| path.display().to_string()),
+    }
+}
+
+/// Every entry as it is, connections or not.
+fn entries(path: &Path) -> Result<Vec<Value>> {
+    serde_json::from_str(&read(path)?).with_context(|| path.display().to_string())
+}
+
+/// The name of the last opening shown over the list, whatever it says.
+pub fn last_intro(path: &Path) -> Option<String> {
+    let entries = entries(path).ok()?;
+    let name = entries.iter().find_map(|entry| entry.get(INTRO))?;
+    name.as_str().map(Into::into)
+}
+
+/// Every other entry stays as it is.
+pub fn keep_intro(path: &Path, name: &str) -> Result<()> {
+    let mut entries = entries(path)?;
+    entries.retain(|entry| entry.get(INTRO).is_none());
+    entries.push(json!({ INTRO: name }));
+    write(path, &entries)
+}
+
+/// The connections, leaving the last opening where it is.
 fn save(path: &Path, connections: &[Connection]) -> Result<()> {
-    load(path)?;
+    let intro = entries(path)?;
+    let intro = intro.into_iter().filter(|entry| entry.get(INTRO).is_some());
+    let connections = connections.iter().map(serde_json::to_value);
+    let mut entries = connections.collect::<Result<Vec<_>, _>>()?;
+    entries.extend(intro);
+    write(path, &entries)
+}
+
+/// Written to a sibling and renamed over. Never for a file that couldn't be
+/// read: it may still be recovered by hand.
+fn write(path: &Path, entries: &[Value]) -> Result<()> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    let json = serde_json::to_string_pretty(connections)?;
+    let json = serde_json::to_string_pretty(entries)?;
     let temp = path.with_extension("json.tmp");
     std::fs::write(&temp, json)
         .and_then(|()| std::fs::rename(&temp, path))
@@ -201,12 +238,49 @@ mod tests {
     }
 
     #[test]
+    fn the_last_opening_is_kept_beside_the_connections() {
+        let dir = Folder::new("intro");
+        let path = dir.0.join("database-connections.json");
+        assert_eq!(last_intro(&path), None);
+        keep_intro(&path, "query").unwrap();
+        assert_eq!(last_intro(&path).as_deref(), Some("query"));
+        assert_eq!(load(&path).unwrap(), []);
+
+        // A file from before it, with an entry only another version reads.
+        let other = json!({ "id": "9", "server": "x", "auth": { "kind": "entra" } });
+        let old = [
+            serde_json::to_value(connection("a")).unwrap(),
+            other.clone(),
+        ];
+        std::fs::write(&path, serde_json::to_string(&old).unwrap()).unwrap();
+        assert_eq!(last_intro(&path), None);
+        keep_intro(&path, "query").unwrap();
+        keep_intro(&path, "join").unwrap();
+        let kept = [old[0].clone(), other, json!({ "intro": "join" })];
+        assert_eq!(entries(&path).unwrap(), kept);
+
+        // Saving a connection leaves it there.
+        let list = update(&path, |list| list.push(connection("b"))).unwrap();
+        assert_eq!(list, [connection("a"), connection("b")]);
+        assert_eq!(load(&path).unwrap(), list);
+        assert_eq!(last_intro(&path).as_deref(), Some("join"));
+
+        // A value that isn't a name is replaced.
+        std::fs::write(&path, r#"[{"intro":{"a":1}}]"#).unwrap();
+        assert_eq!(last_intro(&path), None);
+        keep_intro(&path, "query").unwrap();
+        assert_eq!(entries(&path).unwrap(), [json!({ "intro": "query" })]);
+    }
+
+    #[test]
     fn a_damaged_file_is_an_error_and_is_not_overwritten() {
         let dir = Folder::new("damaged");
         let path = dir.0.join("database-connections.json");
         std::fs::write(&path, "[{\"id\":").unwrap();
         assert!(load(&path).is_err());
         assert!(save(&path, &[connection("a")]).is_err());
+        assert_eq!(last_intro(&path), None);
+        assert!(keep_intro(&path, "query").is_err());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "[{\"id\":");
     }
 }
