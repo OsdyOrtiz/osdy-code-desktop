@@ -32,7 +32,7 @@ mod bar;
 mod cell;
 mod compose;
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
 
 pub(super) use bar::{line, mark};
 pub(super) use cell::{

@@ -1007,6 +1007,29 @@ pub fn segmented(
     selected: Option<usize>,
     on_select: impl Fn(&usize, &mut gpui_kit::Window, &mut App) + 'static,
 ) -> Div {
+    let options = labels.iter().map(|label| (None, *label));
+    segments(id, options, selected, false, on_select)
+}
+
+/// [`segmented`] with an icon before each label or, `compact`, in its place.
+pub fn icon_segmented(
+    id: &'static str,
+    options: &[(IconName, &'static str)],
+    selected: Option<usize>,
+    compact: bool,
+    on_select: impl Fn(&usize, &mut Window, &mut App) + 'static,
+) -> Div {
+    let options = options.iter().map(|(icon, label)| (Some(*icon), *label));
+    segments(id, options, selected, compact, on_select)
+}
+
+fn segments(
+    id: &'static str,
+    options: impl Iterator<Item = (Option<IconName>, &'static str)>,
+    selected: Option<usize>,
+    compact: bool,
+    on_select: impl Fn(&usize, &mut Window, &mut App) + 'static,
+) -> Div {
     use gpui_kit::{InteractiveElement as _, StatefulInteractiveElement as _};
     let on_select = std::rc::Rc::new(on_select);
     div()
@@ -1019,10 +1042,10 @@ pub fn segmented(
         .bg(well())
         .border_1()
         .border_color(border())
-        .children(labels.iter().enumerate().map(|(i, label)| {
+        .children(options.enumerate().map(|(i, (icon, label))| {
             let active = Some(i) == selected;
             let on_select = on_select.clone();
-            div()
+            let option = div()
                 .id((id, i))
                 .debug_selector(move || format!("{id}-{i}"))
                 .px_2p5()
@@ -1035,8 +1058,19 @@ pub fn segmented(
                 .when(!active, |d| {
                     d.text_color(muted()).hover(|d| d.text_color(fg()))
                 })
-                .on_click(move |_, window, cx| on_select(&i, window, cx))
-                .child(*label)
+                .on_click(move |_, window, cx| on_select(&i, window, cx));
+            let Some(icon) = icon else {
+                return option.child(label);
+            };
+            let option = option
+                .flex()
+                .items_center()
+                .gap_1p5()
+                .child(Icon::new(icon).xsmall());
+            match compact {
+                true => option.tooltip(move |window, cx| tooltip(label).build(window, cx)),
+                false => option.child(label),
+            }
         }))
 }
 

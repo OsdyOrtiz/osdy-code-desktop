@@ -74,6 +74,8 @@ pub(super) struct Query {
     number: usize,
     pub(super) script: Script,
     pub(super) results: Results,
+    /// Their pane gives its height to the editor.
+    pub(super) results_hidden: bool,
     pub(super) plan: Planning,
     /// What of it the editor has marked.
     pub(super) marked: Marked,
@@ -104,6 +106,7 @@ impl Query {
             number,
             script: Script::new(id, String::new(), None, Encoding::default(), window, cx),
             results: Results::new(),
+            results_hidden: false,
             plan: Planning::default(),
             marked: Marked::default(),
             run: None,
@@ -166,6 +169,28 @@ impl DatabaseView {
 
     pub(super) fn query_by_id(&mut self, id: usize) -> Option<&mut Query> {
         self.queries.iter_mut().find(|query| query.id == id)
+    }
+
+    pub(super) fn toggle_results(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Behind a diagram or the connections nobody would see it.
+        if self.picking || self.shown_page.is_some() {
+            return;
+        }
+        let query = self.query_mut();
+        query.results_hidden = !query.results_hidden;
+        if query.results_hidden {
+            // The keyboard may have been in them.
+            self.focus_content(window, cx);
+        }
+        cx.notify();
+    }
+
+    /// Where a question is about to say that changes to rows are lost.
+    pub(super) fn show_changes(&mut self, cx: &mut Context<Self>) {
+        for query in &mut self.queries {
+            query.results_hidden &= query.results.changes(cx) == 0;
+        }
+        cx.notify();
     }
 
     /// Run `sql`, a plain `SELECT`, in a new query and edit its rows.
@@ -303,6 +328,7 @@ impl DatabaseView {
             return self.close_query_now(id, window, cx);
         }
         let title = t("Close “{name}”?").replace("{name}", &query.name());
+        self.show_changes(cx);
         let this = cx.weak_entity();
         window.open_alert_dialog(cx, move |alert, _, _| {
             let this = this.clone();
@@ -466,6 +492,7 @@ impl DatabaseView {
                     query.database = Some(finished.database.clone());
                 }
                 query.open_transaction = finished.open_transaction;
+                query.results_hidden &= !finished.failed;
                 let run = query.run.take();
                 if run.as_ref().is_some_and(Run::is_estimate) {
                     self.plan_ended(id, &finished, window, cx);

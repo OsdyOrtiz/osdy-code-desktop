@@ -22,6 +22,7 @@ use gpui_kit::*;
 pub(super) use self::sort::Arranged;
 use self::sort::{Sort, follow_column};
 use super::agent::Shared;
+use super::chart::{Charting, Kept};
 use super::driver::{self, Finished};
 use super::edits::{
     Edits, KeepAndDown, KeepAndLeft, KeepAndNext, KeepAndPrevious, KeepAndRight, KeepAndUp, Mode,
@@ -34,6 +35,8 @@ use crate::shared::i18n::t;
 use crate::shared::ui;
 
 mod sort;
+#[cfg(test)]
+mod tests;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Tab {
@@ -101,6 +104,8 @@ pub(super) struct Results {
     batch: Option<Source>,
     /// How each of `sets` that was shown is drawn, by its place.
     drawn: HashMap<usize, Drawn>,
+    /// How the last results in each place were charted.
+    charted: HashMap<usize, Kept>,
     pub(super) messages: Vec<Entry>,
     list: ListState,
     pub(super) finished: Option<Finished>,
@@ -110,6 +115,7 @@ pub(super) struct Results {
 pub(super) struct Drawn {
     pub(super) grid: Entity<TableState<Grid>>,
     pub(super) filter: Filter,
+    pub(super) chart: Charting,
     /// Its rows are being sorted. Dropping it ignores the answer.
     sorting: Option<Task<()>>,
     /// Other rows are about to take the place of its own.
@@ -147,6 +153,7 @@ impl Results {
             ran: None,
             batch: None,
             drawn: HashMap::new(),
+            charted: HashMap::new(),
             messages: Vec::new(),
             list: ListState::new(0, ListAlignment::Top, px(200.)),
             finished: None,
@@ -155,9 +162,14 @@ impl Results {
 
     /// A new run starts; the tab stays until it has something to show.
     pub(super) fn start(&mut self, ran: Ran) {
+        let mut charted = std::mem::take(&mut self.charted);
+        for (at, drawn) in &self.drawn {
+            charted.insert(*at, drawn.chart.keep(&self.sets[*at]));
+        }
         *self = Self {
             tab: self.tab,
             ran: Some(ran),
+            charted,
             ..Self::new()
         };
     }
@@ -176,6 +188,11 @@ impl Results {
     /// What gave the shown result.
     pub(super) fn source(&self) -> Option<&Source> {
         self.sources.get(self.shown)?.as_ref()
+    }
+
+    /// How the shown result is drawn.
+    pub(super) fn drawn_now(&self) -> Option<&Drawn> {
+        self.drawn.get(&self.shown)
     }
 
     pub(super) fn mode(&self) -> Option<&Mode> {
@@ -492,6 +509,18 @@ impl Grid {
             filtered: self.left.is_some(),
             columns: self.order.clone(),
             changes: None,
+        }
+    }
+
+    /// What a chart of it is of: what the grid shows, whatever its order.
+    pub(super) fn charted(&self) -> Part {
+        let edits = self.edits.as_ref().map(|edits| &edits.changes);
+        Part {
+            set: self.set.clone(),
+            rows: self.left.as_ref().map(|left| left.rows.clone()),
+            filtered: self.left.is_some(),
+            columns: (0..self.set.columns.len()).collect(),
+            changes: edits.filter(|changes| !changes.is_empty()).cloned(),
         }
     }
 
@@ -911,7 +940,7 @@ fn row_menu(menu: Menu, state: &WeakEntity<TableState<Grid>>, painted: &Painted,
 }
 
 /// A sentence in the middle of an empty area.
-fn hint(text: impl Into<SharedString>) -> Div {
+pub(super) fn hint(text: impl Into<SharedString>) -> Div {
     div()
         .size_full()
         .flex()
@@ -996,7 +1025,9 @@ impl DatabaseView {
             return;
         };
         query.results.shown = at;
+        let charted = query.results.charted.remove(&at);
         query.results.drawn.entry(at).or_insert_with(|| {
+            let chart = Charting::new(charted, &set, cx);
             let grid = Grid::new(set, view, window);
             let grid = cx.new(|cx| {
                 TableState::new(grid, window, cx)
@@ -1014,6 +1045,7 @@ impl DatabaseView {
             Drawn {
                 grid,
                 filter,
+                chart,
                 sorting: None,
                 replacing: None,
                 mode: Mode::Off,
@@ -1045,9 +1077,12 @@ impl DatabaseView {
         });
     }
 
-    pub(super) fn render_results(&self, cx: &mut Context<Self>) -> Div {
+    pub(super) fn render_results(&self, window: &Window, cx: &mut Context<Self>) -> Div {
         let query = self.query();
         let results = &query.results;
+        // In the place of the grid.
+        let chart = results.charting();
+        let grid = results.tab == Tab::Results && chart.is_none();
         let view = cx.weak_entity();
         let tabs = ui::segmented(
             "database-results-tabs",
@@ -1061,6 +1096,7 @@ impl DatabaseView {
             },
         );
         let body = match results.tab {
+            Tab::Results if let Some(chart) = chart => self.render_chart(chart, window, cx),
             Tab::Results => match results.grid() {
                 Some(grid) => div()
                     .size_full()
@@ -1114,6 +1150,7 @@ impl DatabaseView {
             Tab::Plan => self.render_plan(cx),
         };
         v_flex()
+            .debug_selector(|| "database-results".into())
             .size_full()
             .min_h_0()
             .child(
@@ -1129,7 +1166,8 @@ impl DatabaseView {
                     })
                     .child(tabs)
                     .when(results.tab == Tab::Results, |d| {
-                        d.children(self.render_picker(cx))
+                        d.children(self.render_view_switch(cx))
+                            .children(self.render_picker(cx))
                     })
                     .when(results.tab == Tab::Plan, |d| {
                         d.children(self.render_plan_kind())
@@ -1143,14 +1181,13 @@ impl DatabaseView {
                     .when(results.tab == Tab::Plan, |d| {
                         d.children(self.render_plan_actions(cx))
                     })
-                    .when(results.tab == Tab::Results, |d| {
+                    .children(self.render_picture_buttons(cx))
+                    .when(grid, |d| {
                         d.child(self.render_edit_toggle(cx))
                             .child(self.render_share(cx))
                     }),
             )
-            .when(results.tab == Tab::Results, |d| {
-                d.children(self.render_edit_bar(cx))
-            })
+            .when(grid, |d| d.children(self.render_edit_bar(cx)))
             .child(match results.tab {
                 // Only its diagram is in a well.
                 Tab::Plan => div().flex_1().min_h_0().child(body),
@@ -1203,7 +1240,8 @@ impl DatabaseView {
                     })
                 })
         });
-        let cut = set.truncated().then(|| {
+        // The chart says it itself.
+        let cut = (set.truncated() && results.charting().is_none()).then(|| {
             let text = t("Showing the first {shown} of {total} rows")
                 .replace("{shown}", &set.rows.len().to_string())
                 .replace("{total}", &set.total.to_string());

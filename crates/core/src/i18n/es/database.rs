@@ -1003,6 +1003,66 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
         "Inserts, updates or deletes each row as it matches." => {
             "Inserta, actualiza o elimina cada fila según corresponda."
         }
+        "Show the results ({shortcut})" => "Mostrar los resultados ({shortcut})",
+        "Hide the results ({shortcut})" => "Ocultar los resultados ({shortcut})",
+        "Grid" => "Grilla",
+        "Row count" => "Cantidad de filas",
+        "Sum" => "Suma",
+        "Average" => "Promedio",
+        "Minimum" => "Mínimo",
+        "Maximum" => "Máximo",
+        "Number of values" => "Cantidad de valores",
+        "{list} and {last}" => "{list} y {last}",
+        "{aggregate} of {columns} by {x}" => "{aggregate} de {columns} por {x}",
+        "{columns} by {x}" => "{columns} por {x}",
+        "{count} values of {x}" => "{count} valores de {x}",
+        "The {shown} largest of {count}" => "Los {shown} mayores de {count}",
+        "the others add up to {value}" => "los demás suman {value}",
+        "the others average {value}" => "los demás promedian {value}",
+        "the least of the others is {value}" => "el mínimo de los demás es {value}",
+        "the most of the others is {value}" => "el máximo de los demás es {value}",
+        "See them all" => "Ver todos",
+        "See the {count} largest" => "Ver los {count} mayores",
+        "Only with the first {shown} of {total} rows: the totals can be larger" => {
+            "Solo con las primeras {shown} de {total} filas: los totales pueden ser mayores"
+        }
+        "Only with the first {shown} of {total} rows: the values can change" => {
+            "Solo con las primeras {shown} de {total} filas: los valores pueden cambiar"
+        }
+        "With the filter: {shown} of {count} rows" => "Con el filtro: {shown} de {count} filas",
+        "With the changes to the rows that aren't written yet" => {
+            "Con los cambios a las filas que aún no se escriben"
+        }
+        "{y} can hardly be seen at this scale: chart it alone" => {
+            "{y} casi no se ve en esta escala: grafícala sola"
+        }
+        "{count} row without {x} isn't drawn" => "{count} fila sin {x} no se dibuja",
+        "{count} rows without {x} aren't drawn" => "{count} filas sin {x} no se dibujan",
+        "no value" => "sin valor",
+        "The image has only the first ones" => "La imagen solo tiene los primeros",
+        "Image copied" => "Imagen copiada",
+        "The image couldn't be made: {error}" => "No se pudo hacer la imagen: {error}",
+        "Copy image" => "Copiar imagen",
+        "Save image…" => "Guardar imagen…",
+        "Bars" => "Barras",
+        "Horizontal bars" => "Horizontales",
+        "Lines" => "Líneas",
+        "X axis" => "Eje X",
+        "Y axis" => "Eje Y",
+        "{x} repeats:" => "{x} se repite:",
+        "Automatic" => "Automático",
+        "Go back to what the app picks by itself" => "Volver a lo que la app elige sola",
+        "Working out the chart…" => "Calculando el gráfico…",
+        "There are no rows to chart." => "No hay filas para graficar.",
+        "This result has no numeric columns" => "Este resultado no tiene columnas numéricas",
+        "A chart needs one for the Y axis. You can also count how many rows there are of each value." => {
+            "Un gráfico necesita una para el eje Y. También puedes contar cuántas filas hay de cada valor."
+        }
+        "Count rows by {x}" => "Contar filas por {x}",
+        "Back to the grid" => "Volver a la grilla",
+        "{title}. {count} values. The arrows read them one by one." => {
+            "{title}. {count} valores. Con las flechas se leen uno por uno."
+        }
         _ => return None,
     })
 }

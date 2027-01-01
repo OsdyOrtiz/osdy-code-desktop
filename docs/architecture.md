@@ -284,6 +284,7 @@ database/
 ├── query.rs, script.rs, tabs.rs       # a query, its editor and toolbar; editing.rs and completion.rs change the text
 ├── status.rs, environment.rs          # the bar under a query, and how a connection's environment looks everywhere
 ├── results.rs, filter.rs, export.rs   # the grid, whose order is in results/sort.rs; edits.rs keeps the changes to its rows
+├── chart.rs                           # the grid's rows as a chart: what is drawn of them; chart/ has the layout (plot.rs) and the controls (view.rs)
 ├── plan.rs                            # a query's execution plan: its states; plan/ has the diagram, the tab and its sentences
 ├── diagram.rs, design.rs              # tabs beside the queries that aren't one
 ├── library.rs                         # history and favorites
@@ -292,6 +293,12 @@ database/
 ```
 
 **The grid's rows and columns** are seen filtered, sorted (a click on a header: ascending, descending, the result's own order) and moved (dragging a header), in memory and until the query runs again. The kit counts them as they are seen; values, types and changes go by their place in the result. `Grid::row` and `Grid::data_column` go from one to the other, `Grid::find` and `Grid::view_column` back, and nothing else converts them: a wrong column would be written to the database. The order can change between a frame and a click on it, so what the pointer does (select, open, a menu) is for the row and column that were painted there (`Painted`), and nothing if they are gone. Copies, exports and what is shared have the order that is seen, and the script that writes the changes has the result's. Sorting uses the values the result had, so a row stays where it is while it is typed in.
+
+**A result's chart** (`chart.rs`) is of what the grid shows, as its copies and exports are: the rows its filter leaves, with the changes not written yet, and its caption says both. Order doesn't count: sorting rows or moving columns neither changes the choice nor works it out again. What the app picks by itself (`gentle_core::sql::chart`) is from the whole result, so that looking for rows doesn't turn bars into a line. The person's choice stays with its result, and passes to the next run's result in the same place if it has the same columns. It is worked out on a background thread, and only when the rows, the changes or the choice are others; `Plot` is laid out again only for another size. Of horizontal bars only the rows in sight are drawn, and of a line, or of bars thinner than a pixel, its outline.
+
+The plot is a list of shapes, painted in the window (`paint`) or written as SVG and rasterized for the image to copy or save (`svg`): both are the same picture. It isn't generative UI's painter (`genui/chart.rs`), which goes with its panels' tweens and hit-testing, always starts from values with no gaps and has no horizontal bars. What both need, the axis, is shared in `gentle_core::genui::chart::Axis`.
+
+**The results pane** can be hidden, in each query (`Query::results_hidden`), which leaves its height to the editor. What needs it to be seen shows it again: a run, a plan, an error and a question about changes to rows that would be lost.
 
 **Two ways of running.** A query's script is the person's: it runs on the query's connection and goes on after an error, as in Management Studio. A form's script is the app's: it runs on a connection of the form's own and stops at the first error.
 

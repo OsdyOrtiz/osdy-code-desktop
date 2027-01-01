@@ -232,6 +232,7 @@ Surface order, back to front: window (`window_bg`) → `panel` → `card` (`surf
 | `section_label(text)` | 10 px `SEMIBOLD` in `faint`, uppercase | Heading of a group. |
 | `field()` | 34 px row, `well`, `border_strong` border | Frame for `Input::new(..).appearance(false)`, with an optional icon on the left. |
 | `segmented(id, labels, selected, on_select)` | Text options inside a `well` | Two- or three-option toggles ("This project / All projects"). |
+| `icon_segmented(id, options, selected, compact, on_select)` | The same with an icon before each label; `compact` leaves only the icons, with their labels as tooltips | A choice of views or kinds that has to fit a narrow pane (Grid / Chart). |
 | `island(cx)` | Opaque floating card, radius 18, `border_strong().opacity(0.8)` border, shadow with `backdrop()` | Composer menus, chip cards, task island, onboarding groups. |
 | `screen(width)` + `screen_header()` | Veil + centered panel; header row | Every overlay screen (see Patterns). |
 

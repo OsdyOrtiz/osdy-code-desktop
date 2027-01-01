@@ -8,7 +8,8 @@
 //! saved list and form (`connections`), with an opening over it (`intro`), its objects (`explorer`), its `forms`
 //! and its queries (`query`): each with a connection of its own, its `script`
 //! with what edits it (`editing`) and completes it (`completion`, from the
-//! `names` its database holds), its `results`, the `filter` over them, what
+//! `names` its database holds), its `results`, also as a
+//! `chart`, the `filter` over them, what
 //! shares them (`export`), the `status` bar under them, the execution
 //! `plan` beside them, the changes to its rows (`edits`) and its current
 //! database (`databases`). `tabs` draws the queries' tabs and toolbar, `diagram`
@@ -18,6 +19,7 @@
 //! looks in a database's names and code. Over all of it goes `agent`, the assistant.
 
 mod agent;
+mod chart;
 mod completion;
 mod connections;
 mod databases;

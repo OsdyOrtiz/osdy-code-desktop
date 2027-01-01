@@ -43,6 +43,8 @@ actions!(
         EstimatePlan,
         /// Run it, and how the server did it.
         RunWithPlan,
+        /// Give the results' height to the editor, or back.
+        ToggleResults,
         /// Copy the grid's selected cell.
         CopyCell
     ]
@@ -70,6 +72,8 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new(key("cmd-l", "ctrl-l"), EstimatePlan, Some(CONTEXT)),
         KeyBinding::new(with_plan, RunWithPlan, Some(CONTEXT)),
         KeyBinding::new(with_plan, RunWithPlan, Some("GentleDatabase > Input")),
+        // As in Management Studio.
+        KeyBinding::new(key("cmd-r", "ctrl-r"), ToggleResults, Some(CONTEXT)),
         KeyBinding::new(key("cmd-s", "ctrl-s"), SaveScript, Some(CONTEXT)),
         KeyBinding::new(key("cmd-c", "ctrl-c"), CopyCell, Some(GRID)),
     ]);
@@ -632,6 +636,7 @@ impl DatabaseView {
         if lines.is_empty() {
             return self.disconnect_now(window, cx);
         }
+        self.show_changes(cx);
         let this = cx.weak_entity();
         window.open_alert_dialog(cx, move |alert, _, _| {
             let this = this.clone();
@@ -798,6 +803,7 @@ impl Render for DatabaseView {
         self.search.sync_language(window, cx);
         self.draw_diagrams(window, cx);
         self.prepare_plan(window, cx);
+        self.prepare_chart(window, cx);
         if let Some(filter) = self.query_mut().results.filter() {
             filter.sync_language(window, cx);
         }
@@ -806,7 +812,7 @@ impl Render for DatabaseView {
                 .size_full()
                 .child(self.render_connections(window, cx))
         } else {
-            self.beside_explorer(self.render_query(cx), cx)
+            self.beside_explorer(self.render_query(window, cx), cx)
         };
         div()
             .key_context(CONTEXT)
@@ -817,6 +823,9 @@ impl Render for DatabaseView {
             }))
             .on_action(cx.listener(|this, _: &RunWithPlan, window, cx| {
                 this.start_script(Some(Plans::Actual), window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ToggleResults, window, cx| {
+                this.toggle_results(window, cx);
             }))
             .on_action(cx.listener(Self::save_script))
             .relative()

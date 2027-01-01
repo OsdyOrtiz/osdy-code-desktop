@@ -242,6 +242,7 @@ impl DatabaseView {
                         .to_owned(),
                 );
             }
+            self.show_changes(cx);
             self.ask_to_run(id, (sql, first, plans), &findings, lines, window, cx);
         }
     }
@@ -271,6 +272,7 @@ impl DatabaseView {
             Some(_) => query.plan.start(&sql, first, query.database.as_deref()),
             None => query.plan = Planning::default(),
         }
+        query.results_hidden = false;
         let estimate = plans == Some(Plans::Estimated);
         if !estimate {
             query.results.start(Ran::new(&sql, connection));
