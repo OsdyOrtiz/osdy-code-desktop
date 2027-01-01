@@ -552,6 +552,28 @@ fn wild_numbers_stay_numbers() {
 }
 
 #[test]
+fn a_shared_plan_has_no_password() {
+    let plan = doc(&simple(
+        "SELECT a FROM t WHERE Password = 's3cret-word' AND b = 'x'",
+        1.0,
+        "<ParameterList><ColumnReference Column=\"@password\" \
+         ParameterCompiledValue=\"'s3cret-word'\"/></ParameterList>\
+         <RelOp PhysicalOp=\"Filter\" LogicalOp=\"Filter\" EstimateRows=\"1\" \
+         EstimatedTotalSubtreeCost=\"1\"><Filter><Predicate><ScalarOperator \
+         ScalarString=\"[t].[Password]='s3cret-word'\"/></Predicate></Filter></RelOp>",
+    ));
+    let share = Plan::parse(&[plan]).unwrap().statements[0].to_share();
+    assert!(!share.text.contains("s3cret-word"), "{}", share.text);
+    assert!(
+        !share
+            .literals
+            .iter()
+            .any(|l| l.value.contains("s3cret-word"))
+    );
+    assert!(share.literals.iter().any(|l| l.value == "'x'"));
+}
+
+#[test]
 fn every_phrase_is_offered_for_translation() {
     let all: Vec<_> = phrases().collect();
     for operator in one(&overdue()).operators {

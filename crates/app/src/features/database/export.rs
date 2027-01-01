@@ -45,6 +45,7 @@ impl Format {
 }
 
 /// A result as its grid has it.
+#[derive(Clone)]
 pub(super) struct Part {
     pub(super) set: Arc<ResultSet>,
     /// By their place, in the grid's order; `None`: all of them, in their own.
@@ -59,7 +60,7 @@ pub(super) struct Part {
 
 impl Part {
     /// Not on the window's thread: it copies the rows.
-    fn taken(&self) -> Cow<'_, ResultSet> {
+    pub(super) fn taken(&self) -> Cow<'_, ResultSet> {
         if let Some(changes) = &self.changes {
             return Cow::Owned(self.changed(changes));
         }
@@ -157,10 +158,26 @@ impl DatabaseView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let made = move || {
+            let (bytes, cut) = format.write(&part.taken()).map_err(|e| e.to_string())?;
+            Ok((bytes, missing(&part, cut)))
+        };
+        self.save_as(format.extension(), made, window, cx);
+    }
+
+    /// Save what `made` gives, off the window's thread, in a file the person
+    /// picks; with it, what the file doesn't have.
+    pub(super) fn save_as(
+        &mut self,
+        extension: &str,
+        made: impl FnOnce() -> Result<(Vec<u8>, Vec<String>), String> + Send + 'static,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let query = self.query();
         let file = query.script.file.as_ref().and_then(|file| file.file_stem());
         let name = file.map_or_else(|| query.name(), |name| name.to_string_lossy().into_owned());
-        let name = format!("{name}.{}", format.extension());
+        let name = format!("{name}.{extension}");
         let picked = cx.prompt_for_new_path(&self.folder(), Some(&name));
         cx.spawn_in(window, async move |this, cx| {
             let Ok(Ok(Some(path))) = picked.await else {
@@ -169,9 +186,9 @@ impl DatabaseView {
             let (path, written) = cx
                 .background_executor()
                 .spawn(async move {
-                    let written = (format.write(&part.taken())).and_then(|(bytes, cut)| {
-                        std::fs::write(&path, bytes)?;
-                        Ok(missing(&part, cut))
+                    let written = made().and_then(|(bytes, missing)| {
+                        std::fs::write(&path, bytes).map_err(|e| e.to_string())?;
+                        Ok(missing)
                     });
                     (path.display().to_string(), written)
                 })
@@ -189,7 +206,7 @@ impl DatabaseView {
                     Err(error) => Notification::warning(
                         Message::with(
                             "Couldn't save {path}: {error}",
-                            [("{path}", path), ("{error}", error.to_string())],
+                            [("{path}", path), ("{error}", error)],
                         )
                         .render(),
                     ),

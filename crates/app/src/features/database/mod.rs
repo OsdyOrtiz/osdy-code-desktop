@@ -1,14 +1,18 @@
 //! The Database screen: SQL Server through Microsoft's TDS driver, one for the
 //! window and outside every workspace. One thread per connection (`driver`),
 //! its values as text (`values`) and the saved connections (`store`), whose
-//! passwords only live in the system's credential store.
+//! passwords only live in the system's credential store. What a connection is
+//! marked as looks the same everywhere (`environment`).
 //!
 //! `screen` holds a `view` per server, switched in `servers`. A server has its
-//! saved list and form (`connections`), with an opening over it (`intro`), its objects (`explorer`), its `forms`
+//! saved list and form (`connections`, with a `memory_project` for the
+//! assistant), with an opening over it (`intro`), its objects (`explorer`), its `forms`
 //! and its queries (`query`): each with a connection of its own, its `script`
 //! with what edits it (`editing`) and completes it (`completion`, from the
-//! `names` its database holds), its `results`, the `filter` over them, what
-//! shares them (`export`), the changes to its rows (`edits`) and its current
+//! `names` its database holds), its `results`, also as a
+//! `chart`, the `filter` over them, what
+//! shares them (`export`), the `status` bar under them, the execution
+//! `plan` beside them, the changes to its rows (`edits`) and its current
 //! database (`databases`). `tabs` draws the queries' tabs and toolbar, `diagram`
 //! a database's tables and `design` one table's columns, each in one of those
 //! tabs, and `library` keeps the scripts
@@ -16,6 +20,7 @@
 //! looks in a database's names and code. Over all of it goes `agent`, the assistant.
 
 mod agent;
+mod chart;
 mod completion;
 mod connections;
 mod databases;
@@ -24,19 +29,23 @@ mod diagram;
 mod driver;
 mod editing;
 mod edits;
+mod environment;
 mod explorer;
 mod export;
 mod filter;
 mod forms;
 mod intro;
 mod library;
+mod memory_project;
 mod names;
+mod plan;
 mod query;
 mod results;
 mod screen;
 mod script;
 mod search;
 mod servers;
+mod status;
 mod store;
 mod tabs;
 #[cfg(test)]

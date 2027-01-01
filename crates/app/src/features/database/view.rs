@@ -3,6 +3,7 @@
 
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use async_channel::Receiver;
 use gentle_core::sql::connection::{Auth, Connection};
@@ -19,7 +20,7 @@ use super::connections::{Connections, Secret};
 use super::databases::{self, Databases};
 use super::design::{self, LOST_DESIGN, TableDesign};
 use super::diagram::{self, Diagram};
-use super::driver::{Driver, Event, Problem, ProblemKind, Session};
+use super::driver::{Driver, Event, Plans, Problem, ProblemKind, Session};
 use super::explorer::{self, Explorer};
 use super::library::{self, Library};
 use super::names::AllNames;
@@ -38,6 +39,12 @@ actions!(
         /// Run the selection, or the whole script.
         RunScript,
         SaveScript,
+        /// How the server would do it, without running it.
+        EstimatePlan,
+        /// Run it, and how the server did it.
+        RunWithPlan,
+        /// Give the results' height to the editor, or back.
+        ToggleResults,
         /// Copy the grid's selected cell.
         CopyCell
     ]
@@ -56,11 +63,17 @@ pub fn bind_keys(cx: &mut App) {
         }
     };
     let run = key("cmd-enter", "ctrl-enter");
+    let with_plan = key("cmd-shift-enter", "ctrl-shift-enter");
     cx.bind_keys([
         KeyBinding::new(run, RunScript, Some(CONTEXT)),
         // The editor's own meaning for it, a new line, gives way.
         KeyBinding::new(run, RunScript, Some("GentleDatabase > Input")),
         KeyBinding::new("f5", RunScript, Some(CONTEXT)),
+        KeyBinding::new(key("cmd-l", "ctrl-l"), EstimatePlan, Some(CONTEXT)),
+        KeyBinding::new(with_plan, RunWithPlan, Some(CONTEXT)),
+        KeyBinding::new(with_plan, RunWithPlan, Some("GentleDatabase > Input")),
+        // As in Management Studio.
+        KeyBinding::new(key("cmd-r", "ctrl-r"), ToggleResults, Some(CONTEXT)),
         KeyBinding::new(key("cmd-s", "ctrl-s"), SaveScript, Some(CONTEXT)),
         KeyBinding::new(key("cmd-c", "ctrl-c"), CopyCell, Some(GRID)),
     ]);
@@ -88,6 +101,9 @@ pub(super) enum ViewEvent {
     Agent,
     /// Let the assistant read what is shown, or no longer.
     Share(Shared),
+    /// Let it read the plan shown, as the person saw what it takes, and ask it
+    /// to explain it.
+    Explain(Arc<str>),
     /// Move the screen to a window of its own.
     OwnWindow,
 }
@@ -375,7 +391,7 @@ impl DatabaseView {
     /// and what each is, in words.
     pub(super) fn own_sessions(&self) -> Vec<(i32, String)> {
         let queries = self.queries.iter().filter_map(|query| {
-            let id = query.link.as_ref()?.server_id?;
+            let id = query.link.as_ref()?.on.as_ref()?.id;
             let name = match query.open_transaction {
                 true => t("{query} (open transaction)").replace("{query}", &query.name()),
                 false => query.name(),
@@ -400,6 +416,14 @@ impl DatabaseView {
                 Some(&connection.id)
             }
             Link::Off => self.selected.as_deref(),
+        }
+    }
+
+    /// The connection that `link` uses or, without one, the one it would.
+    pub(super) fn shown_connection(&self) -> Option<&Connection> {
+        match &self.link {
+            Link::Connecting { connection, .. } | Link::On { connection, .. } => Some(connection),
+            Link::Off => self.connection.as_ref(),
         }
     }
 
@@ -575,6 +599,9 @@ impl DatabaseView {
         {
             on.name.clone_from(&connection.name);
             on.production = connection.production;
+            on.environment = connection.environment;
+            on.color = connection.color;
+            on.memory_project.clone_from(&connection.memory_project);
         }
         self.selected = Some(connection.id.clone());
         self.connection = Some(connection.clone());
@@ -610,6 +637,7 @@ impl DatabaseView {
         if lines.is_empty() {
             return self.disconnect_now(window, cx);
         }
+        self.show_changes(cx);
         let this = cx.weak_entity();
         window.open_alert_dialog(cx, move |alert, _, _| {
             let this = this.clone();
@@ -703,10 +731,6 @@ pub(super) fn sign_in(auth: &Auth) -> &str {
     }
 }
 
-pub(super) fn production_chip() -> Div {
-    ui::chip(t("Production"), ui::warning()).flex_none()
-}
-
 pub(super) fn connecting_line(server: &str) -> Div {
     h_flex()
         .min_w_0()
@@ -779,6 +803,8 @@ impl Render for DatabaseView {
         self.library.sync_language(window, cx);
         self.search.sync_language(window, cx);
         self.draw_diagrams(window, cx);
+        self.prepare_plan(window, cx);
+        self.prepare_chart(window, cx);
         if let Some(filter) = self.query_mut().results.filter() {
             filter.sync_language(window, cx);
         }
@@ -787,12 +813,21 @@ impl Render for DatabaseView {
                 .size_full()
                 .child(self.render_connections(window, cx))
         } else {
-            self.beside_explorer(self.render_query(cx), cx)
+            self.beside_explorer(self.render_query(window, cx), cx)
         };
         div()
             .key_context(CONTEXT)
             .track_focus(&self.focus)
             .on_action(cx.listener(Self::run_script))
+            .on_action(cx.listener(|this, _: &EstimatePlan, window, cx| {
+                this.start_script(Some(Plans::Estimated), window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &RunWithPlan, window, cx| {
+                this.start_script(Some(Plans::Actual), window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ToggleResults, window, cx| {
+                this.toggle_results(window, cx);
+            }))
             .on_action(cx.listener(Self::save_script))
             .relative()
             .size_full()

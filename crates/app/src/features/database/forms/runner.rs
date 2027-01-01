@@ -25,10 +25,11 @@ use super::super::driver::{
     Driver, Event, Finished, Message as DriverMessage, OnError, Problem, Session,
 };
 use super::super::edits::check_database;
+use super::super::environment;
 use super::super::library::{done, outcome};
 use super::super::results::{Entry, affected, heading};
 use super::super::tabs::level_gutter;
-use super::super::view::{DatabaseView, Origin, connecting_line, production_chip, warn};
+use super::super::view::{DatabaseView, Origin, connecting_line, warn};
 use super::fields::line;
 use crate::shared::i18n::t;
 use crate::shared::ui;
@@ -249,9 +250,10 @@ pub(super) fn open_on<F: Page>(
                     .text_color(ui::muted())
                     .child(this.origin.connection.server.clone()),
             )
-            .when(this.origin.connection.production, |row| {
-                row.child(production_chip())
-            });
+            .children(environment::chip(
+                &this.origin.connection,
+                "database-form-environment",
+            ));
         let (by_key, closing) = (runner.clone(), runner.clone());
         dialog
             .title(title)
@@ -513,6 +515,8 @@ impl<F: Page> Runner<F> {
             Event::Message(message) if is_proof::<F>(&message) => self.written = true,
             Event::Message(message) => self.said.push(Entry::Said(message)),
             Event::Finished(finished) => self.finished(finished, window, cx),
+            // A form asks for none.
+            Event::Plan(_) | Event::PlansCut | Event::NoPlans(_) => {}
         }
         cx.notify();
     }

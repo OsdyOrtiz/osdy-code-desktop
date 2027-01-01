@@ -303,6 +303,12 @@ impl DatabaseScreen {
                             agent.update(cx, |agent, cx| agent.turn_share(what, cx))
                         });
                     }
+                    ViewEvent::Explain(text) => {
+                        let (agent, text) = (this.agent.clone(), text.clone());
+                        window.defer(cx, move |window, cx| {
+                            agent.update(cx, |agent, cx| agent.explain_plan(text, window, cx));
+                        });
+                    }
                     ViewEvent::OwnWindow => cx.emit(DatabaseEvent::OwnWindow),
                     ViewEvent::Open(connection) => this.open(connection.clone(), window, cx),
                     ViewEvent::Edit(connection) => this.edit(connection.clone(), window, cx),

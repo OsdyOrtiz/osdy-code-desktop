@@ -666,6 +666,26 @@ pub fn chip(text: impl Into<SharedString>, color: Hsla) -> Div {
         .child(text.into())
 }
 
+/// How much of a tone [`wash`] has.
+const WASH: f32 = 0.15;
+
+/// A solid surface in `color`'s tone, for what is marked with it and has text
+/// on it: see [`ink_on`].
+pub fn wash(color: Hsla) -> Hsla {
+    popover_bg().blend(color.opacity(WASH))
+}
+
+/// `color` as text on the solid `surface`: itself or, when it wouldn't read
+/// (4.5:1), nudged by the least toward white or black.
+pub fn ink_on(color: Hsla, surface: Hsla) -> Hsla {
+    use gentle_core::contrast::{AA_TEXT, Rgb, readable};
+    let solid = |color: Hsla| {
+        let color = gpui_kit::Rgba::from(color);
+        Rgb([color.r, color.g, color.b].map(f64::from))
+    };
+    rgb(readable(solid(color), &[solid(surface)], AA_TEXT).to_hex()).into()
+}
+
 /// "Press ⌃C again to close" (`Ctrl+C` off macOS) for a double Ctrl+C's
 /// window (`gentle_core::double_interrupt::WINDOW`), placed by the pane that
 /// shows it: on the pane's own surface so it reads over its content, in the
@@ -987,6 +1007,29 @@ pub fn segmented(
     selected: Option<usize>,
     on_select: impl Fn(&usize, &mut gpui_kit::Window, &mut App) + 'static,
 ) -> Div {
+    let options = labels.iter().map(|label| (None, *label));
+    segments(id, options, selected, false, on_select)
+}
+
+/// [`segmented`] with an icon before each label or, `compact`, in its place.
+pub fn icon_segmented(
+    id: &'static str,
+    options: &[(IconName, &'static str)],
+    selected: Option<usize>,
+    compact: bool,
+    on_select: impl Fn(&usize, &mut Window, &mut App) + 'static,
+) -> Div {
+    let options = options.iter().map(|(icon, label)| (Some(*icon), *label));
+    segments(id, options, selected, compact, on_select)
+}
+
+fn segments(
+    id: &'static str,
+    options: impl Iterator<Item = (Option<IconName>, &'static str)>,
+    selected: Option<usize>,
+    compact: bool,
+    on_select: impl Fn(&usize, &mut Window, &mut App) + 'static,
+) -> Div {
     use gpui_kit::{InteractiveElement as _, StatefulInteractiveElement as _};
     let on_select = std::rc::Rc::new(on_select);
     div()
@@ -999,11 +1042,12 @@ pub fn segmented(
         .bg(well())
         .border_1()
         .border_color(border())
-        .children(labels.iter().enumerate().map(|(i, label)| {
+        .children(options.enumerate().map(|(i, (icon, label))| {
             let active = Some(i) == selected;
             let on_select = on_select.clone();
-            div()
+            let option = div()
                 .id((id, i))
+                .debug_selector(move || format!("{id}-{i}"))
                 .px_2p5()
                 .py_1()
                 .rounded_md()
@@ -1014,8 +1058,19 @@ pub fn segmented(
                 .when(!active, |d| {
                     d.text_color(muted()).hover(|d| d.text_color(fg()))
                 })
-                .on_click(move |_, window, cx| on_select(&i, window, cx))
-                .child(*label)
+                .on_click(move |_, window, cx| on_select(&i, window, cx));
+            let Some(icon) = icon else {
+                return option.child(label);
+            };
+            let option = option
+                .flex()
+                .items_center()
+                .gap_1p5()
+                .child(Icon::new(icon).xsmall());
+            match compact {
+                true => option.tooltip(move |window, cx| tooltip(label).build(window, cx)),
+                false => option.child(label),
+            }
         }))
 }
 
@@ -1977,6 +2032,25 @@ mod tests {
             }
         }
         assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    #[test]
+    fn text_on_a_washed_surface_meets_aa_in_every_theme() {
+        use gentle_core::contrast::{AA_TEXT, Rgb, ratio};
+        let solid = |color: Hsla| {
+            let color = gpui_kit::Rgba::from(color);
+            Rgb([color.r, color.g, color.b].map(f64::from))
+        };
+        for theme in crate::shared::themes::test_catalog() {
+            let p = Palette::new(&theme, Glass::DEFAULT);
+            for tone in [p.danger, p.success, p.teal, p.info, p.purple, p.muted] {
+                let surface = p.popover.blend(tone.opacity(WASH));
+                for text in [p.fg, p.muted, p.warning, tone] {
+                    let found = ratio(solid(ink_on(text, surface)), solid(surface));
+                    assert!(found >= AA_TEXT - 0.01, "{}: {found:.2}", theme.name);
+                }
+            }
+        }
     }
 
     #[test]

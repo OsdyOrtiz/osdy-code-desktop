@@ -8,8 +8,8 @@ use gentle_core::sql::rows::WRITTEN;
 use gpui_kit::component::WindowExt as _;
 // Not a glob: GPUI exports a `test` attribute that would shadow `#[test]`.
 use gpui_kit::{
-    Entity, Modifiers, MouseButton, MouseMoveEvent, Pixels, PlatformInput, Point, TestAppContext,
-    VisualTestContext, point, px,
+    Context, Entity, Modifiers, MouseButton, MouseMoveEvent, Pixels, PlatformInput, Point,
+    TestAppContext, VisualTestContext, Window, point, px,
 };
 
 use crate::features::database::driver::{Asked, Event, Message, OnError, Session};
@@ -19,9 +19,10 @@ use crate::features::database::query::tests::{
 use crate::features::database::tests::{
     Server, Temp, asks, click, disconnect, error, finished, run, session, write,
 };
-use crate::features::database::view::DatabaseView;
+use crate::features::database::view::{DatabaseView, RunScript};
 
-const SELECT: &str = "SELECT id, nombre, activo, total FROM clientes";
+pub(in crate::features::database) const SELECT: &str =
+    "SELECT id, nombre, activo, total FROM clientes";
 /// Name, type, whether it takes `NULL`, and whether the server gives it.
 const COLUMNS: &[(&str, &str, bool, bool)] = &[
     ("id", "int", false, true),
@@ -112,7 +113,12 @@ fn reply(
 }
 
 /// Run `sql` on `ventas`, answered with `ROWS`.
-fn ran(view: &Entity<DatabaseView>, cx: &mut VisualTestContext, server: &mut Server, sql: &str) {
+pub(in crate::features::database) fn ran(
+    view: &Entity<DatabaseView>,
+    cx: &mut VisualTestContext,
+    server: &mut Server,
+    sql: &str,
+) {
     write(view, cx, sql);
     run(view, cx);
     server.ran().unwrap();
@@ -127,7 +133,11 @@ fn ran(view: &Entity<DatabaseView>, cx: &mut VisualTestContext, server: &mut Ser
 }
 
 /// The result of `SELECT`, being edited.
-fn editing(view: &Entity<DatabaseView>, cx: &mut VisualTestContext, dialed: &Dialed) {
+pub(in crate::features::database) fn editing(
+    view: &Entity<DatabaseView>,
+    cx: &mut VisualTestContext,
+    dialed: &Dialed,
+) {
     editing_as(view, cx, dialed, described("clientes"));
 }
 
@@ -159,7 +169,11 @@ fn press(cx: &mut VisualTestContext, keys: &str) {
 }
 
 /// Type over a cell, and leave it with Enter.
-fn type_over(cx: &mut VisualTestContext, cell: &'static str, text: &str) {
+pub(in crate::features::database) fn type_over(
+    cx: &mut VisualTestContext,
+    cell: &'static str,
+    text: &str,
+) {
     click(cx, cell);
     cx.simulate_input(text);
     press(cx, "enter");
@@ -661,6 +675,29 @@ fn changes_not_written_are_asked_about(cx: &mut TestAppContext) {
     disconnect(&view, cx);
     press(cx, "enter");
     assert_eq!(pending(&view, cx), 0);
+}
+
+#[gpui_kit::test]
+fn a_question_about_changes_shows_them(cx: &mut TestAppContext) {
+    let temp = Temp::new();
+    let (view, cx, mut server, dialed) = start(cx, &temp);
+    ran(&view, cx, &mut server, SELECT);
+    editing(&view, cx, &dialed);
+    type_over(cx, "database-cell-0-2", "Eva");
+    type Ask = fn(&mut DatabaseView, &mut Window, &mut Context<DatabaseView>);
+    let questions: [Ask; 3] = [
+        |view, window, cx| view.run_script(&RunScript, window, cx),
+        |view, window, cx| view.disconnect(window, cx),
+        |view, window, cx| view.close_query(view.query().id, window, cx),
+    ];
+    for ask in questions {
+        click(cx, "database-results-toggle");
+        assert!(!shown(cx, "database-results"));
+        view.update_in(cx, ask);
+        cx.run_until_parked();
+        assert!(asks(cx) && shown(cx, "database-results"));
+        press(cx, "escape");
+    }
 }
 
 #[gpui_kit::test]

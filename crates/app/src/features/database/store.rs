@@ -267,6 +267,9 @@ mod tests {
             encryption: Encryption::Mandatory,
             trust_certificate: true,
             production: true,
+            environment: None,
+            color: None,
+            memory_project: None,
         }
     }
 

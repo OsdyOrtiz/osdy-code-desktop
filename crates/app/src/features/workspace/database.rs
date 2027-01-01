@@ -131,6 +131,12 @@ impl Workspace {
                 window.activate_window();
                 self.open_providers(window, cx);
             }
+            AgentEvent::OpenMemory(target) => {
+                // Here too. Its project goes with it: the folder is for Sync.
+                window.activate_window();
+                let folder = self.active_cwd(cx).or_else(std::env::home_dir);
+                self.open_memory(folder.unwrap_or_default(), target.clone(), window, cx);
+            }
             AgentEvent::Notice { level, message } => {
                 let (level, message) = (*level, message.clone());
                 self.notices.update(cx, |store, cx| {

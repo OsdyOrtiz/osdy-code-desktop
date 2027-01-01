@@ -226,11 +226,13 @@ Surface order, back to front: window (`window_bg`) → `panel` → `card` (`surf
 | `card()` | `rounded_xl` column, `surface`, `border` border | Tool cards, Settings sections, usage cards. |
 | `well_box()` | `rounded_lg` column, `well`, `ui::mono()`, `text_xs` | Code, command outputs, diffs, stderr. |
 | `chip(text, color)` | 10.5 px pill: `color` text, `color.opacity(0.12)` background, `color.opacity(0.22)` border | Model, state, counts, "current", "N unsaved". |
+| `wash(color)` + `ink_on(color, surface)` | A solid surface with 15 % of a tone, and text on it nudged to 4.5:1 | What is marked with a color and has text on it: a database connection's environment (chip, status bar). The word always goes with the color. |
 | `kbd(text)` | 20 px key in `ui::mono()` | Shortcut hints that are not an action on their own: `↑↓`, `←→`. |
 | `key_button(id, text)` | `kbd` with a pointer; hover lifts the text to `fg` and the border to `petal().opacity(0.6)` | A hint that stands for one action in a footer legend or dialog (`↵` run/submit, `esc` cancel); add `.on_click` doing what the key does. Screen headers don't show `esc`: they have the close X, and Esc still closes. |
 | `section_label(text)` | 10 px `SEMIBOLD` in `faint`, uppercase | Heading of a group. |
 | `field()` | 34 px row, `well`, `border_strong` border | Frame for `Input::new(..).appearance(false)`, with an optional icon on the left. |
 | `segmented(id, labels, selected, on_select)` | Text options inside a `well` | Two- or three-option toggles ("This project / All projects"). |
+| `icon_segmented(id, options, selected, compact, on_select)` | The same with an icon before each label; `compact` leaves only the icons, with their labels as tooltips | A choice of views or kinds that has to fit a narrow pane (Grid / Chart). |
 | `island(cx)` | Opaque floating card, radius 18, `border_strong().opacity(0.8)` border, shadow with `backdrop()` | Composer menus, chip cards, task island, onboarding groups. |
 | `screen(width)` + `screen_header()` | Veil + centered panel; header row | Every overlay screen (see Patterns). |
 

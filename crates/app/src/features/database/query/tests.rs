@@ -470,14 +470,7 @@ fn the_shown_result_is_copied_and_exported(cx: &mut TestAppContext) {
         view.show_result(view.query().id, 1, window, cx);
     });
     cx.run_until_parked();
-    let status = view.read_with(cx, |view, cx| {
-        let results = &view.query().results;
-        crate::features::database::results::outcome(results.finished.as_ref().unwrap(), results, cx)
-    });
-    assert!(
-        status.ends_with("0.02 s") && status.starts_with('4'),
-        "{status}"
-    );
+    assert!(cx.debug_bounds("database-bar-rows: 4 rows").is_some());
 
     click(cx, "database-copy");
     let copied = cx.read_from_clipboard().and_then(|item| item.text());
@@ -683,7 +676,7 @@ fn what_is_shared_is_what_the_filter_leaves(cx: &mut TestAppContext) {
         "id\tnombre\n1\tAna\n2\tJosé\n3\tNULL"
     );
     filter(cx, "JOSÉ");
-    assert!(cx.debug_bounds("1 of 3 rows · 0.02 s").is_some());
+    assert!(cx.debug_bounds("database-outcome: 1 of 3 rows").is_some());
     assert_eq!(copied(cx, "database-copy"), "id\tnombre\n2\tJosé");
     let folder = temp.connections().parent().unwrap().to_owned();
     let to = folder.join("r.csv");
@@ -783,8 +776,7 @@ fn a_header_sorts_up_then_down_then_not_at_all(cx: &mut TestAppContext) {
         assert_eq!(grid.find(Row::Shown(0)), Some(1));
     });
     assert_eq!(selected(&view, cx), None);
-    assert!(cx.debug_bounds("5 rows · 0.02 s").is_none());
-    assert!(cx.debug_bounds("3 of 3 rows · 0.02 s").is_none());
+    assert!(cx.debug_bounds("database-outcome: 3 of 3 rows").is_none());
     click(cx, "database-cell-0-1");
     cx.simulate_keystrokes(key("cmd-c", "ctrl-c"));
     let cell = cx.read_from_clipboard().and_then(|item| item.text());
@@ -830,7 +822,7 @@ fn the_filter_and_the_sort_go_together_in_any_order(cx: &mut TestAppContext) {
     click(cx, "database-header-1");
     filter(cx, "n");
     assert_eq!(copied(cx, "database-copy"), "id\tnombre\n3\tNULL\n1\tAna");
-    assert!(cx.debug_bounds("2 of 3 rows · 0.02 s").is_some());
+    assert!(cx.debug_bounds("database-outcome: 2 of 3 rows").is_some());
     // Sorted with the filter on.
     click(cx, "database-header-2");
     click(cx, "database-header-2");

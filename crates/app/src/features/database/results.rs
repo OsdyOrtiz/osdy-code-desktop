@@ -14,7 +14,6 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenuItem};
-use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::table::{Column, DataTable, TableDelegate, TableEvent, TableState};
 use gpui_kit::component::{Disableable as _, Icon, Selectable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -23,6 +22,7 @@ use gpui_kit::*;
 pub(super) use self::sort::Arranged;
 use self::sort::{Sort, follow_column};
 use super::agent::Shared;
+use super::chart::{Charting, Kept};
 use super::driver::{self, Finished};
 use super::edits::{
     Edits, KeepAndDown, KeepAndLeft, KeepAndNext, KeepAndPrevious, KeepAndRight, KeepAndUp, Mode,
@@ -35,14 +35,17 @@ use crate::shared::i18n::t;
 use crate::shared::ui;
 
 mod sort;
+#[cfg(test)]
+mod tests;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Tab {
     Results,
     Messages,
+    Plan,
 }
 
-const TABS: [Tab; 2] = [Tab::Results, Tab::Messages];
+const TABS: [Tab; 3] = [Tab::Results, Tab::Messages, Tab::Plan];
 
 /// The script of a run, and the server it ran on.
 #[derive(Clone)]
@@ -101,6 +104,8 @@ pub(super) struct Results {
     batch: Option<Source>,
     /// How each of `sets` that was shown is drawn, by its place.
     drawn: HashMap<usize, Drawn>,
+    /// How the last results in each place were charted.
+    charted: HashMap<usize, Kept>,
     pub(super) messages: Vec<Entry>,
     list: ListState,
     pub(super) finished: Option<Finished>,
@@ -110,6 +115,7 @@ pub(super) struct Results {
 pub(super) struct Drawn {
     pub(super) grid: Entity<TableState<Grid>>,
     pub(super) filter: Filter,
+    pub(super) chart: Charting,
     /// Its rows are being sorted. Dropping it ignores the answer.
     sorting: Option<Task<()>>,
     /// Other rows are about to take the place of its own.
@@ -147,6 +153,7 @@ impl Results {
             ran: None,
             batch: None,
             drawn: HashMap::new(),
+            charted: HashMap::new(),
             messages: Vec::new(),
             list: ListState::new(0, ListAlignment::Top, px(200.)),
             finished: None,
@@ -155,9 +162,14 @@ impl Results {
 
     /// A new run starts; the tab stays until it has something to show.
     pub(super) fn start(&mut self, ran: Ran) {
+        let mut charted = std::mem::take(&mut self.charted);
+        for (at, drawn) in &self.drawn {
+            charted.insert(*at, drawn.chart.keep(&self.sets[*at]));
+        }
         *self = Self {
             tab: self.tab,
             ran: Some(ran),
+            charted,
             ..Self::new()
         };
     }
@@ -176,6 +188,11 @@ impl Results {
     /// What gave the shown result.
     pub(super) fn source(&self) -> Option<&Source> {
         self.sources.get(self.shown)?.as_ref()
+    }
+
+    /// How the shown result is drawn.
+    pub(super) fn drawn_now(&self) -> Option<&Drawn> {
+        self.drawn.get(&self.shown)
     }
 
     pub(super) fn mode(&self) -> Option<&Mode> {
@@ -492,6 +509,18 @@ impl Grid {
             filtered: self.left.is_some(),
             columns: self.order.clone(),
             changes: None,
+        }
+    }
+
+    /// What a chart of it is of: what the grid shows, whatever its order.
+    pub(super) fn charted(&self) -> Part {
+        let edits = self.edits.as_ref().map(|edits| &edits.changes);
+        Part {
+            set: self.set.clone(),
+            rows: self.left.as_ref().map(|left| left.rows.clone()),
+            filtered: self.left.is_some(),
+            columns: (0..self.set.columns.len()).collect(),
+            changes: edits.filter(|changes| !changes.is_empty()).cloned(),
         }
     }
 
@@ -911,7 +940,7 @@ fn row_menu(menu: Menu, state: &WeakEntity<TableState<Grid>>, painted: &Painted,
 }
 
 /// A sentence in the middle of an empty area.
-fn hint(text: impl Into<SharedString>) -> Div {
+pub(super) fn hint(text: impl Into<SharedString>) -> Div {
     div()
         .size_full()
         .flex()
@@ -973,7 +1002,10 @@ impl DatabaseView {
         let source = query.results.batch.clone();
         query.results.sources.push(source);
         if query.results.sets.len() == 1 {
-            query.results.tab = Tab::Results;
+            // It is the plan that was asked for.
+            if query.run.as_ref().is_none_or(|run| run.plans.is_none()) {
+                query.results.tab = Tab::Results;
+            }
             self.show_result(id, 0, window, cx);
         }
     }
@@ -993,7 +1025,9 @@ impl DatabaseView {
             return;
         };
         query.results.shown = at;
+        let charted = query.results.charted.remove(&at);
         query.results.drawn.entry(at).or_insert_with(|| {
+            let chart = Charting::new(charted, &set, cx);
             let grid = Grid::new(set, view, window);
             let grid = cx.new(|cx| {
                 TableState::new(grid, window, cx)
@@ -1011,6 +1045,7 @@ impl DatabaseView {
             Drawn {
                 grid,
                 filter,
+                chart,
                 sorting: None,
                 replacing: None,
                 mode: Mode::Off,
@@ -1042,13 +1077,16 @@ impl DatabaseView {
         });
     }
 
-    pub(super) fn render_results(&self, cx: &mut Context<Self>) -> Div {
+    pub(super) fn render_results(&self, window: &Window, cx: &mut Context<Self>) -> Div {
         let query = self.query();
         let results = &query.results;
+        // In the place of the grid.
+        let chart = results.charting();
+        let grid = results.tab == Tab::Results && chart.is_none();
         let view = cx.weak_entity();
         let tabs = ui::segmented(
             "database-results-tabs",
-            &[t("Results"), t("Messages")],
+            &[t("Results"), t("Messages"), t("Plan")],
             TABS.iter().position(|tab| *tab == results.tab),
             move |at, _, cx| {
                 let _ = view.update(cx, |this, cx| {
@@ -1058,6 +1096,7 @@ impl DatabaseView {
             },
         );
         let body = match results.tab {
+            Tab::Results if let Some(chart) = chart => self.render_chart(chart, window, cx),
             Tab::Results => match results.grid() {
                 Some(grid) => div()
                     .size_full()
@@ -1108,8 +1147,10 @@ impl DatabaseView {
             )
             .size_full()
             .into_any_element(),
+            Tab::Plan => self.render_plan(cx),
         };
         v_flex()
+            .debug_selector(|| "database-results".into())
             .size_full()
             .min_h_0()
             .child(
@@ -1125,24 +1166,32 @@ impl DatabaseView {
                     })
                     .child(tabs)
                     .when(results.tab == Tab::Results, |d| {
-                        d.children(self.render_picker(cx))
+                        d.children(self.render_view_switch(cx))
+                            .children(self.render_picker(cx))
+                    })
+                    .when(results.tab == Tab::Plan, |d| {
+                        d.children(self.render_plan_kind())
                     })
                     .child(div().flex_1())
                     .when(results.tab == Tab::Results, |d| {
                         d.children(self.render_filter(cx))
                     })
-                    .child(self.render_status(cx))
+                    .children(self.render_status(cx))
                     .children(self.render_share_with_assistant(cx))
-                    .when(results.tab == Tab::Results, |d| {
+                    .when(results.tab == Tab::Plan, |d| {
+                        d.children(self.render_plan_actions(cx))
+                    })
+                    .children(self.render_picture_buttons(cx))
+                    .when(grid, |d| {
                         d.child(self.render_edit_toggle(cx))
                             .child(self.render_share(cx))
                     }),
             )
-            .when(results.tab == Tab::Results, |d| {
-                d.children(self.render_edit_bar(cx))
-            })
-            .child(
-                div().flex_1().min_h_0().px_3().pb_2().child(
+            .when(grid, |d| d.children(self.render_edit_bar(cx)))
+            .child(match results.tab {
+                // Only its diagram is in a well.
+                Tab::Plan => div().flex_1().min_h_0().child(body),
+                _ => div().flex_1().min_h_0().px_3().pb_2().child(
                     div()
                         .size_full()
                         .rounded_lg()
@@ -1150,7 +1199,7 @@ impl DatabaseView {
                         .bg(ui::well())
                         .child(body),
                 ),
-            )
+            })
     }
 
     /// Which result of several, and what of it is missing.
@@ -1191,7 +1240,8 @@ impl DatabaseView {
                     })
                 })
         });
-        let cut = set.truncated().then(|| {
+        // The chart says it itself.
+        let cut = (set.truncated() && results.charting().is_none()).then(|| {
             let text = t("Showing the first {shown} of {total} rows")
                 .replace("{shown}", &set.rows.len().to_string())
                 .replace("{total}", &set.total.to_string());
@@ -1253,6 +1303,8 @@ impl DatabaseView {
         let (what, shared) = match query.results.tab {
             Tab::Results => (Shared::Result, rows?),
             Tab::Messages => (Shared::Messages, said?),
+            // It has its own button, which asks first.
+            Tab::Plan => return None,
         };
         let tip = t(match (what, shared) {
             (_, true) => "The assistant can read this. Click to stop sharing it.",
@@ -1278,52 +1330,41 @@ impl DatabaseView {
         Some(button)
     }
 
-    /// How the last run went, or goes.
-    fn render_status(&self, cx: &mut Context<Self>) -> Div {
+    /// How the last run went, when it isn't just fine, and the ends of an open
+    /// transaction. The bar under the query has the rest.
+    fn render_status(&self, cx: &mut Context<Self>) -> Option<Div> {
         let query = self.query();
         let results = &query.results;
+        let last = results.finished.as_ref().filter(|_| query.run.is_none());
+        let said = last.and_then(|last| Some((last, outcome(last, results, cx)?)));
+        if said.is_none() && !query.open_transaction {
+            return None;
+        }
         let bar = h_flex()
             .debug_selector(|| "database-status".into())
             .flex_none()
             .gap_2()
             .text_xs()
-            .text_color(ui::muted());
-        let bar = if let Some(run) = &query.run {
-            let seconds = run.started.elapsed().as_secs() * 1000;
-            bar.child(Spinner::new().xsmall())
-                .child(t(if run.stopping {
-                    "Stopping…"
+            .text_color(ui::muted())
+            .children(said.map(|(finished, text)| {
+                let (icon, tone) = if finished.cancelled {
+                    (IconName::Ban, ui::warning())
+                } else if finished.failed {
+                    (IconName::CircleAlert, ui::danger())
                 } else {
-                    "Running…"
-                }))
-                .child(ui::format_duration(seconds))
-                .child(ui::each_second())
-        } else if let Some(finished) = &results.finished {
-            let (icon, tone) = if finished.cancelled {
-                (IconName::Ban, ui::warning())
-            } else if finished.failed {
-                (IconName::CircleAlert, ui::danger())
-            } else {
-                (IconName::CircleCheck, ui::success())
-            };
-            bar.child(Icon::new(icon).xsmall().text_color(tone)).child({
-                let text = outcome(finished, results, cx);
-                div().debug_selector(|| text.clone()).child(text)
-            })
-        } else {
-            bar
-        };
-        bar.when(query.open_transaction, |bar| {
-            let what = t("COMMIT to keep the changes or ROLLBACK to undo them");
-            bar.child(
-                ui::chip(t("Open transaction"), ui::warning())
-                    .id("database-open-transaction")
-                    .debug_selector(|| "database-open-transaction".into())
-                    .flex_none()
-                    .tooltip(move |window, cx| ui::tooltip(what).build(window, cx)),
-            )
-            .children(self.render_transaction_ends(cx))
-        })
+                    (IconName::CircleCheck, ui::success())
+                };
+                let selector = format!("database-outcome: {text}");
+                h_flex()
+                    .debug_selector(move || selector)
+                    .gap_2()
+                    .child(Icon::new(icon).xsmall().text_color(tone))
+                    .child(text)
+            }))
+            .when(query.open_transaction, |bar| {
+                bar.children(self.render_transaction_ends(cx))
+            });
+        Some(bar)
     }
 
     /// Keep what the open transaction did, or undo it.
@@ -1373,27 +1414,29 @@ pub(super) fn seconds(ms: u64) -> String {
     }
 }
 
-/// "10 rows · 0.04 s"
-pub(super) fn outcome(finished: &Finished, results: &Results, cx: &App) -> String {
+/// "Finished with errors · 1 of 3 rows"; `None` when all the rows are there
+/// and nothing went wrong.
+fn outcome(finished: &Finished, results: &Results, cx: &App) -> Option<String> {
     let left = results.part(cx).filter(|_| results.tab == Tab::Results);
     let left = left.filter(|part| part.filtered);
     let left = left.and_then(|part| Some((part.rows?.len(), part.set.rows.len())));
-    let rows = match left {
-        Some((left, all)) => Some(
-            t("{shown} of {count} rows")
-                .replace("{shown}", &left.to_string())
-                .replace("{count}", &all.to_string()),
-        ),
-        None => (!results.sets.is_empty()).then(|| rows_label(results.rows())),
-    };
+    let left = left.map(|(left, all)| {
+        t("{shown} of {count} rows")
+            .replace("{shown}", &left.to_string())
+            .replace("{count}", &all.to_string())
+    });
     let ended = if finished.cancelled {
         Some(t("Cancelled"))
     } else if finished.failed {
         Some(t("Finished with errors"))
     } else {
-        rows.is_none().then(|| t("Finished"))
+        // The plan's own says it.
+        let quiet = results.tab == Tab::Plan || !results.sets.is_empty();
+        (!quiet).then(|| t("Finished"))
     };
-    let elapsed = seconds(finished.elapsed.as_millis() as u64);
-    let parts = [ended.map(str::to_owned), rows, Some(elapsed)];
-    parts.into_iter().flatten().collect::<Vec<_>>().join(" · ")
+    let parts: Vec<_> = [ended.map(str::to_owned), left]
+        .into_iter()
+        .flatten()
+        .collect();
+    (!parts.is_empty()).then(|| parts.join(" · "))
 }
