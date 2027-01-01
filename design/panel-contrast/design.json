@@ -1,0 +1,28 @@
+{
+  "title": "Osdy Code · distinción entre paneles",
+  "brief": "Toda la app: paneles más marcados entre sí y temas que coloreen más la pantalla. Hoy el fondo y un panel tienen un contraste de 1,02 a 1.",
+  "feature": "odd/tasks/panel-contrast.md",
+  "artboards": [
+    {
+      "file": "01-escalones.html",
+      "title": "Escalones de profundidad",
+      "tradeoff": "El fondo se hunde y el panel donde trabajás sube; laterales en un punto medio. Muy claro y sin una sola línea, pero los temas siguen viéndose parecidos entre sí.",
+      "width": 1440,
+      "height": 900
+    },
+    {
+      "file": "02-color-por-zona.html",
+      "title": "Cada zona con el color del tema",
+      "tradeoff": "La barra de arriba y cada lateral toman los colores del tema, así que cada tema cambia la app entera. Es la de más personalidad; con temas muy vivos puede cansar, y por eso tiene intensidad.",
+      "width": 1440,
+      "height": 900
+    },
+    {
+      "file": "03-marcos.html",
+      "title": "Marcos y cabeceras",
+      "tradeoff": "Borde visible en cada panel, cabecera propia y una franja de acento en el activo. Es la más precisa, pero rompe la regla actual de no usar líneas.",
+      "width": 1440,
+      "height": 900
+    }
+  ]
+}
