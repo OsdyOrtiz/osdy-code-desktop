@@ -1360,6 +1360,20 @@ mod texts {
     use std::collections::BTreeSet;
 
     use gentle_core::i18n::{Language, tr};
+    use gentle_core::sql::anonymize::rules::List;
+
+    use super::super::words;
+
+    #[test]
+    fn a_list_of_invented_values_is_told_by_what_it_has() {
+        for list in List::ALL {
+            let told = words::place(list.table());
+            assert_ne!(tr(Language::Spanish, &told), told, "{told}");
+        }
+        assert_eq!(words::place(List::Given.table()), "first names");
+        // A table is told by its name, one called as a list too.
+        assert_eq!(words::place("[dbo].[number]"), "dbo.number");
+    }
 
     /// The texts of these files for a person: the ones that start with a capital.
     #[test]

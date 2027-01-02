@@ -1,6 +1,7 @@
 //! What the page says in more than one place.
 
 use gentle_core::sql::anonymize::Rule;
+use gentle_core::sql::anonymize::rules::List;
 use gentle_core::sql::anonymize::run::Why;
 use gentle_core::sql::anonymize::script::{
     Coverage, Decision, Failure, NO_MATCHES, Problem, Refusal, Trouble,
@@ -45,11 +46,30 @@ pub(super) fn person(on: &Connection) -> String {
     }
 }
 
+/// Where a step is: a table, or what one of the lists of invented values has.
+pub(super) fn place(place: &str) -> String {
+    let Some(list) = List::ALL.into_iter().find(|list| list.table() == place) else {
+        return plain(place);
+    };
+    let what = match list {
+        List::Number => "numbers",
+        List::Phone => "phones",
+        List::Email => "emails",
+        List::Name => "names",
+        List::Given => "first names",
+        List::Surname => "surnames",
+        List::Company => "companies",
+        List::Address => "addresses",
+        List::Day => "dates",
+    };
+    t(what).to_owned()
+}
+
 /// An error by its number, its step and its place.
 pub(super) fn failure(failure: &Failure) -> String {
     let what = match &*failure.place {
         "" => t(failure.purpose).to_owned(),
-        place => format!("{} · {}", t(failure.purpose), plain(place)),
+        at => format!("{} · {}", t(failure.purpose), place(at)),
     };
     t("Error {number} in “{step}”: {what}")
         .replace("{number}", &failure.number.to_string())
@@ -236,7 +256,7 @@ pub(super) const LIMITS: [&str; 7] = [
     "Invented numbers may not pass a check digit.",
     "Shifted dates are near the real ones: the age almost doesn't change.",
     "Neither the server's disk nor its tempdb is wiped: what was there may be recovered from the disk.",
-    "The backup still has everything.",
+    "The original, and its backups, still have everything.",
 ];
 
 pub(super) fn limits() -> Div {

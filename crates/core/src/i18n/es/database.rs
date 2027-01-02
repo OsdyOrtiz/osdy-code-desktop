@@ -1579,6 +1579,15 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
         "Longest values" => "Valores más largos",
         "Real values" => "Valores reales",
         "Invented values" => "Valores inventados",
+        "numbers" => "números",
+        "phones" => "teléfonos",
+        "emails" => "correos",
+        "names" => "nombres",
+        "first names" => "nombres de pila",
+        "surnames" => "apellidos",
+        "companies" => "empresas",
+        "addresses" => "direcciones",
+        "dates" => "fechas",
         "Values without an invented one that fits" => "Valores sin uno inventado que quepa",
         "Repeated values" => "Valores repetidos",
         "Checks the new values break" => "Restricciones que los valores nuevos no cumplen",
@@ -1876,7 +1885,9 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
         "The app quits once they are dropped. The original and the backup aren't touched." => {
             "La app se cierra cuando terminan de borrarse. El original y la copia de seguridad no se tocan."
         }
-        "The backup still has everything." => "La copia de seguridad sigue teniendo todo.",
+        "The original, and its backups, still have everything." => {
+            "La base original y sus copias de seguridad siguen teniendo todo."
+        }
         "The backup still has the real data" => {
             "La copia de seguridad sigue teniendo los datos reales"
         }

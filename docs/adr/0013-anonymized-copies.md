@@ -599,7 +599,7 @@ What it must always say: the three limits already drawn (people recognized by am
 - Los números inventados pueden no pasar una validación de dígito verificador.
 - Las fechas quedan cerca de las reales: la edad casi no cambia.
 - El disco y `tempdb` no se borran a fondo.
-- La copia de seguridad sigue teniendo todo.
+- La base original y sus copias de seguridad siguen teniendo todo.
 
 ## 7. Building it
 

@@ -218,7 +218,7 @@ impl Anonymizer {
         });
         let doing = now.map(|now| match &*now.place {
             "" => t(now.purpose).to_owned(),
-            place => format!("{} · {place}", t(now.purpose)),
+            place => format!("{} · {}", t(now.purpose), words::place(place)),
         });
         v_flex()
             .debug_selector(|| "database-anonymize-now".into())
