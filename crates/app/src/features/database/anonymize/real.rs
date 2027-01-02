@@ -794,7 +794,15 @@ ALTER DATABASE {MOVED} SET RESTRICTED_USER;",
         };
         let mut expected = BTreeSet::from([(MOVED.to_owned(), true), (NEW.to_owned(), true)]);
         if taken {
-            server.script(&format!("CREATE DATABASE {};", ident(&copy)));
+            // The renamed one keeps its files, which have this name.
+            let file = |end: &str| literal(&format!("{}osdy_e_ajena{end}", server.folder));
+            server.script(&format!(
+                "CREATE DATABASE {} ON (NAME = N'ajena', FILENAME = {})
+LOG ON (NAME = N'ajena_log', FILENAME = {});",
+                ident(&copy),
+                file(".mdf"),
+                file("_log.ldf")
+            ));
             expected.insert((copy.clone(), false));
         }
         let theirs = which(&copy);
