@@ -201,17 +201,38 @@ pub(in crate::sql::anonymize) fn drop_seen(database: &str, id: u32, created: &st
         literal(created)
     );
     let name = ident(database);
-    // One that isn't online takes no options.
+    // One that isn't online takes no options; offline, its files would stay.
     let sql = format!(
         "{}IF DATABASEPROPERTYEX({}, N'Status') = N'ONLINE' AND DB_ID({}) NOT IN
     (SELECT database_id FROM sys.databases WHERE source_database_id IS NOT NULL)
-    ALTER DATABASE {name} SET SINGLE_USER WITH ROLLBACK IMMEDIATE;
+BEGIN
+{}END;
 DROP DATABASE {name};",
-        only_if(database, &test),
+        only_if(database, &format!("{test} AND state <> 6")),
         literal(database),
-        literal(database)
+        literal(database),
+        alone(database, id, created)
     );
     dropped(database, sql)
+}
+
+/// Takes a database for this session alone, and looks again at which one it is:
+/// another may have taken its name since the proof. That one isn't left closed.
+fn alone(database: &str, id: u32, created: &str) -> String {
+    let name = ident(database);
+    format!(
+        "ALTER DATABASE {name} SET SINGLE_USER WITH ROLLBACK IMMEDIATE;
+IF NOT EXISTS (SELECT 1 FROM sys.databases WHERE name = {} AND database_id = {id}
+      AND CONVERT(nvarchar(30), create_date, 126) = {})
+BEGIN
+    ALTER DATABASE {name} SET MULTI_USER;
+    RAISERROR(N'Another database has this name now: it was not dropped.', 16, 1);
+    RETURN;
+END;
+",
+        literal(database),
+        literal(created)
+    )
 }
 
 /// What refuses the rest of its batch unless the database called so passes.
@@ -362,7 +383,8 @@ END;
 pub fn drop_database(database: &str, made: &Identity) -> Batch {
     let name = ident(database);
     let sql = format!(
-        "ALTER DATABASE {name} SET SINGLE_USER WITH ROLLBACK IMMEDIATE;\nDROP DATABASE {name};"
+        "{}DROP DATABASE {name};",
+        alone(database, made.id, &made.created)
     );
     let mut batch = dropped(database, sql);
     prove(&mut batch, database, made);

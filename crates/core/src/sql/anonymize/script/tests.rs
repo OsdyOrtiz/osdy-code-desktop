@@ -1145,7 +1145,7 @@ fn what_would_fail_is_looked_for_over_the_invented_rows() {
          Cyrillic_General_CI_AS)) COLLATE Latin1_General_100_BIN2 <> N'It''s a text for tests'"
     ));
     // And the text for all may be someone's.
-    assert!(asked(traps[0]).contains(&(Trouble::RealValue, place)));
+    assert!(asked(traps[0]).contains(&(Trouble::FixedReal, place)));
     for (trouble, place) in [
         (Trouble::Dealt, "[dbo].[clientes].[RTN]"),
         (Trouble::Kept, "[dbo].[clientes].[RTN]"),
@@ -1159,6 +1159,38 @@ fn what_would_fail_is_looked_for_over_the_invented_rows() {
         clients[0]
             .sql
             .contains("CONVERT(nvarchar(max), m2.fresh COLLATE Modern_Spanish_CI_AS)) > 240 THEN")
+    );
+}
+
+#[test]
+fn a_fixed_text_that_is_a_known_real_value_stops_it() {
+    let mut case = Case::new();
+    let text = "Karla OSDYMARCA O'Hara";
+    let id = case.decide("notas", "Privada", Some(Decision::Fixed(text.into())));
+    let script = case.script().unwrap();
+    let all = script.prepare();
+    let place = "[dbo].[notas].[Privada]";
+    let asks = |batch: &&Batch| asked(batch).contains(&(Trouble::FixedReal, place));
+    let asking: Vec<_> = all.iter().filter(asks).collect();
+    // Among its own values, and among all the known ones.
+    let [own, known] = &asking[..] else {
+        panic!("{asking:?}");
+    };
+    assert!(
+        own.sql
+            .contains("s.[Privada]) COLLATE Latin1_General_100_CI_AI = N'Karla")
+    );
+    assert!(known.sql.contains(
+        "FROM [osdy_e_tmp].osdy_anon.real AS r\n    \
+         WHERE r.v = N'Karla OSDYMARCA O''Hara' COLLATE Latin1_General_100_CI_AI"
+    ));
+    // Nobody can let it be.
+    let good = answers(&all, &[(Trouble::FixedReal, place)]);
+    let accepted = answered(&all, &good).unwrap();
+    assert_eq!(accepted[0].columns, [id]);
+    assert_eq!(
+        script.accept(&good, &accepted).unwrap_err(),
+        Refusal::Found(accepted[0].clone())
     );
 }
 
@@ -1464,6 +1496,24 @@ fn nothing_is_dropped_without_its_proof() {
         assert!(proof.contains(piece), "{piece} isn't in\n{proof}");
     }
     assert!(!proof.contains("DROP"));
+    // Alone in it, it is looked at again, and another's isn't left closed.
+    let (alone, rest) = drop
+        .split_once("SET SINGLE_USER WITH ROLLBACK IMMEDIATE;\n")
+        .unwrap();
+    assert!(!alone.contains("DROP"));
+    let (again, drop) = rest.split_once("RETURN;\nEND;\n").unwrap();
+    for piece in [
+        "name = N'a]''b' AND database_id = 7",
+        "= N'2027-01-01T10:20:30.123'",
+        "ALTER DATABASE [a]]'b] SET MULTI_USER;",
+    ] {
+        assert!(again.contains(piece), "{piece} isn't in\n{again}");
+    }
+    assert!(!again.contains("DROP"));
+    let seen = server::drop_seen("a]'b", 7, &made.created).sql;
+    assert!(seen.contains(again), "{seen}");
+    // Its files would stay.
+    assert!(seen.contains("AND state <> 6"));
     assert!(drop.contains("DROP DATABASE [a]]'b];\nSELECT COUNT_BIG(*) AS n0"));
     assert_eq!(asked(&batch), [(Trouble::StillThere, "[a]]'b]")]);
 }
@@ -1589,10 +1639,11 @@ fn print_a_run() {
 --   Real values inside the texts that stay:
 --     [dbo].[notas]: WordInside 1 in Origen and 1 in Texto, NameInside 1 in Texto; NumberInside 1 in Origen and 2 in Texto.
 --     [dbo].[trampas]: NameInside 1 in Estado (one among 21 texts).
---   Real values written in the code, by its three batches:
+--   Real values written in the code, by its four batches:
 --     1: [dbo].[trampas] 2 (the default and the number of the check).
 --     2: [dbo].[trampas] 2 and 1 (the computed column and the default; the number), [dbo].[p_cliente] 1 and 0 (its comment).
 --     3: [dbo].[trampas] 1 (the number).
+--     4: 0. The fixed texts aren't real values.
 --   Nothing in it yet, and all of Checking the new database: 0. Dropping: 0.
 -- What isn't copied as it was, as the app tells it:
 "

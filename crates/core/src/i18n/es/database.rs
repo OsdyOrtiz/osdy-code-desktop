@@ -1379,6 +1379,9 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
         "It has known names inside." => "Tiene nombres conocidos dentro.",
         "It has known phones or numbers inside." => "Tiene teléfonos o números conocidos dentro.",
         "It has known values among its words." => "Tiene valores conocidos entre sus palabras.",
+        "The fixed text is a real value of the source: write another one." => {
+            "El texto fijo es un valor real del origen: escribe otro."
+        }
         "It has a real value written in its code." => "Tiene un valor real escrito en su código.",
         "There are too few codes like these: each takes a real one of another." => {
             "Hay muy pocos códigos así: cada uno toma el real de otro."
@@ -1651,8 +1654,8 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
             "Vacía y cerrada para los demás, con las mismas tablas, claves, vistas y procedimientos."
         }
         "Error {number} in “{step}”: {what}" => "Error {number} en “{step}”: {what}",
-        "Every table has all of its rows, compared one by one with what was expected, and the foreign keys match." => {
-            "Cada tabla tiene todas sus filas, comparadas una por una con lo esperado, y las claves foráneas coinciden."
+        "Every table has as many rows as the original. They were compared with the expected ones, without how many times an equal one is repeated and without the columns that were emptied or that the server writes. The server checked the foreign keys it had checked in the original." => {
+            "Cada tabla tiene tantas filas como la original. Se compararon con las esperadas, sin contar cuántas veces se repite una fila igual y sin las columnas vaciadas ni las que escribe el servidor. El servidor comprobó las claves foráneas que tenía comprobadas en la original."
         }
         "Everything is copied." => "Se copia todo.",
         "Example" => "Ejemplo",
@@ -1686,14 +1689,14 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
         "Inside the texts of these tables only a million rows were looked at: {names}." => {
             "Dentro de los textos de estas tablas solo se miró un millón de filas: {names}."
         }
-        "Invented numbers don't pass a check digit." => {
-            "Los números inventados no pasan una validación de dígito verificador."
+        "Invented numbers may not pass a check digit." => {
+            "Los números inventados pueden no pasar una validación de dígito verificador."
         }
         "Inventing the new values and looking for the real ones" => {
             "Inventando los valores nuevos y buscando los reales"
         }
-        "It counts the rows of each table, compares them one by one with what was expected, checks the foreign keys and looks for original values." => {
-            "Cuenta las filas de cada tabla, las compara una por una con lo esperado, revisa las claves foráneas y busca valores originales."
+        "It counts the rows of each table, compares them with the expected ones, without how many times an equal one is repeated, and looks for original values in the columns that change. The server checks the foreign keys it had checked in the original." => {
+            "Cuenta las filas de cada tabla, las compara con las esperadas, sin contar cuántas veces se repite una fila igual, y busca valores originales en las columnas que se cambian. El servidor comprueba las claves foráneas que tenía comprobadas en la original."
         }
         "It doesn't keep the city." => "No conserva la ciudad.",
         "It doesn't look at the gender of the real name, nor match the person's email." => {
@@ -1705,14 +1708,23 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
         "It had made these, or was about to. When you connect to that server again, the app looks for them." => {
             "Había creado estas, o estaba por hacerlo. Cuando vuelvas a conectarte a ese servidor, la app las busca."
         }
-        "It has the code of your database and the fixed texts you typed, and none of the values that were read. Each batch checks first which database it is in." => {
-            "Tiene el código de tu base y los textos fijos que escribiste, y ninguno de los valores que se leyeron. Cada lote comprueba primero en qué base está."
-        }
-        "It has the code of your database and the fixed texts you typed. Once in the editor, the assistant can read it as any script." => {
-            "Tiene el código de tu base y los textos fijos que escribiste. Una vez en el editor, el asistente puede leerlo como cualquier script."
+        "It has the code of your database and the fixed texts you typed, and none of the values that were read." => {
+            "Tiene el código de tu base y los textos fijos que escribiste, y ninguno de los valores que se leyeron."
         }
         "It has the name this run gave it, but not its mark: the app can't prove that it is its own, and doesn't drop it unless you write its name." => {
             "Tiene el nombre que se le dio en este proceso, pero no su marca: la app no puede probar que es suya, y no la borra si no escribes su nombre."
+        }
+        "It can't be known whether it is still there: this login can't see the databases of others. Its record stays." => {
+            "No se puede saber si sigue ahí: este inicio de sesión no puede ver las bases de otros. Su registro se conserva."
+        }
+        "It is offline, so it can't be known whether it is this run's. The app doesn't drop it: its files would stay on the server's disk. Bring it online, and the app looks at it again on the next connection." => {
+            "Está fuera de línea, así que no se puede saber si es de este proceso. La app no la borra: sus archivos quedarían en el disco del servidor. Ponla en línea y la app la revisa otra vez en la próxima conexión."
+        }
+        "It can't be known whether it is the one this run made: its mark can't be read, or something of it isn't as it was. The app doesn't drop it, and its record stays." => {
+            "No se puede saber si es la que creó este proceso: su marca no se puede leer, o algo de ella no está como estaba. La app no la borra, y su registro se conserva."
+        }
+        "It has the name this run gave to its own and is another's: the app doesn't touch it." => {
+            "Tiene el nombre que este proceso le dio a la suya y es de otro: la app no la toca."
         }
         "It has the name you wanted for the new one and isn't of this run: the app doesn't touch it." => {
             "Tiene el nombre que querías para la nueva y no es de este proceso: la app no la toca."
@@ -1726,8 +1738,8 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
         "It is an error of the app, not of your decisions: it would be so again." => {
             "Es un error de la app, no de tus decisiones: volvería a pasar."
         }
-        "It is dropped at the end, or if you cancel. While it exists, the temporary copy has the real data: if the app closes suddenly, it stays on the server." => {
-            "Se borra al terminar, o si cancelas. Mientras exista, la copia temporal tiene los datos reales: si la app se cierra de golpe, queda en el servidor."
+        "It is dropped at the end; if you cancel, you choose whether to drop it or to leave it. While it exists, the temporary copy has the real data: if the app closes suddenly, it stays on the server." => {
+            "Se borra al terminar; si cancelas, eliges si borrarla o dejarla. Mientras exista, la copia temporal tiene los datos reales: si la app se cierra de golpe, queda en el servidor."
         }
         "It is on this server, with the data of all your customers, and this app doesn't delete backup files. If you don't need it here any more, delete it on the server:" => {
             "Está en este servidor, con los datos de todos tus clientes, y esta app no borra archivos de copias de seguridad. Si ya no la necesitas aquí, bórrala en el servidor:"
@@ -1735,16 +1747,13 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
         "It is read from a snapshot of this moment, which is dropped at the end: what changes meanwhile isn't copied." => {
             "Se lee de una foto de este momento, que se borra al terminar: lo que cambie mientras tanto no se copia."
         }
-        "It is to read it: the server refuses it if you run it." => {
-            "Es para leerlo: si lo ejecutas, el servidor lo rechaza."
-        }
         "It isn't known what is left on the server" => "No se sabe qué quedó en el servidor",
         "It isn't repeated, and neither are its new values: that is why it can't be emptied nor have a fixed text." => {
             "No se repite, y los valores nuevos tampoco: por eso no se puede vaciar ni poner un texto fijo."
         }
         "It isn't the database of this run." => "No es la base de este proceso.",
-        "It keeps its signs and how many digits it has, so the size of an amount can be told. Invented numbers don't pass a check digit." => {
-            "Conserva sus signos y cuántos dígitos tiene, así que se nota el tamaño de un monto. Los números inventados no pasan una validación de dígito verificador."
+        "It keeps its signs and how many digits it has, so the size of an amount can be told. Invented numbers may not pass a check digit." => {
+            "Conserva sus signos y cuántos dígitos tiene, así que se nota el tamaño de un monto. Los números inventados pueden no pasar una validación de dígito verificador."
         }
         "It moves up to 180 days: the year and the age can almost be told." => {
             "Se corre hasta 180 días: el año y la edad casi se adivinan."
@@ -1769,11 +1778,11 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
             "Ocupa {need} en el disco del servidor. Este inicio de sesión no puede ver cuánto hay libre."
         }
         "It was cancelled" => "Se canceló",
-        "Known names, emails, phones and numbers were looked for in the column that stays as it is." => {
-            "Se buscaron nombres, correos, teléfonos y números conocidos en la columna que queda igual."
+        "Before creating the new database, and not again at the end, known names, emails, phones and numbers were looked for in the column that stays as it is and in the code that is copied." => {
+            "Antes de crear la base nueva, y no otra vez al final, se buscaron nombres, correos, teléfonos y números conocidos en la columna que queda igual y en el código que se copia."
         }
-        "Known names, emails, phones and numbers were looked for in the {count} columns with text or long numbers that stay as they are." => {
-            "Se buscaron nombres, correos, teléfonos y números conocidos en las {count} columnas con texto o números largos que quedan igual."
+        "Before creating the new database, and not again at the end, known names, emails, phones and numbers were looked for in the {count} columns with text or long numbers that stay as they are and in the code that is copied." => {
+            "Antes de crear la base nueva, y no otra vez al final, se buscaron nombres, correos, teléfonos y números conocidos en las {count} columnas con texto o números largos que quedan igual y en el código que se copia."
         }
         "Leave it for another day" => "Dejarlo para otro día",
         "Look on the server" => "Buscar en el servidor",
@@ -1809,7 +1818,6 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
         }
         "Open a query" => "Abrir una consulta",
         "Open the new database" => "Abrir la base nueva",
-        "Open the script in the editor?" => "¿Abrir el script en el editor?",
         "Other dates" => "Otras fechas",
         "Procedures, views and functions are copied as they are: if they have a name or an email written in their code, it is still there." => {
             "Los procedimientos, vistas y funciones se copian tal cual: si tienen un nombre o un correo escrito en el código, sigue ahí."
@@ -2059,11 +2067,11 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
         "There were matches: they are among what was found." => {
             "Hubo coincidencias: están en lo que se encontró."
         }
-        "They are dropped at the end, or if you cancel. While they exist, they have real data: if the app closes suddenly, they stay on the server." => {
-            "Se borran al terminar, o si cancelas. Mientras existan, tienen datos reales: si la app se cierra de golpe, quedan en el servidor."
+        "They are dropped at the end; if you cancel, you choose whether to drop them or to leave them. While they exist, they have real data: if the app closes suddenly, they stay on the server." => {
+            "Se borran al terminar; si cancelas, eliges si borrarlas o dejarlas. Mientras existan, tienen datos reales: si la app se cierra de golpe, quedan en el servidor."
         }
-        "It has the fixed texts you typed and the code of your database, with the real values that were found in it: that is why it can't go to the editor." => {
-            "Tiene los textos fijos que escribiste y el código de tu base, con los valores reales que se encontraron en él: por eso no puede ir al editor."
+        "It has the fixed texts you typed and the code of your database, with the real values that were found in it." => {
+            "Tiene los textos fijos que escribiste y el código de tu base, con los valores reales que se encontraron en él."
         }
         // A database's page.
         "Properties · {database}" => "Propiedades · {database}",

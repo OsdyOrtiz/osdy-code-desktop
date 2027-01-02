@@ -41,6 +41,8 @@ const SRC: &str = "osdy_e_src";
 const NEW: &str = "osdy_e_new";
 /// Another's: its name is as a run's, and its mark of another one.
 const OTHER: &str = "osdy_e_datos_reales_00000000";
+/// A temporary one that somebody renamed.
+const MOVED: &str = "osdy_e_prestada";
 const ODD: &str = "usu'ari]os";
 const FIXED: &str = "It's a text for tests";
 
@@ -464,7 +466,11 @@ impl<'a> Driving<'a> {
     fn whole(&mut self) -> Result<Report, Left> {
         loop {
             match self.go() {
-                Step::Wait(Wait::Start(_) | Wait::Review(_)) => self.run().go_on().unwrap(),
+                Step::Wait(Wait::Start(_)) => self.run().go_on().unwrap(),
+                Step::Wait(Wait::Review(review)) => {
+                    let found: Vec<_> = review.found.into_iter().map(|(one, _)| one).collect();
+                    self.run().begin(&found).unwrap();
+                }
                 Step::Wait(Wait::Decide(found)) => {
                     assert!(found.is_empty(), "{found:?}");
                     self.decide();
@@ -763,6 +769,54 @@ WHERE s.name = N'osdy_anon'",
     let report = one.whole().unwrap_or_else(|left| panic!("{left:?}"));
     check(server, &report, false);
     is_clean();
+
+    for taken in [false, true] {
+        eprintln!("renamed while interrupted, its name taken: {taken}");
+        let mut one = Driving::start(server, data, backup());
+        one.cut = Some((Phase::Fill, How::Kill));
+        one.whole().expect_err("it wasn't cut");
+        drop(one);
+        let record = records::left(data).pop().expect("its record");
+        let copy = record.copy.name.clone();
+        server.script(&format!(
+            "ALTER DATABASE {name} SET SINGLE_USER WITH ROLLBACK IMMEDIATE;
+GO
+ALTER DATABASE {name} MODIFY NAME = {MOVED};
+GO
+ALTER DATABASE {MOVED} SET RESTRICTED_USER;",
+            name = ident(&copy)
+        ));
+        let which = |name: &str| {
+            server.ask(&format!(
+                "SELECT database_id, CONVERT(nvarchar(30), create_date, 126) FROM sys.databases WHERE name = {}",
+                literal(name)
+            ))
+        };
+        let mut expected = BTreeSet::from([(MOVED.to_owned(), true), (NEW.to_owned(), true)]);
+        if taken {
+            server.script(&format!("CREATE DATABASE {};", ident(&copy)));
+            expected.insert((copy.clone(), false));
+        }
+        let theirs = which(&copy);
+        let engine = Engine::Cleanup(Box::new(Cleanup::new(record)));
+        let mut cleaning = Driving::new(server, data, engine);
+        let Step::Wait(Wait::Left(left)) = cleaning.go() else {
+            panic!("nothing is offered");
+        };
+        let told = left.remains.iter();
+        let told = told.map(|one| (one.name.clone(), one.is == Is::Ours));
+        assert_eq!(told.collect::<BTreeSet<_>>(), expected, "{left:?}");
+        assert_eq!(records::left(data).len(), 1, "its record");
+        assert!(!cleaning.engine.drop_named(&copy));
+        cleaning.clean();
+        // The other is the same one, and was never the run's to drop.
+        assert_eq!(which(&copy), theirs);
+        assert_eq!(theirs.len(), usize::from(taken));
+        if taken {
+            server.script(&format!("DROP DATABASE {};", ident(&copy)));
+        }
+        is_clean();
+    }
 
     eprintln!("refusals");
     let (diff, halves) = (&server.files[2], [&*server.files[3], &*server.files[4]]);

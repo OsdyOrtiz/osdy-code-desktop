@@ -18,7 +18,6 @@ use gpui_kit::component::{Disableable as _, Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use super::super::forms::confirm;
 use super::super::results::preview;
 use super::columns::left_out;
 use super::parts::{self, button, counted, grouped, heading, line, title, two};
@@ -150,6 +149,13 @@ impl Reviewed {
         self.seen.len() == self.groups.len()
     }
 
+    /// All that the person has said to have read.
+    pub(super) fn marked(&self) -> Vec<Problem> {
+        let groups = self.seen.iter().filter_map(|at| self.groups.get(*at));
+        let found = groups.flat_map(|group| &group.found);
+        found.map(|(problem, _)| problem.clone()).collect()
+    }
+
     pub(super) fn found(&self, group: usize) -> Option<Vec<(Problem, u64)>> {
         self.groups.get(group).map(|group| group.found.clone())
     }
@@ -210,12 +216,6 @@ impl Anonymizer {
         let back = button("database-anonymize-back", "Back to the columns")
             .ghost()
             .on_click(cx.listener(|this, _, _, cx| this.back(None, cx)));
-        let editor = (!reviewed.has_values_in_code()).then(|| {
-            button("database-anonymize-to-editor", "Open in the editor")
-                .ghost()
-                .on_click(cx.listener(|this, _, window, cx| this.send_script(window, cx)))
-                .into_any_element()
-        });
         let start = button("database-anonymize-begin", "Begin it")
             .primary()
             .icon(Icon::new(IconName::Play))
@@ -225,13 +225,12 @@ impl Anonymizer {
             true => "",
             false => t("Mark as read what was found."),
         };
-        let last = editor.into_iter().chain([start.into_any_element()]);
         parts::page(
             body,
             parts::footer(
                 Some(back.into_any_element()),
                 line(status, ui::muted()).truncate().into_any_element(),
-                last.collect(),
+                vec![start.into_any_element()],
             ),
         )
     }
@@ -259,7 +258,7 @@ impl Anonymizer {
             ),
             (
                 t("Check it").into(),
-                t("It counts the rows of each table, compares them one by one with what was expected, checks the foreign keys and looks for original values.").into(),
+                t("It counts the rows of each table, compares them with the expected ones, without how many times an equal one is repeated, and looks for original values in the columns that change. The server checks the foreign keys it had checked in the original.").into(),
                 String::new(),
             ),
             (
@@ -431,9 +430,9 @@ impl Anonymizer {
             .child(heading(t("The script that is going to run")))
             .child(line(
                 t(if reviewed.has_values_in_code() {
-                    "It has the fixed texts you typed and the code of your database, with the real values that were found in it: that is why it can't go to the editor."
+                    "It has the fixed texts you typed and the code of your database, with the real values that were found in it."
                 } else {
-                    "It has the code of your database and the fixed texts you typed, and none of the values that were read. Each batch checks first which database it is in."
+                    "It has the code of your database and the fixed texts you typed, and none of the values that were read."
                 }),
                 ui::muted(),
             ))
@@ -539,34 +538,6 @@ impl Anonymizer {
                     .vertical_scrollbar(&reviewed.left),
             )
             .child(h_flex().children(bring))
-    }
-
-    /// To read it, not to run it: its proofs are of no database. In an editor
-    /// it is a script as any other, and the assistant can read it.
-    fn send_script(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let this = cx.weak_entity();
-        confirm(
-            t("Open the script in the editor?"),
-            vec![
-                t("It is to read it: the server refuses it if you run it.").into(),
-                t("It has the code of your database and the fixed texts you typed. Once in the editor, the assistant can read it as any script.").into(),
-            ],
-            t("Open in the editor"),
-            move |window, cx| {
-                let _ = this.update(cx, |this, cx| {
-                    let Some(reviewed) = &this.review else {
-                        return;
-                    };
-                    let lines = reviewed.script.iter().map(|line| line.as_ref());
-                    let text = lines.collect::<Vec<_>>().join("\n");
-                    let _ = this.view.update(cx, |view, cx| {
-                        view.open_in_new_query(text, Some("master".into()), window, cx);
-                    });
-                });
-            },
-            window,
-            cx,
-        );
     }
 }
 

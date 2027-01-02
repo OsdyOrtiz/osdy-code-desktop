@@ -19,6 +19,9 @@ use super::{Anonymizer, words};
 use crate::shared::i18n::t;
 use crate::shared::ui;
 
+/// What the checks at the end prove of the rows, and no more.
+const ROWS: &str = "Every table has as many rows as the original. They were compared with the expected ones, without how many times an equal one is repeated and without the columns that were emptied or that the server writes. The server checked the foreign keys it had checked in the original.";
+
 /// How many of a list are drawn: the report has them all.
 const SHOWN: usize = 12;
 
@@ -90,6 +93,8 @@ impl Finished {
         line(t("Decided by {person}.").replace("{person}", person));
         line(String::new());
         line(self.checked());
+        line(t(ROWS).into());
+        line(words::looked(&report.coverage));
         line(
             t(if report.accepted.is_empty() {
                 NO_MATCHES
@@ -231,9 +236,7 @@ impl Anonymizer {
                 t("This isn't said of the ones whose invented values may be a real one of another, nor of the values that stayed for saying nothing of anyone: they are below."),
             ));
         }
-        lines.push(fine(
-            t("Every table has all of its rows, compared one by one with what was expected, and the foreign keys match.").into(),
-        ));
+        lines.push(fine(t(ROWS).into()));
         lines.extend(words::coverage(&report.coverage, &report.accepted, true));
         v_flex()
             .gap_2()

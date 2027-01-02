@@ -56,6 +56,7 @@ impl Script<'_> {
             }
         }
         batches.extend(self.in_code());
+        batches.extend(self.fixed_texts());
         self.proved(batches)
     }
 
@@ -297,9 +298,29 @@ JOIN {digits} AS r ON r.v = CONVERT(varchar(64), SUBSTRING(w.t, n.i, z.size)) {B
         self.counting(Phase::Search, purpose, place.into(), asked, &from)
     }
 
+    /// The fixed texts that are one of the real values.
+    fn fixed_texts(&self) -> Option<Batch> {
+        let real = self.temporary("real");
+        let asked = self.tables.iter().flat_map(|table| {
+            let fixed = table.changed().filter(|(_, way)| way.rule == Rule::Fixed);
+            fixed.map(|(_, way)| {
+                let count = format!(
+                    "(SELECT COUNT_BIG(*) FROM {real} AS r\n    WHERE r.v = {} {LOOSE})",
+                    literal(way.fixed)
+                );
+                (table.problem(Trouble::FixedReal, way), count)
+            })
+        });
+        let asked: Vec<_> = asked.collect();
+        let purpose = "Real values written in the code";
+        let from = "(SELECT 1 AS x) AS one";
+        (!asked.is_empty())
+            .then(|| self.counting(Phase::Search, purpose, String::new(), asked, from))
+    }
+
     /// The code that is copied as it is, whole: the texts and numbers of
     /// modules, defaults, checks, filters and computed columns, and their
-    /// comments. And what a person wrote as a fixed text.
+    /// comments. And inside what a person wrote as a fixed text.
     fn in_code(&self) -> Vec<Batch> {
         let structure = self.source.structure;
         let mut code = Vec::new();

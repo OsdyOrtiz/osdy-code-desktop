@@ -1,5 +1,5 @@
 use super::*;
-use crate::sql::anonymize::script::MARK;
+use crate::sql::anonymize::script::{MARK, Trouble};
 
 const RUN: &str = "6f9619ff-8b86-d011-b42d-00c04fc964ff";
 const SUFFIX: &str = "7f3a91c2";
@@ -29,7 +29,7 @@ struct Database {
     id: u32,
     created: String,
     mark: Option<String>,
-    online: bool,
+    state: &'static str,
     of: Option<u32>,
 }
 
@@ -45,6 +45,8 @@ struct Server {
     purposes: BTreeSet<&'static str>,
     record: Option<Record>,
     renamed: bool,
+    /// Whether the login may see all the databases; without it, none.
+    sees: bool,
     /// How many the app was asked for.
     steps: usize,
 }
@@ -59,6 +61,7 @@ impl Server {
             purposes: BTreeSet::new(),
             record: None,
             renamed: false,
+            sees: true,
             steps: 0,
         };
         server.add("ventas", None, None);
@@ -71,7 +74,7 @@ impl Server {
             id: self.next,
             created: format!("2027-01-01T10:20:{}", self.next),
             mark,
-            online: true,
+            state: "ONLINE",
             of,
         };
         self.next += 1;
@@ -81,6 +84,43 @@ impl Server {
 
     fn of(&self, name: &str) -> Option<&Database> {
         self.databases.get(name)
+    }
+
+    /// As `ALTER DATABASE … MODIFY NAME`, which also changes its date.
+    fn rename(&mut self, from: &str, to: &str) {
+        let mut moved = self.databases.remove(from).unwrap();
+        moved.created = format!("2027-01-02T00:00:{}", moved.id);
+        self.databases.insert(to.into(), moved);
+    }
+
+    /// What there is with the names, the numbers or the mark that are asked.
+    fn look(&self, sql: &str) -> ResultSet {
+        let ids = sql.split("d.database_id IN (").nth(1).unwrap_or_default();
+        let ids: Vec<_> = ids.split(')').next().unwrap().split(", ").collect();
+        let mut set = ResultSet::default();
+        for (name, there) in self.databases.iter().filter(|_| self.sees) {
+            let named = (0..3).find(|at| sql.contains(&format!("d.name = N'{name}' THEN {at}")));
+            let (id, read) = (there.id.to_string(), there.state == "ONLINE");
+            let mark = there.mark.clone().filter(|_| read);
+            let ours = mark
+                .as_ref()
+                .is_some_and(|mark| sql.contains(&format!("m.run = N'{mark}'")));
+            if named.is_some() || ids.contains(&&*id) || ours {
+                let flag = |is: bool| Some(u8::from(is).to_string());
+                set.push(vec![
+                    Some(name.clone()),
+                    Some(id),
+                    Some(there.created.clone()),
+                    named.map(|at| at.to_string()),
+                    mark,
+                    flag(read),
+                    there.of.map(|of| of.to_string()),
+                    Some("8388608".into()),
+                    flag(there.state == "OFFLINE"),
+                ]);
+            }
+        }
+        set
     }
 
     /// The name after `words`, in its brackets.
@@ -191,18 +231,9 @@ impl Server {
             }
             "What is left on the server" if batch.place.is_empty() => {
                 let name = if self.renamed { "OTHER" } else { "SRV" };
-                rows(&[&[name, "ana", "1"]])
+                rows(&[&[name, if self.sees { "1" } else { "0" }]])
             }
-            "What is left on the server" => {
-                let name = batch.place.trim_matches(['[', ']']);
-                let Some(there) = self.of(name) else {
-                    return ResultSet::default();
-                };
-                let mark = there.mark.as_deref().filter(|_| there.online);
-                let of = there.of.map_or("NULL".into(), |of| of.to_string());
-                let id = there.id.to_string();
-                rows(&[&[&id, &there.created, mark.unwrap_or("NULL"), &of, "8388608"]])
-            }
+            "What is left on the server" => self.look(sql),
             "What the file is" => set(&["MediaName", "FamilyCount"], &[&["NULL", "1"]]),
             "The backups of the file" => set(
                 BACKUP,
@@ -390,11 +421,17 @@ fn drive(
                 decide(run);
                 run.go_on().unwrap();
             }
+            Step::Wait(Wait::Review(review)) => run.begin(&all(&review)).unwrap(),
             Step::Wait(_) => run.go_on().unwrap(),
             Step::End(_) => unreachable!(),
         }
     }
     panic!("it never ends: {:?}", run.step());
+}
+
+/// What a person marks when they read it all.
+fn all(review: &Review) -> Vec<Problem> {
+    review.found.iter().map(|(one, _)| one.clone()).collect()
 }
 
 fn decide(run: &mut Run) {
@@ -458,8 +495,11 @@ fn a_whole_run_leaves_only_the_new_database_and_tells_all() {
                 .position(|sql| sql.contains(text))
                 .unwrap()
         };
-        assert!(at(&format!("DROP DATABASE [{COPY}]")) < at("SET MULTI_USER"));
-        assert!(!live || at(&format!("DROP DATABASE [{PHOTO}]")) < at("SET MULTI_USER"));
+        assert!(at(&format!("DROP DATABASE [{COPY}]")) < at(&format!("[{NEW}] SET MULTI_USER")));
+        assert!(
+            !live
+                || at(&format!("DROP DATABASE [{PHOTO}]")) < at(&format!("[{NEW}] SET MULTI_USER"))
+        );
     }
 }
 
@@ -590,7 +630,8 @@ fn what_has_no_proof_is_dropped_only_by_who_writes_its_name() {
     let restoring =
         |step: &Step| matches!(step, Step::Run(batch) if batch.sql.contains("RESTORE DATABASE"));
     drive(&mut run, &mut server, Vec::new(), Says::Clean, restoring);
-    server.add(COPY, None, None).online = false;
+    server.add(COPY, None, None);
+    server.databases.get_mut(COPY).unwrap().state = "RESTORING";
     run.fail(Cut::Stopped);
     let waits = |step: &Step| matches!(step, Step::Wait(Wait::Left(_)));
     let Step::Wait(Wait::Left(left)) = drive(&mut run, &mut server, Vec::new(), Says::Clean, waits)
@@ -656,15 +697,160 @@ fn a_record_is_only_for_its_server_and_stays_if_it_cannot_be_seen() {
     };
     cleanup.answer(&server.run(&who).unwrap());
     assert_eq!(cleanup.step(), Step::End(End::OtherServer));
-    // A login that doesn't see the others' databases.
-    for (row, sees) in [
-        (["SRV", "beto", "0"], false),
-        (["SRV", "ana", "0"], true),
-        (["SRV", "beto", "1"], true),
-    ] {
-        let mut cleanup = Cleanup::new(record.clone());
-        cleanup.answer(&rows(&[&row]));
-        assert_eq!(matches!(cleanup.step(), Step::Run(_)), sees, "{row:?}");
+}
+
+/// A run cut at `phase`, as an app that dies leaves it.
+fn dead_at(phase: Phase) -> Server {
+    let (mut run, mut server) = (start(false), Server::new());
+    let at = |step: &Step| matches!(step, Step::Run(batch) if batch.phase == phase);
+    drive(&mut run, &mut server, Vec::new(), Says::Clean, at);
+    server
+}
+
+/// What the next connection finds from the record alone.
+fn found(server: &mut Server) -> (Cleanup, Left) {
+    let mut cleanup = Cleanup::new(server.record.clone().unwrap());
+    for _ in 0..10 {
+        match cleanup.step() {
+            Step::Run(batch) => cleanup.answer(&server.run(&batch).unwrap()),
+            Step::Forget(_) => {
+                server.record = None;
+                cleanup.done();
+            }
+            Step::Wait(Wait::Left(left)) | Step::End(End::Stopped(left)) => return (cleanup, left),
+            Step::Save(_) => cleanup.done(),
+            step => panic!("{step:?}"),
+        }
+    }
+    panic!("it never waits");
+}
+
+fn what_is(left: &Left) -> Vec<(&str, Is)> {
+    let remains = left.remains.iter();
+    remains.map(|one| (&*one.name, one.is)).collect()
+}
+
+/// Nothing that is there can be dropped, and its record stays.
+fn stays(server: &mut Server, expected: &[(&str, Is)]) {
+    let before = server.databases.clone();
+    let (mut cleanup, left) = found(server);
+    assert_eq!(what_is(&left), expected);
+    assert!(!left.opens && !cleanup.open());
+    cleanup.clean();
+    for name in [COPY, NEW, expected[0].0] {
+        assert!(!cleanup.drop_named(name), "{name}");
+    }
+    assert!(matches!(cleanup.step(), Step::Wait(_)));
+    cleanup.leave();
+    assert!(matches!(cleanup.step(), Step::End(End::Stopped(_))));
+    assert!(server.record.is_some());
+    assert_eq!(server.databases, before);
+}
+
+#[test]
+fn a_renamed_temporary_is_found_and_offered() {
+    let mut server = dead_at(Phase::Read);
+    server.rename(COPY, "prestada");
+    let (mut cleanup, left) = found(&mut server);
+    assert_eq!(what_is(&left), [("prestada", Is::Ours)]);
+    assert!(server.record.is_some());
+    cleanup.clean();
+    let Step::Run(batch) = cleanup.step() else {
+        panic!()
+    };
+    cleanup.answer(&server.run(&batch).unwrap());
+    assert_eq!((server.of("prestada"), server.databases.len()), (None, 2));
+    assert!(matches!(cleanup.step(), Step::Forget(_)));
+
+    // The run itself doesn't go on with it: its script has the other name.
+    let (mut run, mut server) = (start(false), Server::new());
+    let deciding = |step: &Step| matches!(step, Step::Wait(Wait::Decide(_)));
+    drive(&mut run, &mut server, Vec::new(), Says::Clean, deciding);
+    server.rename(COPY, "prestada");
+    run.fail(Cut::Stopped);
+    let waits = |step: &Step| matches!(step, Step::Wait(Wait::Left(_)));
+    let Step::Wait(Wait::Left(left)) = drive(&mut run, &mut server, Vec::new(), Says::Clean, waits)
+    else {
+        panic!()
+    };
+    assert_eq!(
+        (what_is(&left), left.retry),
+        (vec![("prestada", Is::Ours)], false)
+    );
+}
+
+#[test]
+fn what_cannot_be_seen_or_read_cannot_be_known_and_keeps_its_record() {
+    // A login that doesn't see the others' databases, its own or not.
+    let mut server = dead_at(Phase::Read);
+    server.sees = false;
+    stays(&mut server, &[(COPY, Is::Unknown)]);
+    // One that isn't online, with its name or another.
+    for state in ["OFFLINE", "RECOVERY_PENDING"] {
+        for name in [COPY, "prestada"] {
+            let mut server = dead_at(Phase::Read);
+            if name != COPY {
+                server.rename(COPY, name);
+            }
+            server.databases.get_mut(name).unwrap().state = state;
+            stays(&mut server, &[(name, Is::Unknown)]);
+        }
+    }
+    // The one that lost its mark, and one with the mark that isn't the one made.
+    let mut server = dead_at(Phase::Read);
+    server.databases.get_mut(COPY).unwrap().mark = None;
+    stays(&mut server, &[(COPY, Is::Unknown)]);
+    let mut server = dead_at(Phase::Read);
+    server.databases.remove(COPY);
+    server.add("de un respaldo", Some(RUN.into()), None);
+    stays(&mut server, &[("de un respaldo", Is::Unknown)]);
+    // A mark that wasn't read isn't one that was taken out.
+    let mut server = dead_at(Phase::Open);
+    server.databases.get_mut(NEW).unwrap().state = "OFFLINE";
+    stays(&mut server, &[(NEW, Is::Unknown)]);
+    // Half an answer isn't all there is.
+    let mut server = dead_at(Phase::Read);
+    let mut cleanup = Cleanup::new(server.record.clone().unwrap());
+    let Step::Run(who) = cleanup.step() else {
+        panic!()
+    };
+    cleanup.answer(&server.run(&who).unwrap());
+    let mut cut = ResultSet::default();
+    cut.skip();
+    cleanup.answer(&cut);
+    assert!(matches!(
+        cleanup.step(),
+        Step::End(End::Stopped(left)) if left.why == Some(Why::Unanswered)
+    ));
+}
+
+#[test]
+fn a_database_of_another_under_the_recorded_name_is_never_dropped() {
+    for mark in [None, Some("another run's".to_owned())] {
+        for (moved, state) in [(false, "ONLINE"), (true, "ONLINE"), (true, "OFFLINE")] {
+            let mut server = dead_at(Phase::Read);
+            match moved {
+                true => server.rename(COPY, "prestada"),
+                false => _ = server.databases.remove(COPY),
+            }
+            server.add(COPY, mark.clone(), None);
+            server.databases.get_mut(COPY).unwrap().state = state;
+            let theirs = server.of(COPY).cloned();
+            let (mut cleanup, left) = found(&mut server);
+            let is = match state {
+                "ONLINE" => Is::Foreign,
+                _ => Is::Unknown,
+            };
+            assert!(what_is(&left).contains(&(COPY, is)), "{left:?}");
+            assert!(!cleanup.drop_named(COPY));
+            // Only the one that is proved goes.
+            cleanup.clean();
+            while let Step::Run(batch) = cleanup.step() {
+                cleanup.answer(&server.run(&batch).unwrap());
+            }
+            assert_eq!(server.of("prestada"), None);
+            assert_eq!(server.of(COPY), theirs.as_ref());
+        }
     }
 }
 
@@ -966,6 +1152,54 @@ fn what_is_found_goes_to_who_decides() {
 }
 
 #[test]
+fn it_begins_only_with_every_finding_marked() {
+    let (mut run, mut server) = (start(false), Server::new());
+    deciding(&mut run, &mut server);
+    decide(&mut run);
+    run.go_on().unwrap();
+    // Two kinds of things are found.
+    let review = loop {
+        match run.step() {
+            Step::Run(batch) => {
+                let mut said = server.run(&batch).unwrap();
+                if let Answer::Counts(asked) = &batch.answer {
+                    let found = asked.iter().map(|one| {
+                        let is = matches!(one.trouble, Trouble::RealValue | Trouble::MayRepeat);
+                        Some(if is { "3" } else { "0" }.to_owned())
+                    });
+                    said = ResultSet::default();
+                    said.push(found.collect());
+                }
+                run.answer(&said, TOOK);
+            }
+            Step::Save(_) => run.done(),
+            Step::Wait(Wait::Review(review)) => break review,
+            step => panic!("{step:?}"),
+        }
+    };
+    let found = all(&review);
+    assert!(found.len() > 1);
+    let (last, marked) = found.split_last().unwrap();
+    for marked in [&[][..], marked] {
+        let refused = run.begin(marked).unwrap_err();
+        assert!(matches!(&refused[..], [Refusal::Found(_)]), "{refused:?}");
+        assert!(matches!(run.step(), Step::Wait(Wait::Review(_))));
+    }
+    assert_eq!(run.begin(marked), Err(vec![Refusal::Found(last.clone())]));
+    // Going on isn't marking them.
+    run.go_on().unwrap();
+    assert!(matches!(run.step(), Step::Wait(Wait::Review(_))));
+    assert!(server.of(NEW).is_none());
+    run.begin(&found).unwrap();
+    let Step::End(End::Done(report)) =
+        drive(&mut run, &mut server, Vec::new(), Says::Clean, |_| false)
+    else {
+        panic!()
+    };
+    assert_eq!(report.accepted.len(), found.len());
+}
+
+#[test]
 fn a_list_that_cannot_be_invented_goes_back_to_decide() {
     let (mut run, mut server) = (start(false), Server::new());
     server.says.insert("Invented values", Err(REFUSED));
@@ -1067,7 +1301,7 @@ fn a_check_that_finds_something_never_opens_the_new_one() {
     assert!(matches!(left.why, Some(Why::Found(found)) if found.len() == asked.len()));
     assert!(!left.retry && !left.opens);
     drive(&mut run, &mut server, Vec::new(), Says::Clean, |_| false);
-    assert!(server.of(NEW).is_none() && !server.ran.iter().any(|sql| sql.contains("MULTI_USER")));
+    assert!(server.of(NEW).is_none() && !server.purposes.contains("Open to everyone"));
 }
 
 #[test]
@@ -1161,7 +1395,7 @@ fn print_the_questions() {
     };
     let look = |name: &str| {
         let mut cleanup = Cleanup::new(named(name));
-        cleanup.answer(&rows(&[&["", "", "1"]]));
+        cleanup.answer(&rows(&[&["", "1"]]));
         let Step::Run(batch) = cleanup.step() else {
             panic!()
         };

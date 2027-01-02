@@ -676,11 +676,11 @@ impl DatabaseView {
     /// Asks first when it would lose something.
     pub(super) fn disconnect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let lines = self.at_stake(cx);
-        let (this, more) = (cx.weak_entity(), lines.iter().map(|line| (*line).into()));
+        let this = cx.weak_entity();
         let then = move |window: &mut Window, cx: &mut App| {
             let _ = this.update(cx, |this, cx| this.disconnect_now(window, cx));
         };
-        if self.ask_to_leave_runs(more.collect(), then, window, cx) {
+        if self.ask_to_leave_runs(Rc::new(then), window, cx) {
             return;
         }
         if lines.is_empty() {

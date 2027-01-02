@@ -712,9 +712,9 @@ impl Anonymizer {
             _ => {}
         }
         lines.push(t(if self.source.live {
-            "They are dropped at the end, or if you cancel. While they exist, they have real data: if the app closes suddenly, they stay on the server."
+            "They are dropped at the end; if you cancel, you choose whether to drop them or to leave them. While they exist, they have real data: if the app closes suddenly, they stay on the server."
         } else {
-            "It is dropped at the end, or if you cancel. While it exists, the temporary copy has the real data: if the app closes suddenly, it stays on the server."
+            "It is dropped at the end; if you cancel, you choose whether to drop it or to leave it. While it exists, the temporary copy has the real data: if the app closes suddenly, it stays on the server."
         }).into());
         let large = start.need.is_some_and(|need| need > LARGE);
         Some(

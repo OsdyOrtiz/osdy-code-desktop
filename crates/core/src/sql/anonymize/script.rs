@@ -180,6 +180,8 @@ pub enum Trouble {
     WordInside,
     /// A module, a default or a check has a real value written in it.
     InCode,
+    /// The text that was written for all of them is a real one.
+    FixedReal,
     /// The codes that were dealt among themselves: they are real ones, of
     /// others.
     Dealt,
@@ -234,6 +236,7 @@ impl Trouble {
             Self::NumberInside => "It has known phones or numbers inside.",
             Self::WordInside => "It has known values among its words.",
             Self::InCode => "It has a real value written in its code.",
+            Self::FixedReal => "The fixed text is a real value of the source: write another one.",
             Self::Dealt => "There are too few codes like these: each takes a real one of another.",
             Self::Kept => "Some of its values say nothing of anyone and stay.",
             Self::MayRepeat => "Its invented values can be repeated, or be a real one of another.",
@@ -1433,7 +1436,7 @@ fn invented(table: &Filled) -> Vec<(Problem, String)> {
                     "CONVERT(nvarchar(max), {}) {LOOSE} = {text}",
                     way.column("s")
                 );
-                asked.push((table.problem(Trouble::RealValue, way), rows(same)));
+                asked.push((table.problem(Trouble::FixedReal, way), rows(same)));
             }
             continue;
         };

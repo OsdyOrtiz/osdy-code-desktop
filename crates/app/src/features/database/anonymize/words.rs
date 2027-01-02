@@ -142,7 +142,7 @@ pub(super) fn about_rule(decision: &Decision) -> Option<&'static str> {
             "It starts with 0, so it is nobody's. The code of the country stays. An application that checks the first digit refuses it."
         }
         Decision::Rule(Rule::Number) => {
-            "It keeps its signs and how many digits it has, so the size of an amount can be told. Invented numbers don't pass a check digit."
+            "It keeps its signs and how many digits it has, so the size of an amount can be told. Invented numbers may not pass a check digit."
         }
         Decision::Rule(Rule::Date) => {
             "It moves up to 180 days: the year and the age can almost be told."
@@ -175,19 +175,23 @@ fn is_found(found: &[(Problem, u64)]) -> bool {
     })
 }
 
-/// What was looked at of what stays as it is, and only that.
-pub(super) fn coverage(coverage: &Coverage, found: &[(Problem, u64)], done: bool) -> Vec<Div> {
-    let looked = self::count(
+/// What was looked at of what stays as it is, and when.
+pub(super) fn looked(coverage: &Coverage) -> String {
+    if coverage.columns == 0 {
+        return t("No column with text or long numbers stays as it is.").into();
+    }
+    count(
         coverage.columns,
-        "Known names, emails, phones and numbers were looked for in the column that stays as it is.",
-        "Known names, emails, phones and numbers were looked for in the {count} columns with text or long numbers that stay as they are.",
-    );
+        "Before creating the new database, and not again at the end, known names, emails, phones and numbers were looked for in the column that stays as it is and in the code that is copied.",
+        "Before creating the new database, and not again at the end, known names, emails, phones and numbers were looked for in the {count} columns with text or long numbers that stay as they are and in the code that is copied.",
+    )
+}
+
+/// [`looked`], with what came of it.
+pub(super) fn coverage(coverage: &Coverage, found: &[(Problem, u64)], done: bool) -> Vec<Div> {
+    let looked = looked(coverage);
     let mut lines = vec![match (coverage.columns, is_found(found)) {
-        (0, _) => noted(
-            IconName::Info,
-            ui::muted(),
-            t("No column with text or long numbers stays as it is."),
-        ),
+        (0, _) => noted(IconName::Info, ui::muted(), looked),
         (_, false) => noted(
             IconName::CircleCheck,
             ui::success(),
@@ -227,7 +231,7 @@ pub(super) const LIMITS: [&str; 7] = [
     "Someone who knows your customers could recognize one by their amounts, their dates or their city, which stay as they are.",
     "Procedures, views and functions are copied as they are: if they have a name or an email written in their code, it is still there.",
     "In the columns you left as they are nothing changes, even if someone wrote a personal detail in them. A surname alone, or a name written in another way, isn't found.",
-    "Invented numbers don't pass a check digit.",
+    "Invented numbers may not pass a check digit.",
     "Shifted dates are near the real ones: the age almost doesn't change.",
     "Neither the server's disk nor its tempdb is wiped: what was there may be recovered from the disk.",
     "The backup still has everything.",

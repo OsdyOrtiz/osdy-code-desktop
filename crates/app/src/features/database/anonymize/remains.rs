@@ -1,6 +1,7 @@
 //! What a run that was cut has on the server, now or when the app opens again,
 //! and the question before leaving it there. Only what is proved to be of the
-//! run is dropped; the rest, when a person writes its name, or never.
+//! run is dropped; one left without it, when a person writes its name; the rest,
+//! never.
 
 use std::cell::Cell;
 use std::rc::Rc;
@@ -172,7 +173,19 @@ impl Anonymizer {
 
     fn render_one(&self, at: usize, one: &Remains, cx: &mut Context<Self>) -> Div {
         let text = match (one.is, one.what) {
-            (Is::Foreign, _) => {
+            (Is::Unknown, _) if one.created.is_empty() => {
+                "It can't be known whether it is still there: this login can't see the databases of others. Its record stays."
+            }
+            (Is::Unknown, _) if one.offline => {
+                "It is offline, so it can't be known whether it is this run's. The app doesn't drop it: its files would stay on the server's disk. Bring it online, and the app looks at it again on the next connection."
+            }
+            (Is::Unknown, _) => {
+                "It can't be known whether it is the one this run made: its mark can't be read, or something of it isn't as it was. The app doesn't drop it, and its record stays."
+            }
+            (Is::Foreign, What::Photo | What::Copy) => {
+                "It has the name this run gave to its own and is another's: the app doesn't touch it."
+            }
+            (Is::Foreign, What::New) => {
                 "It has the name you wanted for the new one and isn't of this run: the app doesn't touch it."
             }
             (Is::Finished, _) => "The new database, finished and open.",
@@ -194,7 +207,7 @@ impl Anonymizer {
         let about = [
             Some(t(text).to_owned()),
             size,
-            Some(one.created.replace('T', " ")),
+            Some(one.created.replace('T', " ")).filter(|created| !created.is_empty()),
         ];
         let about: Vec<_> = about.into_iter().flatten().collect();
         let real = one.is != Is::Foreign && one.what != What::New;
@@ -343,12 +356,17 @@ fn end_all(
         .detach();
 }
 
+/// What goes on once nothing is left to ask.
+type Then = Rc<dyn Fn(&mut Window, &mut App)>;
+/// Told when the question comes up and when it goes.
+type Asking = Rc<dyn Fn(bool, &mut App)>;
+
 /// Before quitting the app, when a run has something on a server. `more` is
 /// what else quitting stops. Whether it asked.
 pub(in crate::features) fn ask_to_quit(
     screen: &Entity<DatabaseScreen>,
     more: Option<String>,
-    closed: impl Fn(&mut App) + 'static,
+    asking: Asking,
     window: &mut Window,
     cx: &mut App,
 ) -> bool {
@@ -356,22 +374,49 @@ pub(in crate::features) fn ask_to_quit(
     if pages.is_empty() {
         return false;
     }
-    let (all, closed) = (pages.clone(), Rc::new(closed));
-    let then = move |clean: bool, window: &mut Window, cx: &mut App| match clean {
-        true => end_all(all.clone(), true, |_, cx| cx.quit(), window, cx),
-        // What runs stops with it, and its record stays.
-        false => cx.quit(),
+    asking(true, cx);
+    let (screen, all, lines) = (screen.clone(), pages.clone(), more.clone());
+    let closed = asking.clone();
+    let then = move |clean: bool, window: &mut Window, cx: &mut App| {
+        let (screen, more, asking) = (screen.clone(), more.clone(), asking.clone());
+        let asked = all.clone();
+        let quit = move |window: &mut Window, cx: &mut App| {
+            quit_or_ask(&screen, &asked, more, asking, window, cx);
+        };
+        match clean {
+            true => end_all(all.clone(), true, quit, window, cx),
+            // What runs stops with it, and its record stays.
+            false => quit(window, cx),
+        }
     };
     ask_then(
         Leaving::App,
         &pages,
-        more.into_iter().collect(),
+        lines.into_iter().collect(),
         then,
-        move |cx| closed(cx),
+        move |cx| closed(false, cx),
         window,
         cx,
     );
     true
+}
+
+/// Quits, unless a run that wasn't among the `asked` ones has something by now:
+/// the Database can be in a window of its own, and cleaning takes its time.
+fn quit_or_ask(
+    screen: &Entity<DatabaseScreen>,
+    asked: &[Entity<Anonymizer>],
+    more: Option<String>,
+    asking: Asking,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let now = screen.read(cx).leaving(cx);
+    if now.iter().all(|page| asked.contains(page)) {
+        return cx.quit();
+    }
+    window.activate_window();
+    ask_to_quit(screen, more, asking, window, cx);
 }
 
 fn ask(
@@ -508,28 +553,30 @@ impl DatabaseScreen {
 
 impl DatabaseView {
     /// Before disconnecting, when a run has something on the server. Whether it
-    /// asked.
+    /// asked. Once they ended it asks again if another one has begun.
     pub(in super::super) fn ask_to_leave_runs(
         &self,
-        more: Vec<String>,
-        then: impl Fn(&mut Window, &mut App) + 'static,
+        then: Then,
         window: &mut Window,
-        cx: &mut App,
+        cx: &mut Context<Self>,
     ) -> bool {
         let pages = self.leaving(cx);
         if pages.is_empty() {
             return false;
         }
-        let (all, then) = (pages.clone(), Rc::new(then));
+        let more = self.at_stake(cx).into_iter().map(Into::into).collect();
+        let (all, this) = (pages.clone(), cx.weak_entity());
         let then = move |clean: bool, window: &mut Window, cx: &mut App| {
-            let then = then.clone();
-            end_all(
-                all.clone(),
-                clean,
-                move |window, cx| then(window, cx),
-                window,
-                cx,
-            );
+            let (this, then) = (this.clone(), then.clone());
+            let then = move |window: &mut Window, cx: &mut App| {
+                let asked = this.update(cx, |this, cx| {
+                    this.ask_to_leave_runs(then.clone(), window, cx)
+                });
+                if !asked.unwrap_or(false) {
+                    then(window, cx);
+                }
+            };
+            end_all(all.clone(), clean, then, window, cx);
         };
         ask(Leaving::Connection, &pages, more, then, window, cx);
         true

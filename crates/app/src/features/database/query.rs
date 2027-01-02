@@ -296,7 +296,9 @@ impl DatabaseView {
             let designs = self.designs.iter().map(|design| design.id);
             let properties = self.properties.iter().map(|page| page.id);
             let activity = self.activity.iter().map(|page| page.id);
-            let others = properties.chain(activity).chain(self.anonymizer_tabs(cx));
+            // As `render_tabs` draws them.
+            let others = self.anonymizer_tabs(cx).into_iter();
+            let others = others.chain(properties).chain(activity);
             let pages: Vec<_> = diagrams.chain(designs).chain(others).collect();
             let count = queries + pages.len();
             let page = |id| pages.iter().position(|page| *page == id);

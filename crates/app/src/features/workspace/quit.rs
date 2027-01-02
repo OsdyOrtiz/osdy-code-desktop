@@ -5,6 +5,7 @@
 //! unsaved files. Otherwise the app quits at once, as before.
 
 use std::collections::HashSet;
+use std::rc::Rc;
 
 use crate::features::database::ask_to_quit;
 use crate::features::terminal::TerminalView;
@@ -81,15 +82,15 @@ impl Workspace {
         // Asked from the Database's own window, which is over this one.
         let apart = self.database.window.is_some();
         // What an anonymized copy has on a server can be dropped first.
-        if let Some(screen) = &self.database.screen {
-            let closed = |cx: &mut App| cx.set_global(Asking(false));
-            if ask_to_quit(screen, warning.clone(), closed, window, cx) {
-                cx.set_global(Asking(true));
-                if apart {
-                    window.activate_window();
-                }
-                return false;
+        let asking = Rc::new(|up: bool, cx: &mut App| cx.set_global(Asking(up)));
+        let screen = self.database.screen.clone();
+        if let Some(screen) = &screen
+            && ask_to_quit(screen, warning.clone(), asking.clone(), window, cx)
+        {
+            if apart {
+                window.activate_window();
             }
+            return false;
         }
         let Some(description) = warning else {
             return true;
@@ -99,6 +100,7 @@ impl Workspace {
             window.activate_window();
         }
         window.open_alert_dialog(cx, move |alert, _, _| {
+            let (screen, asking) = (screen.clone(), asking.clone());
             alert
                 .title(t("Quit Osdy Code?"))
                 .description(description.clone())
@@ -106,8 +108,17 @@ impl Workspace {
                 .cancel_text(t("Cancel"))
                 .ok_variant(ButtonVariant::Danger)
                 .show_cancel(true)
-                .on_ok(|_, _, cx| {
-                    cx.quit();
+                .on_ok(move |_, window, cx| {
+                    let (screen, asking) = (screen.clone(), asking.clone());
+                    // Once this one is closed: it may ask about a run that
+                    // began behind it.
+                    window.defer(cx, move |window, cx| {
+                        let asks = |screen| ask_to_quit(screen, None, asking, window, cx);
+                        match screen.as_ref().is_some_and(asks) {
+                            true => window.activate_window(),
+                            false => cx.quit(),
+                        }
+                    });
                     true
                 })
                 .on_close(|_, _, cx| cx.set_global(Asking(false)))

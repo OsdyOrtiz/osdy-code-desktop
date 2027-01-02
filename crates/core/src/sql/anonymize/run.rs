@@ -77,8 +77,8 @@ pub enum Wait {
     /// [`Run::decide`] and [`Run::include`], and then [`Run::go_on`]. With what
     /// was found and can't be with the decisions there were.
     Decide(Vec<(Problem, u64)>),
-    /// [`Run::go_on`] accepts all of it and makes the new database;
-    /// [`Run::back`] to decide again.
+    /// [`Run::begin`] makes the new database, with all of it marked by the
+    /// person; [`Run::back`] to decide again.
     Review(Review),
     /// It was cut.
     Left(Left),
@@ -111,7 +111,7 @@ pub struct Review {
 pub struct Left {
     pub why: Option<Why>,
     /// [`Run::clean`] drops the proved ones; [`Run::drop_named`], one without
-    /// proof.
+    /// proof. None of the others.
     pub remains: Vec<Remains>,
     /// [`Run::retry`] can go on from there.
     pub retry: bool,
@@ -312,6 +312,8 @@ pub struct Run {
     decisions: Vec<Vec<Option<Decision>>>,
     prepared: Vec<ResultSet>,
     found: Vec<(Problem, u64)>,
+    /// What the person marked of it.
+    accepted: Vec<Problem>,
     new_made: Option<Identity>,
     filled: Vec<ResultSet>,
     dropped: Vec<ResultSet>,
@@ -381,6 +383,7 @@ impl Run {
             decisions: Vec::new(),
             prepared: Vec::new(),
             found: Vec::new(),
+            accepted: Vec::new(),
             new_made: None,
             filled: Vec::new(),
             dropped: Vec::new(),
@@ -550,14 +553,16 @@ impl Run {
         self.record.is_some() && !matches!(self.state, State::Ended(_))
     }
 
-    /// The whole script, to be read: its proofs are of no database, so the
-    /// server would refuse it. Only while it is reviewed.
+    /// The whole script, to be read and not to be run: some of it really would,
+    /// and out of a run nothing knows what it makes. Only while it is reviewed.
     pub fn script(&self) -> Option<Vec<Batch>> {
         if !matches!(self.state, State::Review) {
             return None;
         }
         self.with_script(|script| {
-            let ready = self.ready(script)?;
+            // As if all that was found were marked.
+            let found: Vec<_> = self.found.iter().map(|(one, _)| one.clone()).collect();
+            let ready = script.accept(&self.prepared, &found)?;
             let nobody = Identity {
                 id: 0,
                 created: String::new(),
@@ -609,8 +614,8 @@ impl Run {
         self.structure = self.structure_with(&self.included);
     }
 
-    /// Goes on from [`Wait::Start`], [`Wait::Decide`] or [`Wait::Review`]. The
-    /// refusals are of the decisions, and then it still waits.
+    /// Goes on from [`Wait::Start`] or [`Wait::Decide`]. The refusals are of the
+    /// decisions, and then it still waits.
     pub fn go_on(&mut self) -> Result<(), Vec<Refusal>> {
         match self.state {
             State::Start => self.make_copy(),
@@ -618,9 +623,20 @@ impl Run {
                 self.with_script(|_| Ok(()))?;
                 self.prepare();
             }
-            State::Review => self.read_again(),
             _ => {}
         }
+        Ok(())
+    }
+
+    /// Makes the new database, from [`Wait::Review`]. `accepted`: what was found
+    /// and the person marked as read. Without one of them it still waits.
+    pub fn begin(&mut self, accepted: &[Problem]) -> Result<(), Vec<Refusal>> {
+        if !matches!(self.state, State::Review) {
+            return Ok(());
+        }
+        self.accepted = accepted.to_vec();
+        self.with_script(|script| self.ready(script).map(|_| ()))?;
+        self.read_again();
         Ok(())
     }
 
@@ -1385,12 +1401,7 @@ impl Run {
     }
 
     fn ready<'s, 'a>(&self, script: &'s Script<'a>) -> Result<Ready<'s, 'a>, Refusal> {
-        let accepted: Vec<_> = self
-            .found
-            .iter()
-            .map(|(problem, _)| problem.clone())
-            .collect();
-        script.accept(&self.prepared, &accepted)
+        script.accept(&self.prepared, &self.accepted)
     }
 
     fn with_copy<T>(
@@ -1406,6 +1417,7 @@ impl Run {
     /// list.
     fn prepare(&mut self) {
         self.found.clear();
+        self.accepted.clear();
         self.prepared.clear();
         match self.with_script(|script| Ok(script.prepare())) {
             Ok(batches) => self.save(Phase::Lists, Stage::Prepare, batches),
@@ -1505,15 +1517,17 @@ impl Run {
 
     /// With what it needs there, and nothing that isn't known.
     fn can_retry(&self, cleanup: &Cleanup) -> bool {
-        let is = |what, is| cleanup.remains(what).is_some_and(|one| one.is == is);
-        let temporary =
-            is(What::Copy, Is::Ours) && (self.photo_name().is_none() || is(What::Photo, Is::Ours));
-        let no_new = cleanup.remains(What::New).is_none();
+        let temporary = cleanup.is_as_made(What::Copy)
+            && (self.photo_name().is_none() || cleanup.is_as_made(What::Photo));
+        let no_new = !cleanup.is_new_taken();
+        let goes = |what| cleanup.ours(what).is_some() || !cleanup.is_there(what);
         match self.back {
             Back::Nowhere => false,
             Back::Read | Back::Decide | Back::Prepare | Back::Review => temporary && no_new,
-            Back::Create => temporary && (no_new || is(What::New, Is::Ours)),
-            Back::Drop | Back::Open => is(What::New, Is::Ours),
+            Back::Create => temporary && (no_new || cleanup.ours(What::New).is_some()),
+            Back::Drop | Back::Open => {
+                cleanup.is_as_made(What::New) && goes(What::Copy) && goes(What::Photo)
+            }
         }
     }
 
@@ -1524,10 +1538,9 @@ impl Run {
         if !cleanup.is_waiting() {
             return;
         }
-        let there = |what| cleanup.remains(what).is_some();
         let waits = match self.back {
-            Back::Create => there(What::New),
-            Back::Drop => there(What::Copy) || there(What::Photo),
+            Back::Create => cleanup.is_new_taken(),
+            Back::Drop => cleanup.is_there(What::Copy) || cleanup.is_there(What::Photo),
             _ => false,
         };
         self.resuming = false;

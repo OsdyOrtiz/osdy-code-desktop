@@ -28,7 +28,7 @@ Everything follows one rule: **the new database has only what the app wrote on p
 
 | Database | What it has | Ends |
 | --- | --- | --- |
-| `<source>_datos_reales_xxxxxxxx`, the **temporary** one | From a `.bak`: the restored copy, plus our schema `osdy_anon`. From a live database: only `osdy_anon` | Dropped at the end, or when cancelled |
+| `<source>_datos_reales_xxxxxxxx`, the **temporary** one | From a `.bak`: the restored copy, plus our schema `osdy_anon`. From a live database: only `osdy_anon` | Dropped at the end. When cancelled, the person chooses: dropped or left |
 | `<source>_foto_real_xxxxxxxx`, only from a live database | A database snapshot: the source as it was at one moment, read-only | Dropped with the temporary one |
 | The **new** one, with the person's name | Structure and changed data | Stays |
 
@@ -201,7 +201,7 @@ An `int` of 10 digits can't pass 2,147,483,647: for a capped number as long as i
 
 - Any integer, `decimal`, `money` or text column can take it. In an amount the sign, the point and the count of digits stay, so the **order of magnitude stays**: a salary of 31,750 is still of five figures. Said in the detail. `float` and `real` don't take it.
 - A letter of any alphabet changes for one of A to Z: `Ñ-123` could tell who it is. So does any other character that isn't a sign of ASCII. Only zeros and signs (`000`, `-`) are nobody's and stay: `draw` ends with an error if any value has no invented one or kept its own.
-- **Check digits aren't valid** (cards, IBAN, national documents with one), nor are the year or the town inside an identity number. An application that validates them will refuse them. The person asked for the format, not the algorithm. In exchange nearly none is someone's real number.
+- **Check digits may not be valid** (cards, IBAN, national documents with one): nobody looks at them. Nor are the year or the town inside an identity number. An application that validates them may refuse them. The person asked for the format, not the algorithm. In exchange nearly none is someone's real number.
 
 ### Rule: phone with the same format
 
@@ -298,7 +298,7 @@ SELECT COUNT_BIG(*) FROM (<projection>) AS p WHERE NOT (<definition>);
 - **A check the invented values break doesn't block:** it is created `WITH NOCHECK`, as the generator does with untrusted ones, and listed with its count of rows. Blocking would leave the person without a rule to choose, and nothing leaks. Later changes to those rows will fail.
 - Longest values: measured in the same pass, in UTF-16 (`LEN` counts an emoji once in some collations).
 - A new value, or the fixed text, with letters that the column's code page lacks: the server would write others without a word. Found before, and it stops.
-- The fixed text is compared with the real values, and with the column's own.
+- The fixed text is compared with the known real values (the lists searched in section 4), and with the column's own. One that is equal to any stops it, and the column goes back to undecided: another text has to be written. One that only has a real value inside is a finding, as in any text.
 
 ---
 
@@ -384,7 +384,7 @@ The code that is copied (modules, defaults, checks, filters, computed columns), 
 | Check | How | Cost |
 | --- | --- | --- |
 | Rows | `COUNT_BIG(*)` of each table on both sides | One scan each |
-| Row by row | What was expected, from the source and the lists, `EXCEPT` what is there, and the other way round, with every difference of case and accents. Without what the server writes and what was emptied | Each table read twice more, and sorted |
+| The rows | What was expected, from the source and the lists, `EXCEPT` what is there, and the other way round, with every difference of case and accents. Without what the server writes and what was emptied. `EXCEPT` takes equal rows as one: with the count above, a row that is missing or that nobody expected is seen, but not that one is there once more and another equal pair once less | Each table read twice more, and sorted |
 | Triggers | None is on | |
 | Nothing lost | `COUNT_BIG(column)` of each changed column on both sides, except emptied ones | The same scan |
 | No original left | Each changed column joined with the originals of its kind where `how = 0`: must be 0 rows. All rows | One hash join per column |
@@ -398,10 +398,10 @@ If one fails, the new database **isn't ready**: it stays closed to others, the s
 | It proves | It doesn't |
 | --- | --- |
 | In the columns with a rule, no cell equals one of the real values it replaced (but for dealt codes, and given names, surnames and dates, which coincide) | That a column left as is has nothing personal |
-| Every table has all of its rows, and every key points to something | That nobody can be recognized by amounts, dates, city or how many invoices they have |
-| In the columns left as is, whole values and emails weren't found | Names written in another way, nicknames, initials, what is inside images, and texts beyond what was looked at |
+| Every table has as many rows as the original, with the same different ones that were expected, and every key that the original had checked points to something | That nobody can be recognized by amounts, dates, city or how many invoices they have |
+| Before creating, and not again at the end: in the columns left as is and in the code, whole values and emails weren't found, or the person marked them | Names written in another way, nicknames, initials, what is inside images, and texts beyond what was looked at |
 
-Words for the result: "sin coincidencias en lo revisado" (`script::NO_MATCHES`). "En las 92 columnas cambiadas no se encontró ningún valor original." For the rest: "Se buscaron nombres, correos, teléfonos y números conocidos en las 2.394 que quedaron igual", with what was sampled. Never "no hay datos reales", nor "anónima" as a legal guarantee: for the law it is likely **pseudonymized** data.
+Words for the result: "sin coincidencias en lo revisado" (`script::NO_MATCHES`). "En las 92 columnas cambiadas no se encontró ningún valor original." For the rest: "Antes de crear la base nueva, y no otra vez al final, se buscaron nombres, correos, teléfonos y números conocidos en las 2.394 que quedan igual y en el código que se copia", with what was sampled. Never "no hay datos reales", nor "anónima" as a legal guarantee: for the law it is likely **pseudonymized** data.
 
 ### Real data elsewhere
 
@@ -414,7 +414,7 @@ Words for the result: "sin coincidencias en lo revisado" (`script::NO_MATCHES`).
 | `msdb` | Nothing | The restore's history: names and paths, no data |
 | The `.bak` | Reminded with its path, as drawn | It still has everything |
 | Error messages | Many quote values: 2627, 2628, 245 [E8], 2601, 8114 [K]. So the server's words are only on the screen, for all of them. The app's log and the report get `script::Failure`: number, step and place. No `Debug` of a batch, a decision, a sample or an object shows its text | |
-| App: history, library, assistant, phones | The wizard writes nothing in them and isn't on the phones. "Abrir en el editor" sends the script, which has no data but the fixed texts; the assistant can read it, as any script | |
+| App: history, library, assistant, phones | The wizard writes nothing in them and isn't on the phones. Its script is only read in the page: in an editor it could be run, and out of a run it makes the lists again and a new database that no record knows | |
 | The server's audits, Extended Events, replicas | Nothing | What the server's administrator has on |
 
 ---
@@ -448,7 +448,7 @@ EXEC sys.sp_addextendedproperty @name = N'osdy.anonymize', @value = N'<run>';
 
 Then, already with the proof below: `RECOVERY SIMPLE`, the server's compatibility level, and security policies off.
 
-The app reads back `database_id` and `create_date` and saves them.
+The app reads back `database_id` and `create_date` and saves them. Renaming a database changes its `create_date` [K] and keeps its number.
 
 **The local record** (`run::Record`), one file per run in the app's data folder, written **before** the restore: the run, the server's own name and login as the server says them, what was about to start, and the names of its databases, each with its number and `create_date` once known. No table, column, value nor message. It goes when nothing provable is left.
 
@@ -476,11 +476,13 @@ DROP DATABASE [ventas_datos_reales_7f3a91c2];
 SELECT COUNT_BIG(*) FROM sys.databases WHERE name = N'ventas_datos_reales_7f3a91c2';
 ```
 
+Between the `SINGLE_USER` and the `DROP` the number and the time are looked at again: if another database took the name since the proof, it is given back (`MULTI_USER`) and the batch ends with an error.
+
 - The random mark is the proof. Name, number and date are a second one. `database_guid` and the recovery fork were rejected: they come from the backup, or change for reasons of their own, and prove nothing that the mark doesn't. A wrong mark was refused, and so was a copy that had been restored over [E4].
 - A snapshot can't have a mark, nor `RESTRICTED_USER` (5093) [E14]: whoever can read the source can read it, which is no more than before. Its proof: `source_database_id` is the source's, plus name and date. Dropping it never touches the source [K].
-- Without proof (left `RESTORING`, without mark, or from another computer) the app **doesn't drop by itself**: it shows name, date and size, and asks to type the name, as Restore does.
+- Without proof, and only when its answer was lost and so no number was ever recorded (left `RESTORING`, or not marked yet), the app **doesn't drop by itself**: it shows name, date and size, and asks to type the name, as Restore does.
 - After it, the name must be gone: the batch itself counts it. If not, the end isn't "Lista": "la copia con los datos reales sigue en el servidor", in red, with **Borrar**.
-- It is dropped online: dropping an offline database leaves its files [K].
+- It is dropped online: dropping an offline database leaves its files [K]. One that is offline is never dropped: it is told, to be brought online by hand, as its mark can't be read either.
 
 **Space.** Asked before each step, with `sys.dm_os_volume_stats`:
 
@@ -497,14 +499,15 @@ If the volume can't be read (permission, or no database there yet), it says so a
 **When it is cut** (`anonymize/run`). Whatever happens, at any step, the run does the same:
 
 1. Nothing was made yet: it ends, and there is nothing to clean.
-2. Otherwise it **looks** at the server: that it is the one of the record, by its own name, and what there is under each of the recorded names. If the connection was lost, it asks for another first.
+2. Otherwise it **looks** at the server: that it is the one of the record, by its own name, and what there is with one of the recorded names, with one of the recorded numbers or with the run's mark, whatever it is called now. The mark is read in every database that is online and that the login can enter. If the connection was lost, it asks for another first.
 3. It says what there is and **waits**. It drops nothing by itself.
 
 | What there is | How it is known | What can be done |
 | --- | --- | --- |
-| Ours | The run's mark, and the recorded number and date unless that answer was lost. A snapshot: its source, number and date | Dropped, with the proof in the same batch: the real data first, then the new one |
-| Without proof | The run's random name without its mark, as one left `RESTORING`, or a snapshot whose answer was lost | Only when the person writes its name, and only the one they saw (number and date) |
-| Another's | The name that was wanted for the new one, without our mark | **Never dropped**. Told |
+| Ours | The run's mark, and the recorded number and date unless that answer was lost. Under another name, the mark and the number. A snapshot: its source, number and date | Dropped, with the proof in the same batch: the real data first, then the new one. The run only goes on with the ones that keep their name |
+| Without proof | No number was recorded, as its answer was lost: the run's random name without its mark, as one left `RESTORING`, or a snapshot | Only when the person writes its name, and only the one they saw (number and date) |
+| It can't be known | It isn't seen, and the login can't see others' databases (`VIEW ANY DATABASE`). Or its mark couldn't be read: that isn't not having it. Or it has the run's mark and isn't the one recorded, or is the one recorded and has lost its mark | **Never dropped**. Told, and the record stays |
+| Another's | One of the run's names, with another number, date or mark than the recorded ones, or without our mark under the name that was wanted for the new one | **Never dropped**. Told |
 | Finished | The new one, open, without its mark, with the recorded number and date | Nothing: it is done |
 
 | Cut | What the person can do |
@@ -516,11 +519,13 @@ If the volume can't be read (permission, or no database there yet), it says so a
 | … from creating the new one until it is checked | Go on: the new one is dropped by proof, the structure is read again, and it fills from the first table with the same decisions and lists |
 | … dropping or opening | Go on from there |
 | A check found something, or the source changed | Only drop or leave: it would be so again |
-| Closing the app | `Run::leaves_something` says if it has to ask: keep working, or stop and drop |
+| Closing the app, or disconnecting | `Run::leaves_something` says if it has to ask: keep working, or stop and drop. Asked again right before going on, for a run that began meanwhile |
 | The app or this computer dies | On the next connection, `run::Cleanup` does 2 and 3 from the record. One that was checked and only lacked opening can be opened |
 | Another computer | The explorer shows an alert icon on names with `_datos_reales_` or `_foto_real_` and 8 hex digits |
 
-The record **stays** when the server is another one, when the login can't see others' databases (`VIEW ANY DATABASE`) and isn't the one that made them, or when looking fails: not seeing a database isn't proof that it is gone.
+The record **stays** when the server is another one, when something can't be known, or when looking fails: not seeing a database isn't proof that it is gone.
+
+Not found: one whose mark can't be read and that has neither its name nor its number, as one renamed before its number was recorded, or attached again, and then taken offline.
 
 Rejected: a SQL Agent job that drops it later. It's something installed, Express has no Agent, and it would drop a database without anyone looking.
 
@@ -567,16 +572,16 @@ The drawing was approved; these differences come from the above. The person said
 As built, more differences from the drawing:
 
 - "No se copia" is a fourth list beside the columns, where each thing that reaches out can be brought in. The review shows it too, and takes there.
-- Each kind of finding has to be marked as read in the review, or its columns decided again.
+- Each kind of finding has to be marked as read in the review, or its columns decided again. `Run::begin` takes the marked ones, and refuses if one is missing.
 - Of the table in course only the time is told, without its rows.
 - A cut run has one **Borrar** for all that is proved to be its own, and "Dejarlo para otro día". The server's words are shown as they came.
 - The report is saved as text. There is no "Vaciar la columna" at the end.
-- "Abrir en el editor" asks first, and isn't there when real values were found in the code.
+- There is no "Abrir en el editor": the script is only read in the page.
 
 What it must always say: the three limits already drawn (people recognized by amounts, dates or city; modules as they are; columns left as is), and:
 
 - Mientras exista, la copia temporal tiene los datos reales. Si la app se cierra de golpe, queda en el servidor.
-- Los números inventados no pasan una validación de dígito verificador.
+- Los números inventados pueden no pasar una validación de dígito verificador.
 - Las fechas quedan cerca de las reales: la edad casi no cambia.
 - El disco y `tempdb` no se borran a fondo.
 - La copia de seguridad sigue teniendo todo.
@@ -639,7 +644,7 @@ It is in the app crate, since it needs the driver, and is written with the first
 5. **Cuts.** A new run for each, in both ways, stopped by `Driver::cancel` while the batch runs, and by closing the connection: restoring, making the lists, filling, creating the indexes, checking, dropping, opening. After each: what the run says remains is what `sys.databases` has; cleaning leaves only the source; and for the ones left, a `Cleanup` from the record's file does.
 6. **Retries** once after a cut while filling: the result passes 3.
 7. **Refusals**, each with nothing made: a differential backup, one split in two files, the new name taken, and a file that isn't a backup.
-8. **Another's.** A database `osdy_e_datos_reales_00000000` with another run's mark is still there at the end, after all the cleanings.
+8. **Another's.** A database `osdy_e_datos_reales_00000000` with another run's mark is still there at the end, after all the cleanings. And a temporary one renamed while its run is cut is found and dropped from the record; with another database made under its name, that one is told as another's and is never dropped.
 9. **Measures:** the time of each phase, the bytes of the lists, and the log of the new one.
 10. **Cleans**, also when something failed: its databases by proof, and the files it wrote. It ends by listing what starts with `osdy_e_`: nothing.
 

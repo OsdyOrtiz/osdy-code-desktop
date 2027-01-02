@@ -551,7 +551,11 @@ impl Anonymizer {
             _ => return,
         };
         self.said = None;
-        match run.go_on() {
+        let went = match self.review.as_ref().filter(|_| to == Place::Progress) {
+            Some(reviewed) => run.begin(&reviewed.marked()),
+            None => run.go_on(),
+        };
+        match went {
             Ok(()) => {
                 self.place = to;
                 self.go(cx);

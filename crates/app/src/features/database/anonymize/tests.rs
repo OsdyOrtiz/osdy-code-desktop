@@ -61,6 +61,8 @@ struct Fake {
     asked: Vec<String>,
     tricks: Vec<(&'static str, Trick)>,
     name: &'static str,
+    /// Whether the login may see all the databases; without it, none.
+    sees: bool,
     links: Vec<(Server, String)>,
 }
 
@@ -105,6 +107,7 @@ impl Fake {
             asked: Vec::new(),
             tricks: Vec::new(),
             name: "SRV",
+            sees: true,
             links: Vec::new(),
         };
         fake.add("ventas", None, None);
@@ -188,6 +191,34 @@ impl Fake {
         Ok(self.answer(batch))
     }
 
+    /// What there is with the names, the numbers or the mark that are asked.
+    fn look(&self, sql: &str) -> ResultSet {
+        let ids = sql.split("d.database_id IN (").nth(1).unwrap();
+        let ids: Vec<_> = ids.split(')').next().unwrap().split(", ").collect();
+        let mut set = ResultSet::default();
+        for (name, there) in self.databases.iter().filter(|_| self.sees) {
+            let named = (0..3).find(|at| sql.contains(&format!("d.name = N'{name}' THEN {at}")));
+            let id = there.id.to_string();
+            let mark = there.mark.as_ref();
+            let ours = mark.is_some_and(|mark| sql.contains(&format!("m.run = N'{mark}'")));
+            if named.is_some() || ids.contains(&&*id) || ours {
+                let named = named.map(|at| at.to_string());
+                set.push(vec![
+                    Some(name.clone()),
+                    Some(id),
+                    Some(there.created.clone()),
+                    named,
+                    there.mark.clone(),
+                    Some("1".into()),
+                    there.of.map(|of| of.to_string()),
+                    Some("8388608".into()),
+                    Some("0".into()),
+                ]);
+            }
+        }
+        set
+    }
+
     fn answer(&self, batch: &Batch) -> ResultSet {
         let sql = &batch.sql;
         if let Answer::Counts(asked) = &batch.answer {
@@ -215,17 +246,9 @@ impl Fake {
                 ];
                 rows(&[row])
             }
-            "What is left on the server" if batch.place.is_empty() => {
-                rows(&[&[self.name, "ana", "1"]])
-            }
+            "What is left on the server" if sql.contains("@marks") => self.look(sql),
             "What is left on the server" => {
-                let name = batch.place.trim_matches(['[', ']']);
-                let Some(there) = self.databases.get(name) else {
-                    return ResultSet::default();
-                };
-                let of = there.of.map_or("NULL".into(), |of| of.to_string());
-                let mark = there.mark.as_deref().unwrap_or("NULL");
-                rows(&[&[&there.id.to_string(), &there.created, mark, &of, "8388608"]])
+                rows(&[&[self.name, if self.sees { "1" } else { "0" }]])
             }
             "What the file is" => named(&["FamilyCount"], &[&["1"]]),
             "The backups of the file" => named(
@@ -699,6 +722,9 @@ fn each_thing_is_sent_at_its_step_and_not_before(cx: &mut TestAppContext) {
         assert!(page.engine.is_none() && page.columns.is_none() && page.review.is_none());
         let text = page.finished.as_ref().unwrap().text("ana");
         assert!(text.contains(NEW) && text.contains(BAK) && !text.contains(SECRET));
+        // What was checked, what wasn't, and when.
+        assert!(text.contains("without how many times an equal one is repeated"));
+        assert!(text.contains("Before creating the new database, and not again at the end"));
     });
 }
 
@@ -913,18 +939,16 @@ fn a_run_left_behind_is_told_on_the_next_connection(cx: &mut TestAppContext) {
 fn what_has_no_proof_is_dropped_only_by_its_name(cx: &mut TestAppContext) {
     let temp = Temp::new();
     let (view, cx, fake) = connect(cx, &temp, false);
-    fake.borrow_mut()
-        .tricks
-        .push(("The columns", Trick::Error(8_114)));
     let page = read_backup(&view, &fake, cx);
-    page.update(cx, |page, cx| page.go_on(cx));
-    // It loses its mark.
     fake.borrow_mut()
         .tricks
-        .push(("What the copy is", Trick::Hang));
-    pump(&page, &fake, cx);
-    let name = left(&fake).pop().unwrap();
-    fake.borrow_mut().databases.get_mut(&name).unwrap().mark = None;
+        .push(("The temporary copy, with the real data", Trick::Hang));
+    on(&page, &fake, cx);
+    // It is there and has no mark, and nobody knows which one it is.
+    let name = page.read_with(cx, |page, _| {
+        page.record.as_ref().unwrap().copy.name.clone()
+    });
+    fake.borrow_mut().add(&name, None, None);
     page.update(cx, |page, _| page.busy = false);
     page.update(cx, |page, cx| page.stop(cx));
     pump(&page, &fake, cx);
@@ -997,12 +1021,12 @@ fn quitting_says_what_is_left_and_cleans_it(cx: &mut TestAppContext) {
             cx,
         )
     });
-    let closed = Rc::new(RefCell::new(0));
+    let up = Rc::new(RefCell::new(false));
     let quit = |cx: &mut VisualTestContext| {
-        let (screen, closed) = (screen.clone(), closed.clone());
+        let (screen, up) = (screen.clone(), up.clone());
         cx.update(|window, cx| {
-            let closed = move |_: &mut App| *closed.borrow_mut() += 1;
-            ask_to_quit(&screen, None, closed, window, cx)
+            let asking = move |now: bool, _: &mut App| *up.borrow_mut() = now;
+            ask_to_quit(&screen, None, Rc::new(asking), window, cx)
         })
     };
     assert!(!quit(cx));
@@ -1011,15 +1035,136 @@ fn quitting_says_what_is_left_and_cleans_it(cx: &mut TestAppContext) {
     screen.update(cx, |screen, _| screen.put_view(view.clone()));
     assert!(quit(cx));
     cx.run_until_parked();
-    assert!(asks(cx));
+    assert!(asks(cx) && *up.borrow());
     click(cx, "database-anonymize-ask-back");
     assert_eq!(left(&fake).len(), 1);
-    assert!(*closed.borrow() > 0);
+    assert!(!*up.borrow());
+    // Leaving it there is said of it, and not of one that began behind the
+    // question.
     assert!(quit(cx));
     cx.run_until_parked();
+    let behind = review(&view, &fake, cx);
+    click(cx, "database-anonymize-ask-clean");
     click(cx, "database-anonymize-ask-yes");
-    pump(&page, &fake, cx);
+    assert!(asks(cx) && *up.borrow());
+    click(cx, "database-anonymize-ask-back");
+    behind.update(cx, |page, cx| _ = page.end(true, true, cx));
+    pump(&behind, &fake, cx);
+    assert_eq!(left(&fake).len(), 1);
+    assert!(quit(cx));
+    cx.run_until_parked();
+    // Another run begins while the first is cleaned: it is asked about too.
+    let other = another_while_it_cleans(&page, &view, &fake, cx);
+    assert!(asks(cx) && *up.borrow() && left(&fake).len() == 1);
+    click(cx, "database-anonymize-ask-yes");
+    pump(&other, &fake, cx);
+    assert!(!asks(cx) && !*up.borrow());
     assert!(left(&fake).is_empty() && records(&temp).is_empty());
+}
+
+/// Says yes to the question about `page`, whose cleaning is slow, and gets
+/// another run to its review before it ends.
+fn another_while_it_cleans(
+    page: &Entity<Anonymizer>,
+    view: &Entity<DatabaseView>,
+    fake: &Shared,
+    cx: &mut VisualTestContext,
+) -> Entity<Anonymizer> {
+    fake.borrow_mut()
+        .tricks
+        .push(("With the real data", Trick::Hang));
+    click(cx, "database-anonymize-ask-yes");
+    pump(page, fake, cx);
+    let other = review(view, fake, cx);
+    assert!(!asks(cx) && left(fake).len() == 2);
+    page.update(cx, |page, _| page.busy = false);
+    page.update(cx, |page, cx| page.go(cx));
+    pump(page, fake, cx);
+    other
+}
+
+#[gpui_kit::test]
+fn a_run_begun_while_another_is_cleaned_is_asked_about_too(cx: &mut TestAppContext) {
+    let temp = Temp::new();
+    let (view, cx, fake) = connect(cx, &temp, false);
+    let page = review(&view, &fake, cx);
+    disconnect(&view, cx);
+    let other = another_while_it_cleans(&page, &view, &fake, cx);
+    assert!(asks(cx) && left(&fake).len() == 1);
+    assert!(view.read_with(cx, |view, _| view.link.is_on()));
+    click(cx, "database-anonymize-ask-yes");
+    pump(&other, &fake, cx);
+    assert!(left(&fake).is_empty() && records(&temp).is_empty());
+    assert!(!asks(cx) && !view.read_with(cx, |view, _| view.link.is_on()));
+}
+
+#[gpui_kit::test]
+fn what_cannot_be_seen_is_told_and_keeps_its_record(cx: &mut TestAppContext) {
+    let temp = Temp::new();
+    let (view, cx, fake) = connect(cx, &temp, false);
+    drop(review(&view, &fake, cx));
+    view.update(cx, |view, _| view.anonymizers.clear());
+    fake.borrow_mut().sees = false;
+    view.update_in(cx, |view, window, cx| view.look_for_left(window, cx));
+    cx.run_until_parked();
+    let page = page(&view, cx);
+    pump(&page, &fake, cx);
+    let tabs = view.read_with(cx, |view, cx| view.anonymizer_tabs(cx));
+    let [id] = tabs[..] else {
+        panic!("it isn't told: {tabs:?}");
+    };
+    view.update_in(cx, |view, window, cx| view.show_page(id, window, cx));
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("database-anonymize-remains").is_some());
+    for offered in ["clean", "drop-0", "written", "gone"] {
+        let offered = ["database-anonymize-", offered].concat();
+        assert!(cx.debug_bounds(Box::leak(offered.into())).is_none());
+    }
+    click(cx, "database-anonymize-leave");
+    pump(&page, &fake, cx);
+    assert_eq!((records(&temp).len(), left(&fake).len()), (1, 1));
+}
+
+#[gpui_kit::test]
+fn the_script_is_only_read_in_the_page(cx: &mut TestAppContext) {
+    let temp = Temp::new();
+    let (view, cx, fake) = connect(cx, &temp, false);
+    review(&view, &fake, cx);
+    assert!(cx.debug_bounds("database-anonymize-script").is_some());
+    assert!(cx.debug_bounds("database-anonymize-to-editor").is_none());
+}
+
+#[gpui_kit::test]
+fn the_keyboard_goes_by_the_tabs_as_they_are_drawn(cx: &mut TestAppContext) {
+    let temp = Temp::new();
+    let (view, cx, _fake) = connect(cx, &temp, false);
+    view.update_in(cx, |view, window, cx| {
+        view.open_activity(window, cx);
+        view.open_properties("ventas".into(), window, cx);
+        view.open_anonymizer(None, window, cx);
+        view.show_query(0, window, cx);
+    });
+    cx.run_until_parked();
+    let mut drawn = view.read_with(cx, |view, _| {
+        vec![
+            ("database-activity-0", view.activity.as_ref().unwrap().id),
+            ("database-properties-0", view.properties[0].id),
+            ("database-anonymize-0", view.anonymizers[0].id),
+        ]
+    });
+    drawn.sort_by_key(|(tab, _)| cx.debug_bounds(tab).unwrap().left());
+    let drawn: Vec<_> = drawn.into_iter().map(|(_, id)| Some(id)).collect();
+    for (forward, pages) in [
+        (true, drawn.clone()),
+        (false, drawn.into_iter().rev().collect()),
+    ] {
+        for page in pages.into_iter().chain([None]) {
+            view.update_in(cx, |view, window, cx| {
+                view.cycle_query(forward, window, cx);
+            });
+            assert_eq!(view.read_with(cx, |view, _| view.shown_page), page);
+        }
+    }
 }
 
 #[gpui_kit::test]
