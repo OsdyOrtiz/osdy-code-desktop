@@ -55,6 +55,9 @@ pub struct Theme {
     /// the theme file sets `"solid": true` (`ui::Palette::new` keeps every
     /// glass role alpha 1.0, like OLED's layers but not black).
     pub solid: bool,
+    /// No color of its own on the window's top bar, so the scene shows behind
+    /// it: the theme file sets `"clearTopBar": true`.
+    pub clear_top_bar: bool,
     pub bg: u32,
     pub fg: u32,
     pub muted: u32,
@@ -244,6 +247,7 @@ pub fn parse_pi_theme(text: &str, source: Source, file: Option<&Path>) -> Option
         light,
         oled: false,
         solid: value.get("solid").and_then(Value::as_bool).unwrap_or(false),
+        clear_top_bar: (value.get("clearTopBar").and_then(Value::as_bool)).unwrap_or(false),
         bg,
         fg,
         muted,
@@ -450,6 +454,7 @@ fn from_scheme(s: &Scheme) -> Theme {
         light: s.light,
         oled: false,
         solid: false,
+        clear_top_bar: false,
         bg: s.bg,
         fg: s.fg,
         muted: mix(s.fg, s.bg, 0.35),
@@ -488,6 +493,7 @@ fn oled_black() -> Theme {
         light: false,
         oled: true,
         solid: false,
+        clear_top_bar: false,
         bg: 0x000000,
         fg: 0xdcd4d9,
         muted: 0x958590,

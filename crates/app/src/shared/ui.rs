@@ -356,7 +356,10 @@ impl Palette {
         };
         let (panel_a, leading_a, trailing_a) =
             (pane_a(panel_c), side_a(leading_c), side_a(trailing_c));
-        let top_bar_a = own_a(top_bar_c) * shown;
+        let top_bar_a = match t.clear_top_bar {
+            true => 0.,
+            false => own_a(top_bar_c) * shown,
+        };
         let header_a = if t.oled { 1. } else { 0.75 } * shown;
         // Cards, wells and rows sit on a pane, in the middle or at a side.
         let backings: Vec<Rgb> = [
@@ -453,7 +456,7 @@ impl Palette {
 impl Palette {
     /// Whether the zones have their own colors (Panel color above 0 %).
     pub fn is_zoned(&self) -> bool {
-        self.top_bar.a > 0.
+        self.header.a > 0.
     }
 }
 
@@ -476,7 +479,8 @@ pub fn leading() -> Hsla {
 pub fn trailing() -> Hsla {
     themes::palette(|p| p.trailing)
 }
-/// Whether the top bar has a color, and so the panels stand off it too.
+/// Whether each zone has its color, and so the panels stand off the top bar
+/// too, clear or not.
 pub fn is_zoned() -> bool {
     themes::palette(Palette::is_zoned)
 }
@@ -2075,6 +2079,17 @@ mod tests {
                 let unseen = [p.top_bar.a, p.header.a, p.scene_ground.a];
                 assert_eq!(unseen, [0.; 3], "{name}");
             }
+        }
+    }
+
+    #[test]
+    fn only_a_theme_that_asks_for_it_has_a_clear_top_bar() {
+        for theme in [themes::example_themes(), themes::builtin_themes()].concat() {
+            let p = Palette::new(&theme, Glass::DEFAULT);
+            let clear = theme.name == themes::DEFAULT_THEME;
+            assert_eq!(p.top_bar.a == 0., clear, "{}", theme.name);
+            // The panels stand off it all the same, each with its color.
+            assert!(p.is_zoned(), "{}", theme.name);
         }
     }
 

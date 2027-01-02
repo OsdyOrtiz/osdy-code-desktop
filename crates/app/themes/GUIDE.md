@@ -78,6 +78,8 @@ the `background` and `solid` keys.
 - `solid`: `true` keeps every pane opaque at any transparency, in the
   theme's own colors (like *Studio* or *Clay*), so the Transparency and
   Opacity sliders have no visible effect on it.
+- `clearTopBar`: `true` leaves the window's top bar without a color of its
+  own, so the scene shows behind it (like *Mapache Neon Tokyo*).
 - `background` (all optional):
   - `scene`: a built-in scene's name (see below) or a `.js` file beside the
     theme (plain file name, no folders). The examples name built-in scenes;
