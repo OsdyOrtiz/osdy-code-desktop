@@ -911,17 +911,14 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
         }
         // Execution plans: what the buttons and the tab say.
         "Plan" => "Plan",
-        "Execution plan" => "Plan de ejecución",
-        "Estimated plan" => "Plan estimado",
-        "Run with its plan" => "Ejecutar con plan",
-        "Work out the steps without running anything ({shortcut})" => {
-            "Calcula los pasos sin ejecutar nada ({shortcut})"
+        "Other ways to run" => "Otras formas de ejecutar",
+        "Run and see the plan" => "Ejecutar y ver el plan",
+        "See the plan without running" => "Ver el plan sin ejecutar",
+        "As always, the selection or everything" => "Como siempre, la selección o todo",
+        "It runs the script for real and measures each step" => {
+            "Ejecuta el script de verdad y mide cada paso"
         }
-        "Run the script for real and measure each step ({shortcut})" => {
-            "Ejecuta el script de verdad y mide cada paso ({shortcut})"
-        }
-        "It runs nothing" => "No ejecuta nada",
-        "It runs the script for real" => "Ejecuta el script de verdad",
+        "It changes nothing in the database" => "No cambia nada en la base de datos",
         "Cost {cost}" => "Costo {cost}",
         "Explain with the assistant" => "Explicar con el asistente",
         "This plan carries no values of the script." => "Este plan no lleva valores del script.",

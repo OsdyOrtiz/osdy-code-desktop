@@ -160,6 +160,19 @@ fn redraw(view: &Entity<DatabaseView>, cx: &mut VisualTestContext) {
     }
 }
 
+/// Opens the arrow beside Run, which has the ways to run a script.
+fn more(cx: &mut VisualTestContext) {
+    let run = cx.debug_bounds("database-run-ways").unwrap();
+    let arrow = point(run.right() - px(8.), run.center().y);
+    cx.simulate_click(arrow, Modifiers::default());
+    cx.run_until_parked();
+}
+
+fn choose(cx: &mut VisualTestContext, way: &'static str) {
+    more(cx);
+    click(cx, way);
+}
+
 fn shows(cx: &mut VisualTestContext, selector: &'static str) -> bool {
     cx.debug_bounds(selector).is_some()
 }
@@ -210,7 +223,7 @@ fn an_estimated_plan_asks_nothing_and_leaves_what_the_last_script_answered(
 
     // On production, and it would delete everything.
     write(&view, cx, "DELETE dbo.Facturas\nGO\nDROP TABLE a");
-    click(cx, "database-plan-estimate");
+    choose(cx, "database-plan-estimate");
     assert!(!asks(cx));
     assert_eq!(server.ran().unwrap().len(), 2);
     assert_eq!(server.sent.plans, Some(Plans::Estimated));
@@ -262,7 +275,7 @@ fn what_an_estimate_says_is_not_the_last_runs(cx: &mut TestAppContext) {
         ..error(0)
     };
     server.answer(cx, [Event::Message(said), end]);
-    click(cx, "database-plan-estimate");
+    choose(cx, "database-plan-estimate");
     assert!(shows(cx, "database-bar-time: 01:02:05"));
     server.answer(cx, [Event::Message(error(0)), finished(true)]);
     view.read_with(cx, |view, _| {
@@ -273,7 +286,7 @@ fn what_an_estimate_says_is_not_the_last_runs(cx: &mut TestAppContext) {
     assert!(shows(cx, "database-plan-said-0"));
     assert!(shows(cx, "database-bar-time: 01:02:05"));
     // They go with the plan they are of.
-    click(cx, "database-plan-estimate");
+    choose(cx, "database-plan-estimate");
     assert!(!shows(cx, "database-plan-said-0"));
 }
 
@@ -299,7 +312,7 @@ fn a_run_with_its_plan_is_a_run_with_its_questions_and_its_results(cx: &mut Test
     let temp = Temp::new();
     let (view, cx, mut server, _dialed) = wide(cx, &temp);
     write(&view, cx, "DELETE dbo.Facturas");
-    click(cx, "database-plan-run");
+    choose(cx, "database-plan-run");
     assert!(asks(cx) && server.ran().is_none());
     click(cx, "database-run-anyway");
     assert_eq!(server.ran().unwrap(), ["DELETE dbo.Facturas"]);
@@ -332,7 +345,7 @@ fn a_run_with_its_plan_is_a_run_with_its_questions_and_its_results(cx: &mut Test
 
     // What came before an error is there, behind the error.
     write(&view, cx, "SELECT 1");
-    click(cx, "database-plan-run");
+    choose(cx, "database-plan-run");
     let failed = [
         Event::Plan(estimated()),
         Event::Message(error(0)),
@@ -343,7 +356,7 @@ fn a_run_with_its_plan_is_a_run_with_its_questions_and_its_results(cx: &mut Test
     view.read_with(cx, |view, _| assert!(view.query().plan.shown().is_some()));
 
     // Stopped, there is none.
-    click(cx, "database-plan-run");
+    choose(cx, "database-plan-run");
     let Event::Finished(end) = finished(false) else {
         unreachable!()
     };
@@ -363,7 +376,7 @@ fn without_the_permission_it_says_who_can_give_it_and_that_nothing_ran(cx: &mut 
     let (view, cx, mut server, _dialed) = wide(cx, &temp);
     write(&view, cx, "SELECT 1");
     for (button, said) in [("database-plan-estimate", 0), ("database-plan-run", 1)] {
-        click(cx, button);
+        choose(cx, button);
         server.ran().unwrap();
         server.answer(cx, [Event::NoPlans(denied()), finished(true)]);
         assert!(shows(cx, "database-plan-denied"), "{button}");
@@ -425,7 +438,7 @@ fn several_statements_are_turned_and_marked_in_the_editor(cx: &mut TestAppContex
             editor.set_selected_range(8..8 + script.len(), cx);
         });
     });
-    click(cx, "database-plan-estimate");
+    choose(cx, "database-plan-estimate");
     server.answer(cx, [Event::Plan(several()), finished(false)]);
     redraw(&view, cx);
     let marked = |cx: &VisualTestContext| {
@@ -470,7 +483,7 @@ fn a_step_is_chosen_with_the_mouse_and_the_arrows(cx: &mut TestAppContext) {
     let temp = Temp::new();
     let (view, cx, server, _dialed) = wide(cx, &temp);
     write(&view, cx, SELECT);
-    click(cx, "database-plan-estimate");
+    choose(cx, "database-plan-estimate");
     server.answer(cx, [Event::Plan(estimated()), finished(false)]);
     redraw(&view, cx);
     // 0 result, 1 sort, 2 join, 3 seek and 4 the scan, the costliest.
@@ -527,7 +540,7 @@ fn what_it_suggests_goes_to_a_new_query_and_does_not_run(cx: &mut TestAppContext
     let (view, cx, mut server, dialed) = wide(cx, &temp);
     write(&view, cx, SELECT);
     server.answer(cx, [ended("ventas", false)]);
-    click(cx, "database-plan-run");
+    choose(cx, "database-plan-run");
     server.ran().unwrap();
     let plan = document(&[(SELECT, 10., joined(true))]);
     server.answer(cx, [Event::Plan(plan), ended("ventas", false)]);
@@ -566,15 +579,37 @@ fn what_it_suggests_goes_to_a_new_query_and_does_not_run(cx: &mut TestAppContext
 }
 
 #[gpui_kit::test]
-fn a_narrow_query_has_one_button_and_the_details_over_the_diagram(cx: &mut TestAppContext) {
+fn the_ways_to_run_are_beside_run_at_any_width(cx: &mut TestAppContext) {
+    let temp = Temp::new();
+    let (view, cx, mut server, _dialed) = wide(cx, &temp);
+    write(&view, cx, SELECT);
+    for width in [1700., 900., 700.] {
+        cx.simulate_resize(size(px(width), px(800.)));
+        redraw(&view, cx);
+        // Nothing of the plan is in the toolbar until it is asked for.
+        assert!(!shows(cx, "database-plan-estimate") && !shows(cx, "database-plan-run"));
+        for (way, plans) in [
+            ("database-run-only", None),
+            ("database-plan-run", Some(Plans::Actual)),
+            ("database-plan-estimate", Some(Plans::Estimated)),
+        ] {
+            choose(cx, way);
+            assert!(server.ran().is_some(), "{way} at {width}");
+            assert_eq!(server.sent.plans, plans, "{way} at {width}");
+            server.answer(cx, [finished(false)]);
+            redraw(&view, cx);
+        }
+    }
+}
+
+#[gpui_kit::test]
+fn a_narrow_query_has_the_details_over_the_diagram(cx: &mut TestAppContext) {
     let temp = Temp::new();
     let (view, cx, mut server, _dialed) = start(cx, &temp);
     cx.simulate_resize(size(px(900.), px(800.)));
     redraw(&view, cx);
     write(&view, cx, SELECT);
-    assert!(!shows(cx, "database-plan-estimate") && !shows(cx, "database-plan-run"));
-    click(cx, "database-plan-menu");
-    click(cx, "database-plan-estimate");
+    choose(cx, "database-plan-estimate");
     server.ran().unwrap();
     assert_eq!(server.sent.plans, Some(Plans::Estimated));
     server.answer(cx, [Event::Plan(estimated()), finished(false)]);
