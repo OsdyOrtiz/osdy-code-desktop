@@ -89,7 +89,8 @@ pub enum Wait {
 pub struct Start {
     /// The databases with the real data.
     pub temporary: Vec<String>,
-    /// The bytes it takes, and the free ones where it goes, if the server says.
+    /// The bytes it takes, and the free ones of the disks where it goes, if the
+    /// server says.
     pub need: Option<u64>,
     pub free: Option<u64>,
 }
@@ -297,6 +298,9 @@ pub struct Run {
     keys: Vec<String>,
     spaces: Vec<Space>,
     data_files: Vec<(String, String)>,
+    /// What the temporary ones take for sure: a path, or a folder, and its
+    /// bytes.
+    takes: Vec<(String, u64)>,
     source: Option<asked::Database>,
     record: Option<Record>,
     made: Option<Identity>,
@@ -369,6 +373,7 @@ impl Run {
             keys: Vec::new(),
             spaces: Vec::new(),
             data_files: Vec::new(),
+            takes: Vec::new(),
             source: None,
             record: None,
             made: None,
@@ -424,7 +429,7 @@ impl Run {
                     .flatten()
                     .collect(),
                 need: self.need,
-                free: asked::free_in(&self.server.data, &self.spaces),
+                free: asked::free_for(&self.takes, &self.spaces),
             })),
             State::Decide => Step::Wait(Wait::Decide(self.found.clone())),
             State::Review => Step::Wait(Wait::Review(self.review())),
@@ -973,8 +978,10 @@ impl Run {
                 if self.files.is_empty() {
                     return None;
                 }
-                let (need, mut keys) = asked::sizes(first?);
-                self.need = Some(need);
+                let ([data, log], mut keys) = asked::sizes(first?);
+                self.need = Some(data + log);
+                let (to, logs) = (self.server.data.clone(), self.server.log.clone());
+                self.takes = vec![(to, data), (logs, log)];
                 keys.extend(self.backup.as_ref()?.key.clone());
                 self.keys = keys;
                 if self.keys.is_empty() {
@@ -1007,6 +1014,10 @@ impl Run {
                 let rows = first?.rows.iter();
                 let files = rows.map(|row| Some((cell(row, 0)?.into(), cell(row, 1)?.into())));
                 self.data_files = files.collect::<Option<_>>()?;
+                // The snapshot's go beside them, and only take what changes
+                // meanwhile: nobody knows how much.
+                let paths = self.data_files.iter().map(|(_, path)| path.clone());
+                self.takes = paths.map(|path| (path, 0)).collect();
                 if self.data_files.is_empty() {
                     return None;
                 }
@@ -1014,13 +1025,7 @@ impl Run {
             }
             Stage::Volumes => {
                 self.spaces = first.map(server::parse_space).unwrap_or_default();
-                let disk = asked::disk_of(&self.server.data, &self.spaces);
-                // The filling would stop under its floor.
-                let short = self.need.zip(disk).and_then(|(need, disk)| {
-                    let (need, free) = (need + disk.floor(), disk.free);
-                    (need > free).then_some(Reject::NoRoom { need, free })
-                });
-                match short {
+                match asked::no_room(&self.takes, &self.spaces) {
                     Some(why) => self.reject(why),
                     None => self.state = State::Start,
                 }

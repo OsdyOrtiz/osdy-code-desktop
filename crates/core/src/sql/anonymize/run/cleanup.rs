@@ -323,7 +323,9 @@ impl Cleanup {
         };
         let (mark, read) = (cell(row, 4), cell(row, 5) == Some("1"));
         let of: Option<u32> = cell(row, 6).and_then(|of| of.parse().ok());
-        let offline = cell(row, 8) == Some("1");
+        // As `sys.databases` has it: 0 is online, 6 offline.
+        let state = cell(row, 8);
+        let (online, offline) = (state == Some("0"), state == Some("6"));
         let marked = mark == Some(&self.record.run);
 
         let made = |what| self.record.named(what)?.made.as_ref();
@@ -348,8 +350,9 @@ impl Cleanup {
             What::New if same && read && mark.is_none() && self.record.step == Phase::Open => {
                 Is::Finished
             }
-            // Dropped while it is offline, its files would stay.
-            What::Copy if !known && mark.is_none() && !offline => Is::Unproved,
+            // Dropped while it is offline, its files would stay. Online, what
+            // it is can be known by who can read its mark.
+            What::Copy if !known && mark.is_none() && (read || !online && !offline) => Is::Unproved,
             _ if marked || !read || same && mark.is_none() => Is::Unknown,
             _ => Is::Foreign,
         };
@@ -552,7 +555,7 @@ END;
 SELECT d.name, d.database_id, CONVERT(nvarchar(30), d.create_date, 126) AS created, w.named, m.run,
     CASE WHEN m.id IS NULL THEN 0 ELSE 1 END AS was_read, d.source_database_id,
     (SELECT SUM(CONVERT(bigint, f.size)) * 8192 FROM sys.master_files AS f WHERE f.database_id = d.database_id) AS size,
-    CASE WHEN d.state = 6 THEN 1 ELSE 0 END AS is_offline
+    d.state
 FROM sys.databases AS d
 CROSS APPLY (SELECT CASE{names} END AS named) AS w
 LEFT JOIN @marks AS m ON m.id = d.database_id

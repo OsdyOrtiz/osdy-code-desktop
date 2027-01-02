@@ -212,6 +212,7 @@ impl Fake {
                     Some("1".into()),
                     there.of.map(|of| of.to_string()),
                     Some("8388608".into()),
+                    // Online.
                     Some("0".into()),
                 ]);
             }
@@ -279,7 +280,7 @@ impl Fake {
             "What the source is" | "What the copy is" => {
                 rows(&[&["Modern_Spanish_CI_AS", "150", "1", "0", "0", "1"]])
             }
-            "The files of the source" => rows(&[&["datos", r"E:\v.mdf"]]),
+            "The files of the source" => rows(&[&["datos", r"E:\v.mdf", "1000"]]),
             "The room it needs" if !sql.contains("volume") => rows(&[&["4096"]]),
             "The room on the disks" | "The room on the disk" | "The room it needs" => {
                 rows(&[&[r"D:\", "90000000000", "100000000000"]])
@@ -802,6 +803,33 @@ fn what_is_found_has_to_be_read_or_decided_again(cx: &mut TestAppContext) {
     page.read_with(cx, |page, _| {
         assert_eq!(page.finished.as_ref().unwrap().report.accepted.len(), 1);
     });
+}
+
+#[gpui_kit::test]
+fn no_matches_is_not_said_when_the_code_has_one(cx: &mut TestAppContext) {
+    for finds in [false, true] {
+        let temp = Temp::new();
+        let (view, cx, fake) = connect(cx, &temp, false);
+        if finds {
+            let code = ("Real values written in the code", Trick::Finds);
+            fake.borrow_mut().tricks.push(code);
+        }
+        let page = read_backup(&view, &fake, cx);
+        on(&page, &fake, cx);
+        decide(&page, cx);
+        // The only code there is to be copied.
+        click(cx, "database-anonymize-tab-3");
+        click(cx, "database-anonymize-include-0");
+        on(&page, &fake, cx);
+        let said =
+            |cx: &mut VisualTestContext| cx.debug_bounds("database-anonymize-no-matches").is_some();
+        assert_eq!((place(&page, cx), said(cx)), (Place::Review, !finds));
+        if finds {
+            click(cx, "database-anonymize-found-0");
+        }
+        on(&page, &fake, cx);
+        assert_eq!((place(&page, cx), said(cx)), (Place::Done, !finds));
+    }
 }
 
 /// The databases of the run that are there.

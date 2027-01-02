@@ -211,27 +211,45 @@ DROP DATABASE {name};",
         only_if(database, &format!("{test} AND state <> 6")),
         literal(database),
         literal(database),
-        alone(database, id, created)
+        alone(database, id, created, None)
     );
     dropped(database, sql)
 }
 
-/// Takes a database for this session alone, and looks again at which one it is:
-/// another may have taken its name since the proof. That one isn't left closed.
-fn alone(database: &str, id: u32, created: &str) -> String {
-    let name = ident(database);
+/// Takes a database for this session alone, from inside it: while the session
+/// is there nobody can rename it, so what is looked at is what is closed, and
+/// another's is never altered. The session is out again when the text ends, and
+/// another may take the name: the rest of the batch goes on only with the one
+/// that was taken.
+fn alone(database: &str, id: u32, created: &str, run: Option<&str>) -> String {
+    let created = literal(created);
+    let marked = run.map(|run| {
+        format!(
+            "\n    AND EXISTS (SELECT 1 FROM sys.extended_properties WHERE class = 0 AND name = N'{MARK}'
+      AND CONVERT(nvarchar(36), value) = {})",
+            literal(run)
+        )
+    });
+    let take = format!(
+        "USE {};
+IF DB_ID() = {id}
+    AND EXISTS (SELECT 1 FROM sys.databases WHERE database_id = DB_ID()
+      AND CONVERT(nvarchar(30), create_date, 126) = {created}){}
+    ALTER DATABASE CURRENT SET SINGLE_USER WITH ROLLBACK IMMEDIATE;",
+        ident(database),
+        marked.unwrap_or_default()
+    );
     format!(
-        "ALTER DATABASE {name} SET SINGLE_USER WITH ROLLBACK IMMEDIATE;
+        "EXEC ({});
 IF NOT EXISTS (SELECT 1 FROM sys.databases WHERE name = {} AND database_id = {id}
-      AND CONVERT(nvarchar(30), create_date, 126) = {})
+      AND CONVERT(nvarchar(30), create_date, 126) = {created} AND user_access = 1)
 BEGIN
-    ALTER DATABASE {name} SET MULTI_USER;
-    RAISERROR(N'Another database has this name now: it was not dropped.', 16, 1);
+    RAISERROR(N'It could not be taken, or another database has this name now: it was not dropped.', 16, 1);
     RETURN;
 END;
 ",
-        literal(database),
-        literal(created)
+        literal(&take),
+        literal(database)
     )
 }
 
@@ -384,7 +402,7 @@ pub fn drop_database(database: &str, made: &Identity) -> Batch {
     let name = ident(database);
     let sql = format!(
         "{}DROP DATABASE {name};",
-        alone(database, made.id, &made.created)
+        alone(database, made.id, &made.created, Some(&made.run))
     );
     let mut batch = dropped(database, sql);
     prove(&mut batch, database, made);

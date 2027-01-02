@@ -298,7 +298,7 @@ SELECT COUNT_BIG(*) FROM (<projection>) AS p WHERE NOT (<definition>);
 - **A check the invented values break doesn't block:** it is created `WITH NOCHECK`, as the generator does with untrusted ones, and listed with its count of rows. Blocking would leave the person without a rule to choose, and nothing leaks. Later changes to those rows will fail.
 - Longest values: measured in the same pass, in UTF-16 (`LEN` counts an emoji once in some collations).
 - A new value, or the fixed text, with letters that the column's code page lacks: the server would write others without a word. Found before, and it stops.
-- The fixed text is compared with the known real values (the lists searched in section 4), and with the column's own. One that is equal to any stops it, and the column goes back to undecided: another text has to be written. One that only has a real value inside is a finding, as in any text.
+- The fixed text is compared with the known real values (the lists searched in section 4), and with the column's own. One that is equal to any stops it, and the column goes back to undecided: another text has to be written. A person who is in two columns is known only by the pairs of words of section 4: a text whose pairs are all among them stops it too. One that only has a real value inside is a finding, as in any text.
 
 ---
 
@@ -471,12 +471,26 @@ BEGIN
     RAISERROR(N'This is not the database this run made: nothing was done.', 16, 1);
     RETURN;
 END;
-ALTER DATABASE [ventas_datos_reales_7f3a91c2] SET SINGLE_USER WITH ROLLBACK IMMEDIATE;
+EXEC (N'USE [ventas_datos_reales_7f3a91c2];
+IF DB_ID() = 7
+    AND EXISTS (SELECT 1 FROM sys.databases WHERE database_id = DB_ID()
+      AND CONVERT(nvarchar(30), create_date, 126) = N''<created>'')
+    AND EXISTS (SELECT 1 FROM sys.extended_properties WHERE class = 0 AND name = N''osdy.anonymize''
+      AND CONVERT(nvarchar(36), value) = N''<run>'')
+    ALTER DATABASE CURRENT SET SINGLE_USER WITH ROLLBACK IMMEDIATE;');
+IF NOT EXISTS (SELECT 1 FROM sys.databases WHERE name = N'ventas_datos_reales_7f3a91c2' AND database_id = 7
+      AND CONVERT(nvarchar(30), create_date, 126) = N'<created>' AND user_access = 1)
+BEGIN
+    RAISERROR(N'It could not be taken, or another database has this name now: it was not dropped.', 16, 1);
+    RETURN;
+END;
 DROP DATABASE [ventas_datos_reales_7f3a91c2];
 SELECT COUNT_BIG(*) FROM sys.databases WHERE name = N'ventas_datos_reales_7f3a91c2';
 ```
 
-Between the `SINGLE_USER` and the `DROP` the number and the time are looked at again: if another database took the name since the proof, it is given back (`MULTI_USER`) and the batch ends with an error.
+The `DROP` takes the database from inside it. While the session is there nobody can rename it [K], so the one that is looked at is the one that is closed, and if another took the name since the proof, its access isn't changed and its sessions aren't cut. It is an `EXEC` because a batch with the `USE` of a database that isn't online doesn't start, and because the session is back in `master` when it ends, whatever happened. From there the name, the number, the time and that it is closed (`user_access`) are looked at again, and only then it is dropped.
+
+**What isn't atomic:** a database can't be dropped from inside. Between that last look and the `DROP`, a few instructions in the same batch, an administrator could enter ours, rename it and give its name to another, which would be dropped if nobody was using it. The same instant is between the proof and what follows it in the other batches, `MULTI_USER` at the end included.
 
 - The random mark is the proof. Name, number and date are a second one. `database_guid` and the recovery fork were rejected: they come from the backup, or change for reasons of their own, and prove nothing that the mark doesn't. A wrong mark was refused, and so was a copy that had been restored over [E4].
 - A snapshot can't have a mark, nor `RESTRICTED_USER` (5093) [E14]: whoever can read the source can read it, which is no more than before. Its proof: `source_database_id` is the source's, plus name and date. Dropping it never touches the source [K].
@@ -488,13 +502,14 @@ Between the `SINGLE_USER` and the `DROP` the number and the time are looked at a
 
 | Before | Needed |
 | --- | --- |
-| Restoring | Sum of `Size` in `FILELISTONLY`, logs included. If the disk is known to have less, it doesn't start. The server checks it too (3257) [K] |
+| Restoring | `Size` in `FILELISTONLY`: the data files on the disk of the server's folder for data, the logs on the one for logs, added up when it is the same one. If one of the disks is known to have less, it doesn't start, and says what that one needs and has. The server checks it too (3257) [K] |
+| Taking the snapshot | Only what is left free below, on the disks of the source's data files, where the snapshot's go: it takes what changes in the source meanwhile [K], which nobody knows before. Asking for the source's whole size would refuse large databases that have room |
 | Preparing | 2 KB per value, as if all were different, its log included: told, and stops nothing (`Run::lists_room`). Measured with 200,000 identities: some 400 MB [E2] |
 | Creating | Used pages of the copied tables + 1.2 × the largest index + 10%: told in Review, and stops nothing |
 
 What the lists' 2 KB are made of wasn't measured: by their types the two rows are under 400 bytes, and the rest is likely the log of each step and pages split when the rows grow. What is cheap is done: every statement is its own transaction, so the log is reused between them, and the 64 random bytes aren't written before the round that uses them. Packing them more isn't worth it until `real_anonymize` measures which part is which.
 
-If the volume can't be read (permission, or no database there yet), it says so and lets it go on. 5% of the disk is left free for the rest of the server, never under 2 GB nor over 10: 5% of a large disk was more than the whole copy, and stopped it. It is asked for on top of the restore before starting, and during the filling, under it, it stops before the next table.
+If the volume can't be read (permission, no database there yet, or the server gives no name of it), it says so and lets it go on. 5% of the disk is left free for the rest of the server, never under 2 GB nor over 10: 5% of a large disk was more than the whole copy, and stopped it. It is asked for on each of those disks on top of what goes there before starting, and during the filling, under it, it stops before the next table.
 
 **When it is cut** (`anonymize/run`). Whatever happens, at any step, the run does the same:
 
@@ -505,8 +520,8 @@ If the volume can't be read (permission, or no database there yet), it says so a
 | What there is | How it is known | What can be done |
 | --- | --- | --- |
 | Ours | The run's mark, and the recorded number and date unless that answer was lost. Under another name, the mark and the number. A snapshot: its source, number and date | Dropped, with the proof in the same batch: the real data first, then the new one. The run only goes on with the ones that keep their name |
-| Without proof | No number was recorded, as its answer was lost: the run's random name without its mark, as one left `RESTORING`, or a snapshot | Only when the person writes its name, and only the one they saw (number and date) |
-| It can't be known | It isn't seen, and the login can't see others' databases (`VIEW ANY DATABASE`). Or its mark couldn't be read: that isn't not having it. Or it has the run's mark and isn't the one recorded, or is the one recorded and has lost its mark | **Never dropped**. Told, and the record stays |
+| Without proof | No number was recorded, as its answer was lost: the run's random name, online and read without its mark, or not online, as one left `RESTORING`; or a snapshot | Only when the person writes its name, and only the one they saw (number and date) |
+| It can't be known | It isn't seen, and the login can't see others' databases (`VIEW ANY DATABASE`). Or its mark couldn't be read, being online or offline: that isn't not having it. Or it has the run's mark and isn't the one recorded, or is the one recorded and has lost its mark | **Never dropped**. Told, and the record stays |
 | Another's | One of the run's names, with another number, date or mark than the recorded ones, or without our mark under the name that was wanted for the new one | **Never dropped**. Told |
 | Finished | The new one, open, without its mark, with the recorded number and date | Nothing: it is done |
 
@@ -644,7 +659,7 @@ It is in the app crate, since it needs the driver, and is written with the first
 5. **Cuts.** A new run for each, in both ways, stopped by `Driver::cancel` while the batch runs, and by closing the connection: restoring, making the lists, filling, creating the indexes, checking, dropping, opening. After each: what the run says remains is what `sys.databases` has; cleaning leaves only the source; and for the ones left, a `Cleanup` from the record's file does.
 6. **Retries** once after a cut while filling: the result passes 3.
 7. **Refusals**, each with nothing made: a differential backup, one split in two files, the new name taken, and a file that isn't a backup.
-8. **Another's.** A database `osdy_e_datos_reales_00000000` with another run's mark is still there at the end, after all the cleanings. And a temporary one renamed while its run is cut is found and dropped from the record; with another database made under its name, that one is told as another's and is never dropped.
+8. **Another's.** A database `osdy_e_datos_reales_00000000` with another run's mark is still there at the end, after all the cleanings. And a temporary one renamed while its run is cut is found and dropped from the record; with another database made under its name, that one is told as another's and is never dropped, its access (`RESTRICTED_USER`) is the same and the session in it goes on.
 9. **Measures:** the time of each phase, the bytes of the lists, and the log of the new one.
 10. **Cleans**, also when something failed: its databases by proof, and the files it wrote. It ends by listing what starts with `osdy_e_`: nothing.
 

@@ -171,6 +171,7 @@ fn is_found(found: &[(Problem, u64)]) -> bool {
                 | Trouble::NameInside
                 | Trouble::NumberInside
                 | Trouble::WordInside
+                | Trouble::InCode
         )
     })
 }
@@ -196,7 +197,8 @@ pub(super) fn coverage(coverage: &Coverage, found: &[(Problem, u64)], done: bool
             IconName::CircleCheck,
             ui::success(),
             format!("{looked} {}", t(NO_MATCHES)),
-        ),
+        )
+        .debug_selector(|| "database-anonymize-no-matches".into()),
         (_, true) => noted(
             IconName::TriangleAlert,
             ui::warning(),

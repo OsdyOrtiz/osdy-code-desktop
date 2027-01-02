@@ -47,6 +47,8 @@ struct Server {
     renamed: bool,
     /// Whether the login may see all the databases; without it, none.
     sees: bool,
+    /// Whether it may enter them, and so read their marks.
+    enters: bool,
     /// How many the app was asked for.
     steps: usize,
 }
@@ -62,6 +64,7 @@ impl Server {
             record: None,
             renamed: false,
             sees: true,
+            enters: true,
             steps: 0,
         };
         server.add("ventas", None, None);
@@ -100,7 +103,7 @@ impl Server {
         let mut set = ResultSet::default();
         for (name, there) in self.databases.iter().filter(|_| self.sees) {
             let named = (0..3).find(|at| sql.contains(&format!("d.name = N'{name}' THEN {at}")));
-            let (id, read) = (there.id.to_string(), there.state == "ONLINE");
+            let (id, read) = (there.id.to_string(), there.state == "ONLINE" && self.enters);
             let mark = there.mark.clone().filter(|_| read);
             let ours = mark
                 .as_ref()
@@ -116,7 +119,16 @@ impl Server {
                     flag(read),
                     there.of.map(|of| of.to_string()),
                     Some("8388608".into()),
-                    flag(there.state == "OFFLINE"),
+                    Some(
+                        match there.state {
+                            "ONLINE" => "0",
+                            "RESTORING" => "1",
+                            "RECOVERY_PENDING" => "3",
+                            "OFFLINE" => "6",
+                            state => panic!("{state}"),
+                        }
+                        .into(),
+                    ),
                 ]);
             }
         }
@@ -652,6 +664,25 @@ fn what_has_no_proof_is_dropped_only_by_who_writes_its_name() {
 }
 
 #[test]
+fn one_online_whose_mark_cannot_be_read_is_not_offered() {
+    // Its answer was lost: nobody knows which one was made.
+    let restoring = |state| {
+        let mut server = dead_at(Phase::Restore);
+        assert_eq!(server.record.as_ref().unwrap().copy.made, None);
+        server.add(COPY, None, None);
+        server.databases.get_mut(COPY).unwrap().state = state;
+        server.enters = false;
+        server
+    };
+    stays(&mut restoring("ONLINE"), &[(COPY, Is::Unknown)]);
+    // Half restored it can't be read by anyone: writing its name is the way out.
+    let mut server = restoring("RESTORING");
+    let (mut cleanup, left) = found(&mut server);
+    assert_eq!(what_is(&left), [(COPY, Is::Unproved)]);
+    assert!(cleanup.drop_named(COPY));
+}
+
+#[test]
 fn a_database_that_took_the_name_is_never_dropped() {
     for live in [false, true] {
         let (mut run, mut server) = (start(live), Server::new());
@@ -944,6 +975,65 @@ fn what_cannot_be_used_is_refused_before_anything_is_made() {
     let free = need - 1;
     assert_eq!(room(free), Some(Reject::NoRoom { need, free }));
     assert_eq!(room(need), None);
+    // The data and the log, each on its own disk with what is left free there.
+    let floor: u64 = 2 << 30;
+    let apart = |live: bool, data: u64, log: u64| {
+        let (mut run, mut server) = (start(live), Server::new());
+        let row = [
+            "SRV", "ana", "1", "957", "160", "3", "16.0.1", r"D:\data", r"L:\log", "0", "2027",
+        ];
+        let (data, log) = (data.to_string(), log.to_string());
+        let files: [&[&str]; 2] = [&["datos", r"D:\v.mdf"], &["mas", r"L:\v.ndf"]];
+        let room = rows(&[&[r"D:\", &data, "9"], &[r"L:\", &log, "9"]]);
+        for (purpose, said) in [
+            ("What the server is and allows", rows(&[&row])),
+            ("The files of the source", rows(&files)),
+            ("The room on the disks", room),
+        ] {
+            server.says.insert(purpose, Ok(said));
+        }
+        let stops = |step: &Step| matches!(step, Step::Wait(_));
+        drive(&mut run, &mut server, Vec::new(), Says::Clean, stops)
+    };
+    // A snapshot only takes what changes meanwhile: its disks are asked for no
+    // more than what is left free.
+    for (live, cases) in [
+        (
+            false,
+            [
+                (999, 500, Some((1000, 999))),
+                (1000, 499, Some((500, 499))),
+                (1000, 500, None),
+            ],
+        ),
+        (
+            true,
+            [(-1, 0, Some((0, -1))), (0, -1, Some((0, -1))), (0, 0, None)],
+        ),
+    ] {
+        for (data, log, short) in cases {
+            let left = |bytes: i64| floor.checked_add_signed(bytes).unwrap();
+            let (data, log) = (left(data), left(log));
+            let step = apart(live, data, log);
+            let Some((need, free)) = short else {
+                let Step::Wait(Wait::Start(start)) = step else {
+                    panic!("{step:?}")
+                };
+                // All it takes, and all there is where it goes.
+                assert_eq!(start.need, (!live).then_some(1500));
+                assert_eq!(start.free, Some(data + log));
+                continue;
+            };
+            let (need, free) = (left(need), left(free));
+            assert_eq!(
+                step,
+                Step::End(End::Rejected(Reject::NoRoom { need, free }))
+            );
+        }
+    }
+    // A disk without a name is nobody's.
+    let unnamed = rows(&[&["", "1", "100000"]]);
+    assert_eq!(rejected(false, "The room on the disks", Ok(unnamed)), None);
     // Nobody knows: the server will say.
     assert_eq!(rejected(false, "The room on the disks", Err(300)), None);
 

@@ -298,15 +298,23 @@ JOIN {digits} AS r ON r.v = CONVERT(varchar(64), SUBSTRING(w.t, n.i, z.size)) {B
         self.counting(Phase::Search, purpose, place.into(), asked, &from)
     }
 
-    /// The fixed texts that are one of the real values.
+    /// The fixed texts that are one of the real values, or a name known only
+    /// by its pairs of words, as one that is in two columns.
     fn fixed_texts(&self) -> Option<Batch> {
-        let real = self.temporary("real");
+        let (real, pair) = (self.temporary("real"), self.temporary("pair"));
         let asked = self.tables.iter().flat_map(|table| {
             let fixed = table.changed().filter(|(_, way)| way.rule == Rule::Fixed);
             fixed.map(|(_, way)| {
+                let text = literal(way.fixed);
+                let pairs = self.pairs(&format!(
+                    "SELECT 0 AS id, 0 AS c, LEFT({text}, {START}) AS t"
+                ));
                 let count = format!(
-                    "(SELECT COUNT_BIG(*) FROM {real} AS r\n    WHERE r.v = {} {LOOSE})",
-                    literal(way.fixed)
+                    "(SELECT COUNT_BIG(*) FROM {real} AS r\n    WHERE r.v = {text} {LOOSE})
+    + (SELECT CASE WHEN COUNT_BIG(*) > 0 AND COUNT_BIG(r.a) = COUNT_BIG(*) THEN 1 ELSE 0 END
+    FROM ({pairs}) AS w
+    LEFT JOIN {pair} AS r ON r.a = w.a AND r.b = w.b
+    WHERE LEN(w.b) >= 3)"
                 );
                 (table.problem(Trouble::FixedReal, way), count)
             })
