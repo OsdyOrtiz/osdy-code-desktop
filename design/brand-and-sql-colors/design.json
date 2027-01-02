@@ -1,0 +1,20 @@
+{
+  "title": "Marca fija y colores del SQL",
+  "brief": "El logo y el banner dejan de cambiar con el tema, y Configuración › Apariencia permite elegir los colores del texto en SQL.",
+  "artboards": [
+    {
+      "file": "01-marca-dos-tintas.html",
+      "title": "Una marca, dos tintas",
+      "tradeoff": "El mapache nunca cambia y el logo se integra en cualquier tema, claro u oscuro. A cambio, las letras tienen dos versiones y hay que usar la correcta.",
+      "width": 1440,
+      "height": 3080
+    },
+    {
+      "file": "02-sql-colores.html",
+      "title": "Colores del SQL",
+      "tradeoff": "Cuatro juegos listos y un color por cosa, guardado aparte para temas claros y oscuros. Los tipos no tienen fila porque hoy el editor los pinta como palabras clave.",
+      "width": 1440,
+      "height": 900
+    }
+  ]
+}
