@@ -161,6 +161,12 @@ The SQL of the Database screen (the scripts, and the preview of what a form or a
 - **The sets** (`gentle_core::sql::colors`): each has a table for dark themes and another for light ones. *Like the theme* uses the kit's two tables, the colors these editors always had; since the lexer knows more words than the kit's grammar (`ON`, `DECLARE`, `GETDATE`, `[dbo]`, decimals…), more of them have their part's color. *Management Studio* has its hues, moved just enough to reach 4.5:1 on every built-in theme's editor, and *High contrast* reaches 7:1 (`every_ready_set_reads_on_every_themes_editors`).
 - **Custom**: a color chosen by hand starts from the set that was on and is kept only for the kind of theme in use, dark or light. Choosing another set keeps it in its card until a new one is started. A color under 4.5:1 on the editor's ground (`popover_bg()`) is told with its ratio, and never refused.
 
+### SQL functions panel
+
+`features/database/functions/panel.rs`: an `island` over the editor, in window coordinates, 880 × 540 px at most. It goes under the cursor's line, or over it where there is more room, and never covers it (`panel::place`, tested). Three columns, told apart by space: the groups with their counts (`selected()` marks the chosen one, and the only line is the one before the database's own), the list (name in `ui::mono()`, what it does in `muted`; the pointed row has an `accent` border over `surface_hover()`) and the card on `surface()`, whose code uses the [SQL colors](#sql-colors). Under 840 px the groups become a button with a menu. Pointing at a row shows its card after 90 ms, so crossing others on the way doesn't change it. The keyboard stays in the search: ↑ ↓ choose, Tab and Shift+Tab change the group, Page Up and Page Down scroll the card, Enter writes, Esc closes.
+
+While the parameters of a function just written are filled (`functions/filling.rs`), each has a 1 px `accent` frame at 0.55, and the current one a ground of it at 0.18 (the editor's range decorations). A 344 px island under the line says what it is and, when it takes a word from a list, offers them. It hides while the editor's own suggestions are open.
+
 ### Light and dark
 
 Views do not branch by mode: they use tokens. The differences live in `Palette::new` (alpha of `window_bg`, untinted `well` in light, alpha of `border`, white `on_accent` in light, softer `backdrop`) and in `apply_theme` (gpui-component's `overlay`). If something really needs it, read it with `themes::palette(|p| p.light)`.

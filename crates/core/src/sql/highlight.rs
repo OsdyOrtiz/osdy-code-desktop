@@ -5,7 +5,8 @@ use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::LazyLock;
 
-use super::complete::words::{FUNCTIONS, WORDS};
+use super::complete::words::WORDS;
+use super::functions::KNOWN as FUNCTIONS;
 use super::tokens::{Kind, RESERVED, Token, pieces_from};
 
 /// What has a color of its own.
@@ -37,8 +38,9 @@ const OPERATORS: &[&str] = &[
     "AND", "AS", "BETWEEN", "EXISTS", "HAVING", "IN", "IS", "LIKE", "NOT", "OR",
 ];
 
-/// Of the functions, the ones with `AS` and a type in them: keywords.
-const CASTS: &[&str] = &["CAST", "TRY_CAST"];
+/// Of the functions, the ones with `AS` and a type in them, and the one that is
+/// a type too: keywords.
+const KEYWORDS: &[&str] = &["CAST", "CHAR", "TRY_CAST"];
 
 #[derive(Default, Clone, Copy)]
 struct Known {
@@ -59,8 +61,8 @@ static KNOWN: LazyLock<HashMap<&str, Known>> = LazyLock::new(|| {
     }
     // A value, as a name gives.
     known.entry("NULL").or_default().part = Some(Part::Name);
-    for (word, _) in FUNCTIONS {
-        known.entry(word).or_default().called = !CASTS.contains(word);
+    for function in FUNCTIONS.iter() {
+        known.entry(function.name).or_default().called = !KEYWORDS.contains(&function.name);
     }
     known
 });

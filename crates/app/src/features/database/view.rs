@@ -25,6 +25,7 @@ use super::design::{self, LOST_DESIGN, TableDesign};
 use super::diagram::{self, Diagram};
 use super::driver::{Driver, Event, Plans, Problem, ProblemKind, Session};
 use super::explorer::{self, Explorer};
+use super::functions::{self, Functions};
 use super::library::{self, Library};
 use super::names::AllNames;
 use super::properties::Properties;
@@ -92,6 +93,7 @@ pub fn bind_keys(cx: &mut App) {
     activity::bind_keys(cx);
     library::bind_keys(cx);
     search::bind_keys(cx);
+    functions::bind_keys(cx);
 }
 
 /// What a server's view asks of the screen.
@@ -271,6 +273,7 @@ pub struct DatabaseView {
     pub(super) names: AllNames,
     pub(super) library: Library,
     pub(super) search: CodeSearch,
+    pub(super) functions: Functions,
     /// The Copy button says so for a moment, until the task ends.
     pub(super) just_copied: bool,
     pub(super) copied: Option<Task<()>>,
@@ -330,6 +333,7 @@ impl DatabaseView {
             names: AllNames::default(),
             library,
             search: CodeSearch::new(window, cx),
+            functions: Functions::new(window, cx),
             just_copied: false,
             copied: None,
             picker: None,
@@ -377,6 +381,7 @@ impl DatabaseView {
         self.detached = detached;
         self.databases.open = false;
         self.library.close();
+        self.close_functions(window, cx);
         self._focused = Self::follow_focus(&self.focus.clone(), window, cx);
         cx.notify();
     }
@@ -854,6 +859,7 @@ impl Render for DatabaseView {
         self.databases.sync_language(window, cx);
         self.library.sync_language(window, cx);
         self.search.sync_language(window, cx);
+        self.sync_functions(window, cx);
         self.sync_activity(window, cx);
         self.draw_diagrams(window, cx);
         self.prepare_plan(window, cx);
@@ -887,6 +893,8 @@ impl Render for DatabaseView {
             .min_h_0()
             .child(self.measure(cx))
             .child(page)
+            .children(self.render_functions(window, cx))
+            .children(self.render_filling(window, cx))
     }
 }
 

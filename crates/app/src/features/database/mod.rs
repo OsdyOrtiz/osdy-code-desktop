@@ -9,7 +9,7 @@
 //! assistant), with an opening over it (`intro`), its objects (`explorer`), its `forms`
 //! and its queries (`query`): each with a connection of its own, its `script`
 //! with what edits it (`editing`) and completes it (`completion`, from the
-//! `names` its database holds), its `results`, also as a
+//! `names` its database holds), the `functions` it can call, its `results`, also as a
 //! `chart`, the `filter` over them, what
 //! shares them (`export`), the `status` bar under them, the execution
 //! `plan` beside them, the changes to its rows (`edits`) and its current
@@ -38,6 +38,7 @@ mod explorer;
 mod export;
 mod filter;
 mod forms;
+mod functions;
 mod intro;
 mod library;
 mod memory_project;

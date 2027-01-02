@@ -195,10 +195,17 @@ impl DatabaseView {
         };
         let (selection, ready) = (query.script.editor.clone(), query.is_ready());
         let editor = div()
-            .key_context(editing::CONTEXT)
+            .key_context(self.script_context(editing::CONTEXT, cx))
             .on_action(cx.listener(Self::on_toggle_comment))
             .on_action(cx.listener(Self::on_format_script))
             .on_action(cx.listener(Self::accept_completion))
+            .on_action(cx.listener(Self::show_functions))
+            .on_action(cx.listener(Self::next_gap))
+            .on_action(cx.listener(Self::prev_gap))
+            .on_action(cx.listener(Self::escape_gaps))
+            .on_action(cx.listener(Self::next_word))
+            .on_action(cx.listener(Self::prev_word))
+            .on_action(cx.listener(Self::use_word))
             .debug_selector(|| "database-editor".into())
             .relative()
             .size_full()
@@ -218,7 +225,8 @@ impl DatabaseView {
                     })
                     .size_full(),
             )
-            .child(level_gutter(query.script.editor.clone(), ui::popover_bg()));
+            .child(level_gutter(query.script.editor.clone(), ui::popover_bg()))
+            .children(self.follow_spot(cx));
         let body = v_flex()
             .relative()
             .flex_1()

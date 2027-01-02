@@ -17,6 +17,7 @@ pub mod diagram;
 pub mod dump;
 pub mod edit;
 pub mod format;
+pub mod functions;
 pub mod guard;
 pub mod highlight;
 pub mod import;

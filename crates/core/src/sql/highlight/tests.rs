@@ -50,6 +50,20 @@ fn a_query_has_its_parts() {
 }
 
 #[test]
+fn a_type_with_its_length_is_a_keyword_though_a_function_has_its_name() {
+    all(
+        "DECLARE @a CHAR(10), @b varchar(5)",
+        Keyword,
+        &["CHAR", "varchar"],
+    );
+    all(
+        "SELECT STR(1), LEFT(a, 1), SUM(b)",
+        Function,
+        &["STR", "LEFT", "SUM"],
+    );
+}
+
+#[test]
 fn comments_nest_and_end_with_their_line() {
     assert_eq!(
         parts("/* a /* b */ 'c' */ SELECT -- d 'e\nFROM"),

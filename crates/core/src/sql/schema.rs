@@ -55,21 +55,39 @@ pub struct Link {
     pub columns: Vec<(String, String)>,
 }
 
+/// A function, for who writes a call to it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Function {
+    pub schema: String,
+    pub name: String,
+    /// It gives a table, to read `FROM`.
+    pub table: bool,
+    /// Names, with their `@`, and types. Which ones have a default isn't here:
+    /// the server only has it in the function's code.
+    pub parameters: Vec<(String, String)>,
+    /// A table's columns, or a single type without a name.
+    pub returns: Vec<(String, String)>,
+    /// What its `MS_Description` says, when somebody wrote one.
+    pub description: String,
+}
+
 /// Every table, view, procedure and function, a row for each column or
-/// parameter and one for an object without any. For [`Schema::parse`].
+/// parameter and one for an object without any. What a function that gives a
+/// value returns is the parameter without a name. For [`Schema::parse`] and
+/// [`functions`].
 ///
 /// A big database can pass the rows a [`ResultSet`] keeps: tables go first, so
 /// that routines are what is cut.
 pub fn objects_query(database: &str) -> String {
     let db = &ident(database);
-    // `sys.parameters.is_nullable` doesn't exist before SQL Server 2014, and
-    // parameter 0 is what a function returns. A function that returns a table
-    // has both columns and parameters, numbered alike: only a column may match
-    // the key's.
+    // `sys.parameters.is_nullable` doesn't exist before SQL Server 2014. A
+    // function that returns a table has both columns and parameters, numbered
+    // alike: only a column may match the key's.
     format!(
         "SELECT s.name AS schema_name, o.name AS name, o.type AS kind, m.name AS member, \
          {}, m.is_nullable, \
-         CASE WHEN x.column_id IS NULL THEN 0 ELSE 1 END AS in_primary_key\n\
+         CASE WHEN x.column_id IS NULL THEN 0 ELSE 1 END AS in_primary_key, \
+         CONVERT(nvarchar(4000), e.value) AS description\n\
          FROM {db}.sys.objects AS o\n\
          JOIN {db}.sys.schemas AS s ON s.schema_id = o.schema_id\n\
          LEFT JOIN (\n\
@@ -80,13 +98,15 @@ pub fn objects_query(database: &str) -> String {
          SELECT p.object_id, 0, p.parameter_id, p.name, p.user_type_id, \
          p.max_length, p.precision, p.scale, 1\n\
          FROM {db}.sys.parameters AS p\n\
-         WHERE p.parameter_id > 0\n\
          ) AS m ON m.object_id = o.object_id\n\
          {}\n\
          LEFT JOIN {db}.sys.indexes AS i ON i.object_id = o.object_id AND i.is_primary_key = 1\n\
          LEFT JOIN {db}.sys.index_columns AS x ON x.object_id = i.object_id \
          AND x.index_id = i.index_id AND x.key_ordinal > 0 \
          AND m.is_column = 1 AND x.column_id = m.position\n\
+         LEFT JOIN {db}.sys.extended_properties AS e ON e.class = 1 \
+         AND e.major_id = o.object_id AND e.minor_id = 0 AND e.name = N'MS_Description' \
+         AND o.type IN ('IF', 'TF', 'FT', 'FN', 'FS')\n\
          WHERE o.is_ms_shipped = 0 \
          AND o.type IN ('U', 'V', 'P', 'PC', 'X', 'IF', 'TF', 'FT', 'FN', 'FS')\n\
          ORDER BY CASE o.type WHEN 'U' THEN 0 WHEN 'V' THEN 1 ELSE 2 END, \
@@ -198,6 +218,43 @@ impl Link {
     }
 }
 
+/// The functions among the rows of [`objects_query`], by schema and name.
+pub fn functions(objects: &ResultSet) -> Vec<Function> {
+    let mut found: Vec<Function> = Vec::new();
+    for row in &objects.rows {
+        let (Some(schema), Some(name)) = (cell(row, 0), cell(row, 1)) else {
+            continue;
+        };
+        let table = match cell(row, 2).and_then(Kind::parse) {
+            Some(Kind::TableFunction) => true,
+            Some(Kind::ScalarFunction) => false,
+            _ => continue,
+        };
+        // Each one's rows come together.
+        let same = |last: &&mut Function| last.schema == schema && last.name == name;
+        if found.last_mut().filter(same).is_none() {
+            found.push(Function {
+                schema: schema.into(),
+                name: name.into(),
+                table,
+                parameters: Vec::new(),
+                returns: Vec::new(),
+                description: cell(row, 12).unwrap_or_default().trim().into(),
+            });
+        }
+        if let (Some(function), Some(member)) = (found.last_mut(), cell(row, 3)) {
+            let kind = data_type(row, 4).unwrap_or_default();
+            let list = match member.starts_with('@') {
+                true => &mut function.parameters,
+                false => &mut function.returns,
+            };
+            list.push((member.into(), kind));
+        }
+    }
+    found.sort_by(|a, b| (&a.schema, &a.name).cmp(&(&b.schema, &b.name)));
+    found
+}
+
 impl Schema {
     /// From the rows of [`objects_query`] and [`links_query`]; the ones that
     /// lack a name are left out.
@@ -220,7 +277,7 @@ impl Schema {
                 });
                 schema.objects.len() - 1
             });
-            if let Some(column) = cell(row, 3) {
+            if let Some(column) = cell(row, 3).filter(|name| !name.is_empty()) {
                 schema.objects[at].columns.push(Column {
                     name: column.into(),
                     kind: data_type(row, 4).unwrap_or_default(),
@@ -420,7 +477,8 @@ mod tests {
             "\
 SELECT s.name AS schema_name, o.name AS name, o.type AS kind, m.name AS member, \
 ts.name, ty.name, CONVERT(int, ty.is_user_defined), m.max_length, m.precision, m.scale, \
-m.is_nullable, CASE WHEN x.column_id IS NULL THEN 0 ELSE 1 END AS in_primary_key
+m.is_nullable, CASE WHEN x.column_id IS NULL THEN 0 ELSE 1 END AS in_primary_key, \
+CONVERT(nvarchar(4000), e.value) AS description
 FROM [d]]b].sys.objects AS o
 JOIN [d]]b].sys.schemas AS s ON s.schema_id = o.schema_id
 LEFT JOIN (
@@ -431,7 +489,6 @@ UNION ALL
 SELECT p.object_id, 0, p.parameter_id, p.name, p.user_type_id, \
 p.max_length, p.precision, p.scale, 1
 FROM [d]]b].sys.parameters AS p
-WHERE p.parameter_id > 0
 ) AS m ON m.object_id = o.object_id
 LEFT JOIN [d]]b].sys.types AS ty ON ty.user_type_id = m.user_type_id
 LEFT JOIN [d]]b].sys.schemas AS ts ON ts.schema_id = ty.schema_id
@@ -439,6 +496,9 @@ LEFT JOIN [d]]b].sys.indexes AS i ON i.object_id = o.object_id AND i.is_primary_
 LEFT JOIN [d]]b].sys.index_columns AS x ON x.object_id = i.object_id \
 AND x.index_id = i.index_id AND x.key_ordinal > 0 \
 AND m.is_column = 1 AND x.column_id = m.position
+LEFT JOIN [d]]b].sys.extended_properties AS e ON e.class = 1 \
+AND e.major_id = o.object_id AND e.minor_id = 0 AND e.name = N'MS_Description' \
+AND o.type IN ('IF', 'TF', 'FT', 'FN', 'FS')
 WHERE o.is_ms_shipped = 0 \
 AND o.type IN ('U', 'V', 'P', 'PC', 'X', 'IF', 'TF', 'FT', 'FN', 'FS')
 ORDER BY CASE o.type WHEN 'U' THEN 0 WHEN 'V' THEN 1 ELSE 2 END, \
@@ -507,6 +567,73 @@ ORDER BY s.name, o.name, f.name, fc.constraint_column_id"
                 column("total", "decimal(18,2)", true, false),
             ]
         );
+    }
+
+    #[test]
+    fn the_functions_have_what_they_take_what_they_give_and_their_description() {
+        let member = |function: [&str; 3], name: &str, text: &str, about: &str| -> Vec<String> {
+            let bytes = if text == "nvarchar" { "40" } else { "4" };
+            let mut row: Vec<_> = function.map(str::to_owned).to_vec();
+            let rest = [name, "sys", text, "0", bytes, "10", "0", "1", "0", about];
+            row.extend(rest.map(str::to_owned));
+            row
+        };
+        let (tax, find, now) = (
+            ["dbo", "Tax", "FN"],
+            ["a", "Find", "TF"],
+            ["dbo", "Now", "FS"],
+        );
+        let rows = [
+            member(["dbo", "T", "U "], "id", "int", "NULL"),
+            member(tax, "", "int", " What is owed\n"),
+            member(tax, "@amount", "int", " What is owed\n"),
+            member(find, "@text", "nvarchar", "NULL"),
+            member(find, "total", "int", "NULL"),
+            member(["dbo", "P", "P "], "@a", "int", "NULL"),
+            member(now, "", "int", "NULL"),
+        ];
+        let rows: Vec<Vec<&str>> = rows
+            .iter()
+            .map(|r| r.iter().map(|c| &**c).collect())
+            .collect();
+        let rows = set(&rows.iter().map(|row| &**row).collect::<Vec<_>>());
+        let found = functions(&rows);
+        let names: Vec<_> = found
+            .iter()
+            .map(|f| (&*f.schema, &*f.name, f.table))
+            .collect();
+        assert_eq!(
+            names,
+            [
+                ("a", "Find", true),
+                ("dbo", "Now", false),
+                ("dbo", "Tax", false)
+            ]
+        );
+        let one = |name: &str, kind: &str| vec![(name.to_owned(), kind.to_owned())];
+        assert_eq!(found[0].parameters, one("@text", "nvarchar(20)"));
+        assert_eq!(found[0].returns, one("total", "int"));
+        assert_eq!(
+            (&found[1].parameters, &found[1].returns),
+            (&vec![], &one("", "int"))
+        );
+        assert_eq!(found[2].parameters, one("@amount", "int"));
+        assert_eq!(found[2].returns, one("", "int"));
+        assert_eq!(
+            (&*found[0].description, &*found[2].description),
+            ("", "What is owed")
+        );
+
+        // For everyone else, what it returns isn't one of its members.
+        let schema = Schema::parse(&rows, &ResultSet::default());
+        assert!(
+            schema
+                .objects
+                .iter()
+                .all(|o| o.columns.iter().all(|c| !c.name.is_empty()))
+        );
+        let text = schema.text(&["Tax"]);
+        assert_eq!(text, "scalar function [dbo].[Tax]\n  @amount int\n");
     }
 
     #[test]

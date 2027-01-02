@@ -1187,12 +1187,15 @@ fn problem(error: &Error) -> Problem {
 mod tests {
     use std::panic::resume_unwind;
 
+    use gentle_core::i18n::Language;
     use gentle_core::sql::activity::{self, Blocker, Cut, Refused};
     use gentle_core::sql::batches::split;
+    use gentle_core::sql::functions;
     use gentle_core::sql::plan::Plan;
     use gentle_core::sql::properties::{
         self, File, FileKind, Issue, Part, facts_query, parse_facts, parse_space, space_query,
     };
+    use gentle_core::sql::schema;
     use gentle_core::sql::scripts::shrink::{
         self, FileShrink, MB, Shrink, To, least, logs_query, needs_query, oldest_query, parse_logs,
         parse_needs, parse_oldest,
@@ -3057,6 +3060,75 @@ USE [master]"
             run(&bring_online);
             assert_eq!(facts().state, properties::State::Online);
         });
+    }
+
+    /// What is read of a database's functions, and a call as the panel writes it,
+    /// in the one named by `OSDY_SQL_DISPOSABLE`: it makes two there, `dbo.[osdy
+    /// cuota]` and `dbo.osdy_filas`, and drops them. Its login has to be able to:
+    /// `… cargo test -p gentle-shell-gpui real_functions -- --ignored`.
+    #[test]
+    #[ignore = "needs a SQL Server with a database to make functions in"]
+    fn real_functions() {
+        let name = var("OSDY_SQL_DISPOSABLE");
+        let run = |script: &str| {
+            let (driver, events, _) = real(&name);
+            driver.run(split(script), OnError::Stop);
+            let (seen, finished) = until_finished(&events);
+            assert!(!finished.failed, "{:?}", errors(&seen));
+        };
+        // Fails if there are some already, which aren't this test's.
+        run(
+            "CREATE FUNCTION dbo.[osdy cuota] (@Monto decimal(18,2), @Plazo int = 12)
+RETURNS decimal(18,2) AS BEGIN RETURN @Monto / @Plazo END;
+GO
+CREATE FUNCTION dbo.osdy_filas (@Hasta int) RETURNS TABLE AS
+RETURN SELECT 1 AS Numero, CONVERT(nvarchar(20), N'a') AS [El texto];
+GO
+EXEC sys.sp_addextendedproperty N'MS_Description', N'La cuota de un mes',
+  N'SCHEMA', N'dbo', N'FUNCTION', N'osdy cuota';",
+        );
+        let checked = catch_unwind(AssertUnwindSafe(|| {
+            let (driver, _events, _) = real(&name);
+            let sql = schema::objects_query(&name);
+            let objects = driver.query(sql).recv_blocking().unwrap().unwrap();
+            assert!(!objects.truncated());
+            let mut found = schema::functions(&objects);
+            found.retain(|function| function.name.starts_with("osdy"));
+            let list = |pairs: &[(&str, &str)]| -> Vec<(String, String)> {
+                let pairs = pairs.iter();
+                pairs.map(|(a, b)| (a.to_string(), b.to_string())).collect()
+            };
+            let [quota, rows] = &found[..] else {
+                panic!("{found:?}");
+            };
+            assert_eq!((quota.table, rows.table), (false, true));
+            let taken = [("@Monto", "decimal(18,2)"), ("@Plazo", "int")];
+            assert_eq!(quota.parameters, list(&taken));
+            assert_eq!(quota.returns, list(&[("", "decimal(18,2)")]));
+            assert_eq!(quota.description, "La cuota de un mes");
+            assert_eq!(rows.parameters, list(&[("@Hasta", "int")]));
+            let given = [("Numero", "int"), ("El texto", "nvarchar(20)")];
+            assert_eq!(rows.returns, list(&given));
+            assert_eq!(rows.description, "");
+
+            let cards = functions::cards(&found, Language::Spanish);
+            let call = |at: usize, values: &[&str]| {
+                let written = cards[cards.len() - 2 + at].write(None, None);
+                let mut text = written.text;
+                for (gap, value) in written.gaps.iter().zip(values).rev() {
+                    text.replace_range(gap.range.clone(), value);
+                }
+                text
+            };
+            let quota = format!("SELECT {};", call(0, &["1200", "DEFAULT"]));
+            assert_eq!(ask(&driver, quota), [["100.00"]]);
+            let rows = format!("SELECT Numero FROM {};", call(1, &["1"]));
+            assert_eq!(ask(&driver, rows), [["1"]]);
+        }));
+        run("DROP FUNCTION dbo.[osdy cuota], dbo.osdy_filas;");
+        if let Err(failed) = checked {
+            resume_unwind(failed);
+        }
     }
 
     /// Someone blocks someone in `database`, and is cut off. `query` is the
