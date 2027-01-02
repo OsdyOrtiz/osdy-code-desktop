@@ -295,7 +295,7 @@ impl SettingsView {
             .child(glass_row(
                 t("Panel color"),
                 &self.glass.color,
-                glass.color,
+                glass.color_on(&active),
                 t("How much of the theme's color tells the panels apart. At 0% they all share one tint."),
                 true,
             ))
@@ -501,13 +501,26 @@ impl GlassSliders {
         let (blur, b) = glass_slider(glass.blur, 1., |g, v| g.blur = v, cx);
         let (opacity, c) = glass_slider(glass.opacity, 1., |g, v| g.opacity = v, cx);
         let most = themes::Glass::MAX_COLOR;
-        let (color, d) = glass_slider(glass.color, most, |g, v| g.color = v, cx);
+        let color = glass.color_on(cx.global::<themes::Themes>().active_theme());
+        let (color, d) = glass_slider(color, most, |g, v| g.color = Some(v), cx);
         Self {
             transparency,
             blur,
             opacity,
             color,
             _changes: [a, b, c, d],
+        }
+    }
+
+    /// Until a person chooses a Panel color, its slider shows the theme's.
+    pub(super) fn follow_theme(&self, window: &mut Window, cx: &mut Context<SettingsView>) {
+        let themes = cx.global::<themes::Themes>();
+        if themes.glass.color.is_some() {
+            return;
+        }
+        let value = (themes.glass.color_on(themes.active_theme()) * 100.).round();
+        if self.color.read(cx).value().start() != value {
+            (self.color).update(cx, |slider, cx| slider.set_value(value, window, cx));
         }
     }
 }

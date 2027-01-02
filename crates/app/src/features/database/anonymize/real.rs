@@ -421,8 +421,12 @@ impl<'a> Driving<'a> {
         self.run().go_on().unwrap();
     }
 
-    /// The columns are the ones expected, and decided as a person would.
     fn decide(&mut self) {
+        self.decide_with(FIXED);
+    }
+
+    /// The columns are the ones expected, and decided as a person would.
+    fn decide_with(&mut self, fixed: &str) {
         let run = self.run();
         let (mut wrong, mut chosen) = (Vec::new(), Vec::new());
         for (table, described) in run.tables().iter().enumerate() {
@@ -447,7 +451,7 @@ impl<'a> Driving<'a> {
                 let mut changes = CHANGES.iter();
                 let change = changes.find(|(a, b, _)| (*a, *b) == (table_name, name));
                 let decision = match change {
-                    Some((.., Rule::Fixed)) => Decision::Fixed(FIXED.into()),
+                    Some((.., Rule::Fixed)) => Decision::Fixed(fixed.into()),
                     Some((.., rule)) => Decision::Rule(*rule),
                     None => Decision::Rule(Rule::Keep),
                 };
@@ -675,6 +679,20 @@ EXEC {OTHER}.sys.sp_addextendedproperty @name = N'osdy.anonymize', @value = N'{}
                 "UPDATE {SRC}.dbo.notas SET Origen = N'despues' WHERE Id = 1;"
             ));
         }
+        if !live {
+            // A person known only by two columns can't be the text for all.
+            one.decide_with("Luis OSDYMARCA OSDYMARCA Paz");
+            let step = one.go();
+            let Step::Wait(Wait::Decide(found)) = &step else {
+                panic!("{step:?}");
+            };
+            let found = found.iter().map(|(one, _)| (one.trouble, &*one.place));
+            let stops = found.filter(|(trouble, _)| trouble.stops());
+            let (troubles, places): (Vec<_>, BTreeSet<_>) = stops.unzip();
+            assert_eq!(troubles, [Trouble::FixedReal; 2]);
+            let expected = ["[dbo].[notas].[Privada]", "[dbo].[trampas].[Cirilico]"];
+            assert_eq!(places, BTreeSet::from(expected));
+        }
         one.decide();
         let started = Instant::now();
         check_found(&one.go());
@@ -798,14 +816,24 @@ ALTER DATABASE {MOVED} SET RESTRICTED_USER;",
             let file = |end: &str| literal(&format!("{}osdy_e_ajena{end}", server.folder));
             server.script(&format!(
                 "CREATE DATABASE {} ON (NAME = N'ajena', FILENAME = {})
-LOG ON (NAME = N'ajena_log', FILENAME = {});",
+LOG ON (NAME = N'ajena_log', FILENAME = {});
+GO
+ALTER DATABASE {} SET RESTRICTED_USER;",
                 ident(&copy),
                 file(".mdf"),
-                file("_log.ldf")
+                file("_log.ldf"),
+                ident(&copy)
             ));
             expected.insert((copy.clone(), false));
         }
         let theirs = which(&copy);
+        // Somebody is in it, and stays.
+        let inside = taken.then(Server::connect);
+        let in_it = |server: &Server| server.one("SELECT CONCAT(@@SPID, N' ', DB_NAME())");
+        let was_in = inside.as_ref().map(|inside| {
+            inside.script(&format!("USE {};", ident(&copy)));
+            in_it(inside)
+        });
         let engine = Engine::Cleanup(Box::new(Cleanup::new(record)));
         let mut cleaning = Driving::new(server, data, engine);
         let Step::Wait(Wait::Left(left)) = cleaning.go() else {
@@ -820,8 +848,21 @@ LOG ON (NAME = N'ajena_log', FILENAME = {});",
         // The other is the same one, and was never the run's to drop.
         assert_eq!(which(&copy), theirs);
         assert_eq!(theirs.len(), usize::from(taken));
-        if taken {
-            server.script(&format!("DROP DATABASE {};", ident(&copy)));
+        if let Some(inside) = inside {
+            assert_eq!(Some(in_it(&inside)), was_in, "its session was cut");
+            assert!(was_in.is_some_and(|was| was.ends_with(&copy)));
+            drop(inside);
+            let access = server.one(&format!(
+                "SELECT user_access_desc FROM sys.databases WHERE name = {}",
+                literal(&copy)
+            ));
+            assert_eq!(access, "RESTRICTED_USER");
+            // Its session may take a moment to go.
+            server.script(&format!(
+                "ALTER DATABASE {name} SET SINGLE_USER WITH ROLLBACK IMMEDIATE;
+DROP DATABASE {name};",
+                name = ident(&copy)
+            ));
         }
         is_clean();
     }

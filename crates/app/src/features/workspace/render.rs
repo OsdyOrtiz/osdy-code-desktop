@@ -432,7 +432,7 @@ impl Render for Workspace {
             .left(px(shake_x))
             .top(px(shake_y))
             // The theme's backdrop, first so everything draws over it.
-            .children(crate::shared::backdrop::layer(window, cx))
+            .children(crate::shared::backdrop::layer(TITLE_BAR_HEIGHT, window, cx))
             .child(
                 div()
                     .debug_selector(|| "title-bar".into())

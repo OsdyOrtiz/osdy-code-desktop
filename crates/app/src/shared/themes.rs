@@ -55,6 +55,9 @@ pub struct Theme {
     /// the theme file sets `"solid": true` (`ui::Palette::new` keeps every
     /// glass role alpha 1.0, like OLED's layers but not black).
     pub solid: bool,
+    /// No color of its own on the window's top bar, so the scene shows behind
+    /// it: the theme file sets `"clearTopBar": true`.
+    pub clear_top_bar: bool,
     pub bg: u32,
     pub fg: u32,
     pub muted: u32,
@@ -244,6 +247,7 @@ pub fn parse_pi_theme(text: &str, source: Source, file: Option<&Path>) -> Option
         light,
         oled: false,
         solid: value.get("solid").and_then(Value::as_bool).unwrap_or(false),
+        clear_top_bar: (value.get("clearTopBar").and_then(Value::as_bool)).unwrap_or(false),
         bg,
         fg,
         muted,
@@ -450,6 +454,7 @@ fn from_scheme(s: &Scheme) -> Theme {
         light: s.light,
         oled: false,
         solid: false,
+        clear_top_bar: false,
         bg: s.bg,
         fg: s.fg,
         muted: mix(s.fg, s.bg, 0.35),
@@ -488,6 +493,7 @@ fn oled_black() -> Theme {
         light: false,
         oled: true,
         solid: false,
+        clear_top_bar: false,
         bg: 0x000000,
         fg: 0xdcd4d9,
         muted: 0x958590,
@@ -719,18 +725,17 @@ pub fn read_persisted(path: &Path) -> Option<String> {
 /// before the slider existed) takes its default.
 pub fn read_glass(path: &Path) -> Glass {
     let settings = read_settings(path);
-    let key = |name: &str, default: f32| {
-        settings
-            .as_ref()
-            .and_then(|s| s.get(name)?.as_f64())
-            .map_or(default, |v| v as f32)
+    let chosen = |name: &str| {
+        let value = settings.as_ref()?.get(name)?.as_f64()?;
+        Some(value as f32)
     };
+    let key = |name: &str, default: f32| chosen(name).unwrap_or(default);
     let d = Glass::DEFAULT;
     Glass {
         transparency: key(Glass::TRANSPARENCY, d.transparency),
         blur: key(Glass::BLUR, d.blur),
         opacity: key(Glass::OPACITY, d.opacity),
-        color: key(Glass::COLOR, d.color),
+        color: chosen(Glass::COLOR),
     }
     .in_range()
 }
@@ -816,21 +821,19 @@ pub fn write_persisted(path: &Path, name: &str) -> std::io::Result<()> {
     write_key(path, "theme", Value::String(name.to_string()))
 }
 
-/// Set the four Appearance sliders in the app's settings file, keeping
-/// every other key.
+/// Set the Appearance sliders in the app's settings file, keeping every other
+/// key. A Panel color nobody chose isn't written.
 pub fn write_glass(path: &Path, glass: Glass) -> std::io::Result<()> {
     // Two decimals: the sliders' step, and no float noise in the file.
     let rounded = |v: f32| Value::from((f64::from(v) * 100.).round() / 100.);
     let glass = glass.in_range();
-    write_keys(
-        path,
-        [
-            (Glass::TRANSPARENCY, rounded(glass.transparency)),
-            (Glass::BLUR, rounded(glass.blur)),
-            (Glass::OPACITY, rounded(glass.opacity)),
-            (Glass::COLOR, rounded(glass.color)),
-        ],
-    )
+    let always = [
+        (Glass::TRANSPARENCY, rounded(glass.transparency)),
+        (Glass::BLUR, rounded(glass.blur)),
+        (Glass::OPACITY, rounded(glass.opacity)),
+    ];
+    let color = glass.color.map(|color| (Glass::COLOR, rounded(color)));
+    write_keys(path, always.into_iter().chain(color))
 }
 
 /// Set `interfaceScale` (the factor) in the app's settings file, keeping
@@ -1003,7 +1006,8 @@ pub struct Glass {
     pub opacity: f32,
     /// How much of the theme's color tells the panels apart: 0 tints them
     /// all alike, 1 gives each zone its own, up to [`Glass::MAX_COLOR`].
-    pub color: f32,
+    /// `None` until a person chooses it: the theme's ([`Glass::color_on`]).
+    pub color: Option<f32>,
 }
 
 impl Glass {
@@ -1012,6 +1016,8 @@ impl Glass {
     pub const OPACITY: &str = "opacity";
     pub const COLOR: &str = "panelColor";
     pub const MAX_COLOR: f32 = 1.5;
+    /// Where it starts on a theme with a scene or a picture.
+    pub const SCENE_COLOR: f32 = 0.4;
 
     /// Out of the box: AA holds at any Opacity (the floor sees to it), so
     /// the default only adds a margin over the bare minimum; the theme's
@@ -1020,15 +1026,23 @@ impl Glass {
         transparency: DEFAULT_TRANSPARENCY,
         blur: 0.,
         opacity: 0.25,
-        color: 1.,
+        color: None,
     };
+
+    /// The Panel color on `theme`: the chosen one, or less where a scene or a
+    /// picture would be lost behind the panels.
+    pub fn color_on(&self, theme: &Theme) -> f32 {
+        let pictured =
+            (theme.background.as_ref()).is_some_and(|b| b.scene.is_some() || b.image.is_some());
+        (self.color).unwrap_or(if pictured { Self::SCENE_COLOR } else { 1. })
+    }
 
     fn in_range(self) -> Self {
         Self {
             transparency: self.transparency.clamp(0., 1.),
             blur: self.blur.clamp(0., 1.),
             opacity: self.opacity.clamp(0., 1.),
-            color: self.color.clamp(0., Self::MAX_COLOR),
+            color: self.color.map(|color| color.clamp(0., Self::MAX_COLOR)),
         }
     }
 }
@@ -1999,7 +2013,7 @@ mod tests {
             transparency: 0.456_7,
             blur: 0.3,
             opacity: 0.8,
-            color: 1.256,
+            color: Some(1.256),
         };
         write_glass(&path, glass).unwrap();
         write_persisted(&path, "Nord").unwrap();
@@ -2007,18 +2021,26 @@ mod tests {
         let read = read_glass(&path);
         assert_eq!(
             (read.transparency, read.blur, read.opacity, read.color),
-            (0.46, 0.3, 0.8, 1.26)
+            (0.46, 0.3, 0.8, Some(1.26))
         );
         // Out-of-range values clamp; a file from before Blur, Opacity and
         // Panel color existed keeps its transparency and takes their defaults.
         std::fs::write(&path, r#"{"panelColor": 7}"#).unwrap();
-        assert_eq!(read_glass(&path).color, Glass::MAX_COLOR);
+        assert_eq!(read_glass(&path).color, Some(Glass::MAX_COLOR));
+        // Moving another slider doesn't choose this one.
+        let unchosen = Glass {
+            blur: 0.5,
+            ..Glass::DEFAULT
+        };
+        std::fs::write(&path, "{}").unwrap();
+        write_glass(&path, unchosen).unwrap();
+        assert_eq!(read_glass(&path), unchosen);
         std::fs::write(&path, r#"{"transparency": 7}"#).unwrap();
         let read = read_glass(&path);
         assert_eq!(read.transparency, 1.);
         assert_eq!(
             (read.blur, read.opacity, read.color),
-            (Glass::DEFAULT.blur, Glass::DEFAULT.opacity, 1.)
+            (Glass::DEFAULT.blur, Glass::DEFAULT.opacity, None)
         );
         assert_eq!(read_glass(&dir.join("missing.json")), Glass::DEFAULT);
         // The interface size shares it too, stored as a factor.
@@ -2047,7 +2069,7 @@ mod tests {
             transparency: 0.5,
             blur: 0.5,
             opacity: 0.5,
-            color: 0.5,
+            color: Some(0.5),
         };
         assert!(write_glass(&path, glass).is_err());
         assert!(write_fonts(&path, &Fonts::default()).is_err());

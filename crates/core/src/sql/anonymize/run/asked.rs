@@ -203,17 +203,19 @@ fn thumbprint(text: &str) -> Option<String> {
     hex.then(|| text.to_owned())
 }
 
-/// The bytes the files take restored, and what encrypts them on the disk.
-pub(super) fn sizes(rows: &ResultSet) -> (u64, Vec<String>) {
-    let (mut size, mut keys) = (0, Vec::new());
+/// The bytes the files take restored, the data's and the log's, and what
+/// encrypts them on the disk.
+pub(super) fn sizes(rows: &ResultSet) -> ([u64; 2], Vec<String>) {
+    let (mut sizes, mut keys) = ([0; 2], Vec::new());
     for row in &rows.rows {
         let own = named(rows, row, "Size").and_then(|size| size.parse::<u64>().ok());
-        size += own.unwrap_or_default();
+        let is_log = named(rows, row, "Type") == Some("L");
+        sizes[usize::from(is_log)] += own.unwrap_or_default();
         keys.extend(named(rows, row, "TDEThumbprint").and_then(thumbprint));
     }
     keys.sort();
     keys.dedup();
-    (size, keys)
+    (sizes, keys)
 }
 
 /// How many of `keys`, which are thumbprints, this server lacks.
@@ -228,10 +230,12 @@ WHERE NOT EXISTS (SELECT 1 FROM [master].sys.certificates AS c WHERE c.thumbprin
 }
 
 /// The disk a folder is in: the one with the longest name that starts it.
-/// `None` when nobody knows.
-pub(super) fn disk_of<'a>(folder: &str, spaces: &'a [super::Space]) -> Option<&'a super::Space> {
+/// `None` when nobody knows, as with one the server gives no name of.
+fn disk_of<'a>(folder: &str, spaces: &'a [super::Space]) -> Option<&'a super::Space> {
     let folder = folder.to_lowercase();
-    let holds = |space: &&super::Space| folder.starts_with(&space.volume.to_lowercase());
+    let holds = |space: &&super::Space| {
+        !space.volume.is_empty() && folder.starts_with(&space.volume.to_lowercase())
+    };
     let volume = spaces.iter().filter(holds);
     volume.max_by_key(|space| space.volume.len())
 }
@@ -239,6 +243,38 @@ pub(super) fn disk_of<'a>(folder: &str, spaces: &'a [super::Space]) -> Option<&'
 /// Its free bytes.
 pub(super) fn free_in(folder: &str, spaces: &[super::Space]) -> Option<u64> {
     disk_of(folder, spaces).map(|space| space.free)
+}
+
+/// What `files`, each with its path or its folder, take of each disk, added up
+/// when they share one. `None` for the ones whose disk nobody knows.
+fn by_disk<'a>(
+    files: &[(String, u64)],
+    spaces: &'a [super::Space],
+) -> Vec<(u64, Option<&'a super::Space>)> {
+    let mut disks: Vec<(u64, Option<&super::Space>)> = Vec::new();
+    for (path, size) in files {
+        let disk = disk_of(path, spaces);
+        match disks.iter_mut().find(|(_, known)| *known == disk) {
+            Some((need, _)) => *need += size,
+            None => disks.push((*size, disk)),
+        }
+    }
+    disks
+}
+
+/// The first disk without room for its `files` and what is left free there: the
+/// filling would stop under it.
+pub(super) fn no_room(files: &[(String, u64)], spaces: &[super::Space]) -> Option<Reject> {
+    by_disk(files, spaces).into_iter().find_map(|(need, disk)| {
+        let (need, free) = (need + disk?.floor(), disk?.free);
+        (need > free).then_some(Reject::NoRoom { need, free })
+    })
+}
+
+/// The free bytes of all the disks where `files` go, if they are known.
+pub(super) fn free_for(files: &[(String, u64)], spaces: &[super::Space]) -> Option<u64> {
+    let disks = by_disk(files, spaces).into_iter();
+    disks.map(|(_, disk)| Some(disk?.free)).sum()
 }
 
 /// A database that rows are read from.

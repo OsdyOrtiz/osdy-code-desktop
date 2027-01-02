@@ -1184,6 +1184,16 @@ fn a_fixed_text_that_is_a_known_real_value_stops_it() {
         "FROM [osdy_e_tmp].osdy_anon.real AS r\n    \
          WHERE r.v = N'Karla OSDYMARCA O''Hara' COLLATE Latin1_General_100_CI_AI"
     ));
+    // Who is in two columns is known by the pairs of its words: the text is one
+    // when all of its own are there.
+    let pairs = known.sql.split("osdy_anon.real AS r").nth(1).unwrap();
+    for piece in [
+        "N'Karla OSDYMARCA O''Hara'",
+        "LEFT JOIN [osdy_e_tmp].osdy_anon.pair AS r ON r.a = w.a AND r.b = w.b",
+        "COUNT_BIG(*) > 0 AND COUNT_BIG(r.a) = COUNT_BIG(*)",
+    ] {
+        assert!(pairs.contains(piece), "{piece} isn't in\n{pairs}");
+    }
     // Nobody can let it be.
     let good = answers(&all, &[(Trouble::FixedReal, place)]);
     let accepted = answered(&all, &good).unwrap();
@@ -1496,25 +1506,40 @@ fn nothing_is_dropped_without_its_proof() {
         assert!(proof.contains(piece), "{piece} isn't in\n{proof}");
     }
     assert!(!proof.contains("DROP"));
-    // Alone in it, it is looked at again, and another's isn't left closed.
-    let (alone, rest) = drop
-        .split_once("SET SINGLE_USER WITH ROLLBACK IMMEDIATE;\n")
-        .unwrap();
-    assert!(!alone.contains("DROP"));
-    let (again, drop) = rest.split_once("RETURN;\nEND;\n").unwrap();
+    // It is taken from inside, where nobody can change which one it is, and
+    // only the one that was made: another's keeps its access and its sessions.
+    let (taken, last) = drop.split_once("');\n").unwrap();
+    for piece in [
+        "EXEC (N'USE [a]]''b];",
+        "IF DB_ID() = 7",
+        "= N''2027-01-01T10:20:30.123''",
+        "ALTER DATABASE CURRENT SET SINGLE_USER WITH ROLLBACK IMMEDIATE;",
+    ] {
+        assert!(taken.contains(piece), "{piece} isn't in\n{taken}");
+    }
+    let marked = "CONVERT(nvarchar(36), value) = N''6f9619ff-8b86-d011-b42d-00c04fc964ff''";
+    assert!(taken.contains(marked), "{taken}");
+    // From outside it is looked at again, and dropped only if it was taken.
+    let (again, drop) = last.split_once("RETURN;\nEND;\n").unwrap();
     for piece in [
         "name = N'a]''b' AND database_id = 7",
         "= N'2027-01-01T10:20:30.123'",
-        "ALTER DATABASE [a]]'b] SET MULTI_USER;",
+        "AND user_access = 1)",
     ] {
         assert!(again.contains(piece), "{piece} isn't in\n{again}");
     }
-    assert!(!again.contains("DROP"));
+    assert!(!taken.contains("DROP") && !again.contains("DROP"));
+    assert!(drop.starts_with("DROP DATABASE [a]]'b];\nSELECT COUNT_BIG(*) AS n0"));
+    // The same for one without its mark, but for the mark.
     let seen = server::drop_seen("a]'b", 7, &made.created).sql;
-    assert!(seen.contains(again), "{seen}");
+    assert!(seen.contains(again) && seen.contains("EXEC (N'USE [a]]''b];\nIF DB_ID() = 7"));
+    assert!(!seen.contains("osdy.anonymize"));
     // Its files would stay.
     assert!(seen.contains("AND state <> 6"));
-    assert!(drop.contains("DROP DATABASE [a]]'b];\nSELECT COUNT_BIG(*) AS n0"));
+    for sql in [&batch.sql, &seen] {
+        assert!(!sql.contains("ALTER DATABASE ["), "{sql}");
+        assert!(!sql.contains("MULTI_USER"), "{sql}");
+    }
     assert_eq!(asked(&batch), [(Trouble::StillThere, "[a]]'b]")]);
 }
 
@@ -1761,6 +1786,15 @@ GO
             "(SELECT CONVERT(nvarchar(30), create_date, 126) FROM sys.databases WHERE name = N'{name}')"
         );
         text = text.replace(&format!("N'CREATED_{created}'"), &asked);
+        // Inside a text that is run.
+        text = text.replace(
+            &format!("N''CREATED_{created}''"),
+            &asked.replace('\'', "''"),
+        );
+        text = text.replace(
+            &format!("DB_ID() = {id}"),
+            &format!("DB_ID() = DB_ID(N''{name}'')"),
+        );
         text = text.replace(
             &format!("database_id = {id}"),
             &format!("database_id = DB_ID(N'{name}')"),
