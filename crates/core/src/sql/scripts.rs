@@ -193,8 +193,16 @@ pub struct Detach {
     pub offline: bool,
     /// As in [`SetState`].
     pub close_connections: bool,
-    /// Its files too, from the server's disk: for good.
-    pub delete: bool,
+    /// Its files too, from the server's disk, for good: only of this one.
+    pub delete: Option<Seen>,
+}
+
+/// Which database has a name, as another may take it later.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Seen {
+    pub id: u32,
+    /// As the server writes it, to compare it there.
+    pub created: String,
 }
 
 /// A database's file, on the server.
@@ -352,12 +360,28 @@ impl SetState {
     }
 }
 
+/// Which database has that name now: see [`Seen`].
+pub fn seen_query(database: &str) -> String {
+    format!(
+        "SELECT database_id, CONVERT(nvarchar(30), create_date, 126) AS created FROM sys.databases WHERE name = {};",
+        literal(database)
+    )
+}
+
+pub fn parse_seen(rows: &ResultSet) -> Option<Seen> {
+    let row = rows.rows.first()?;
+    Some(Seen {
+        id: row.first()?.as_deref()?.parse().ok()?,
+        created: row.get(1)?.as_deref()?.to_owned(),
+    })
+}
+
 impl Detach {
     /// From `master`, as [`SetState`].
     pub fn script(&self) -> Result<String, Missing> {
         let database = not_system(&self.database)?;
-        if self.delete {
-            return self.delete_script(database);
+        if let Some(seen) = &self.delete {
+            return self.delete_script(database, seen);
         }
         let detach = format!("EXEC sp_detach_db @dbname = {};", literal(database));
         let sql = if self.closes() {
@@ -387,20 +411,25 @@ END CATCH;",
 
     /// The server deletes the files itself, but not those of one that is
     /// offline: it would only forget them.
-    fn delete_script(&self, database: &str) -> Result<String, Missing> {
+    fn delete_script(&self, database: &str, seen: &Seen) -> Result<String, Missing> {
         if self.offline {
             return Err(Missing::Online);
         }
         let drop = format!("DROP DATABASE {};", ident(database));
-        let online = format!(
-            "IF DATABASEPROPERTYEX({}, N'Status') <> N'ONLINE'
-    THROW 50000, N'The database is not online, so its files would stay on the disk: nothing was deleted.', 1;",
-            literal(database)
+        let (name, id) = (literal(database), seen.id);
+        let checked = format!(
+            "IF NOT EXISTS (SELECT 1 FROM sys.databases WHERE name = {name} AND database_id = {id}
+      AND CONVERT(nvarchar(30), create_date, 126) = {})
+    THROW 50000, N'This is not the database that was chosen: nothing was deleted.', 1;
+IF DATABASEPROPERTYEX({name}, N'Status') <> N'ONLINE'
+    OR EXISTS (SELECT 1 FROM sys.master_files WHERE database_id = {id} AND state <> 0)
+    THROW 50000, N'The database, or one of its files, is not online, so it would stay on the disk: nothing was deleted.', 1;",
+            literal(&seen.created)
         );
         let sql = if self.closes() {
             format!(
                 "-- Deletes the database and its files. There is no undo. Cuts off everyone who is using it.
-{online}
+{checked}
 BEGIN TRY
     ALTER DATABASE {} SET SINGLE_USER WITH ROLLBACK IMMEDIATE;
     {drop}
@@ -415,7 +444,7 @@ END CATCH;",
             )
         } else {
             format!(
-                "-- Deletes the database and its files. There is no undo. While someone is using it, fails and changes nothing.\n{online}\n{drop}"
+                "-- Deletes the database and its files. There is no undo. While someone is using it, fails and changes nothing.\n{checked}\n{drop}"
             )
         };
         Ok(in_database("master", &sql))
@@ -2416,7 +2445,7 @@ ALTER DATABASE [a] SET OFFLINE WITH NO_WAIT;"
             database: database.into(),
             offline: false,
             close_connections,
-            delete: false,
+            delete: None,
         };
         let free = detach("It's]\nGO", false);
         assert_eq!(
@@ -2561,11 +2590,15 @@ FOR ATTACH_REBUILD_LOG;"
 
     #[test]
     fn a_database_is_deleted_with_its_files_only_while_it_is_online() {
+        let seen = Seen {
+            id: 7,
+            created: "2027-01-01T20:10:00.123".into(),
+        };
         let delete = |database: &str, close_connections| Detach {
             database: database.into(),
             offline: false,
             close_connections,
-            delete: true,
+            delete: Some(seen.clone()),
         };
         let free = delete("It's]", false);
         // Offline, the server would take it out and leave its files.
@@ -2574,8 +2607,12 @@ FOR ATTACH_REBUILD_LOG;"
             "USE [master]
 GO
 -- Deletes the database and its files. There is no undo. While someone is using it, fails and changes nothing.
+IF NOT EXISTS (SELECT 1 FROM sys.databases WHERE name = N'It''s]' AND database_id = 7
+      AND CONVERT(nvarchar(30), create_date, 126) = N'2027-01-01T20:10:00.123')
+    THROW 50000, N'This is not the database that was chosen: nothing was deleted.', 1;
 IF DATABASEPROPERTYEX(N'It''s]', N'Status') <> N'ONLINE'
-    THROW 50000, N'The database is not online, so its files would stay on the disk: nothing was deleted.', 1;
+    OR EXISTS (SELECT 1 FROM sys.master_files WHERE database_id = 7 AND state <> 0)
+    THROW 50000, N'The database, or one of its files, is not online, so it would stay on the disk: nothing was deleted.', 1;
 DROP DATABASE [It's]]];"
         );
         assert_eq!(free.after_cancel(), None);

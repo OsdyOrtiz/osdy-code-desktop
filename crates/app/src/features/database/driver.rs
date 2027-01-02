@@ -2568,7 +2568,7 @@ IF EXISTS (SELECT 1 FROM sys.databases WHERE name = {text} AND user_access_desc 
                 database: name.clone(),
                 offline,
                 close_connections,
-                delete: false,
+                delete: None,
             };
             // Refuses a system database, before anything is sent.
             detach.script().unwrap()
@@ -2630,15 +2630,6 @@ IF EXISTS (SELECT 1 FROM sys.databases WHERE name = {text} AND user_access_desc 
     #[ignore = "needs a SQL Server to make a database in"]
     fn real_delete() {
         const NAME: &str = "osdy_e_delete";
-        let delete = |close_connections| {
-            let delete = Detach {
-                database: NAME.into(),
-                offline: false,
-                close_connections,
-                delete: true,
-            };
-            delete.script().unwrap()
-        };
         let (driver, events, _) = real("master");
         let run = |script: &str| {
             driver.run(split(script), OnError::Stop);
@@ -2657,6 +2648,18 @@ IF EXISTS (SELECT 1 FROM sys.databases WHERE name = {text} AND user_access_desc 
             ),
         );
         assert_eq!(files.len(), 2);
+        let seen = driver.query(scripts::seen_query(NAME)).recv_blocking();
+        let seen = scripts::parse_seen(&seen.unwrap().unwrap()).unwrap();
+        let of = |seen: &scripts::Seen, close_connections| {
+            let delete = Detach {
+                database: NAME.into(),
+                offline: false,
+                close_connections,
+                delete: Some(seen.clone()),
+            };
+            delete.script().unwrap()
+        };
+        let delete = |close_connections| of(&seen, close_connections);
         let on_disk = || {
             let there = files.iter().map(|file| {
                 let path = literal(&file[0]);
@@ -2669,6 +2672,25 @@ IF EXISTS (SELECT 1 FROM sys.databases WHERE name = {text} AND user_access_desc 
         };
         let checked = catch_unwind(AssertUnwindSafe(|| {
             assert_eq!(on_disk(), [true, true]);
+
+            // Another one that took its name isn't it.
+            for other in [
+                scripts::Seen {
+                    id: seen.id + 1,
+                    ..seen.clone()
+                },
+                scripts::Seen {
+                    created: "2001-01-01T00:00:00".into(),
+                    ..seen.clone()
+                },
+            ] {
+                let (failed, told) = run(&of(&other, true));
+                assert!(
+                    failed && told.iter().any(|(number, _)| *number == 50000),
+                    "{told:?}"
+                );
+                assert_eq!(state(&driver, NAME), OPEN);
+            }
 
             let in_use = real(NAME);
             let (failed, told) = run(&delete(false));
@@ -2974,7 +2996,7 @@ USE [master]"
             database: name.clone(),
             offline: false,
             close_connections: true,
-            delete: false,
+            delete: None,
         };
         // Refuses a system database, before anything is sent.
         let detach = detach.script().unwrap();

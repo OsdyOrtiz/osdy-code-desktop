@@ -292,7 +292,7 @@ fn only_a_detach_that_worked_is_remembered(cx: &mut TestAppContext) {
     let temp = Temp::new();
     let (view, _open, opened, cx) = pane(cx, &temp, false);
     let mut form = detaching(&view, &opened, cx, false);
-    form.answer(cx, &[PATHS, OTHERS]);
+    form.answer(cx, &[PATHS, SEEN, OTHERS]);
     for end in [finished(true), cancelled()] {
         click(cx, "database-form-run");
         assert!(form.ran().is_some());

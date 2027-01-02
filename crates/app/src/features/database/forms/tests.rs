@@ -532,6 +532,11 @@ const PATHS: Answer = (
     &["path", "type"],
     &[&["D:\\v.mdf", "0"], &["E:\\v.ldf", "1"]],
 );
+const SEEN: Answer = (
+    "CONVERT(nvarchar(30), create_date, 126)",
+    &["database_id", "created"],
+    &[&["7", "2027-01-01T20:10:00.123"]],
+);
 const OTHERS: Answer = (
     "dm_exec_sessions",
     USING,
@@ -545,7 +550,7 @@ fn detaching_closed(
     cx: &mut VisualTestContext,
 ) -> Played {
     let mut form = detaching(view, opened, cx, false);
-    form.answer(cx, &[PATHS, OTHERS]);
+    form.answer(cx, &[PATHS, SEEN, OTHERS]);
     click(cx, "database-form-close-box");
     click(cx, "database-form-run");
     assert!(form.ran().unwrap().contains("SET SINGLE_USER"));
@@ -563,7 +568,7 @@ fn detaching_waits_for_the_files_and_reopens_the_database_when_it_is_stopped(
         panic!("nobody asked for the files");
     };
     assert!(sql.contains(PATHS.0));
-    form.answer(cx, &[OTHERS]);
+    form.answer(cx, &[SEEN, OTHERS]);
     click(cx, "database-form-run");
     assert!(form.sent.next().is_none(), "it ran without its paths");
     files.try_send(Ok(set(PATHS.1, PATHS.2))).unwrap();
@@ -600,7 +605,7 @@ fn without_visible_files_a_detach_warns_and_can_run(cx: &mut TestAppContext) {
     let temp = Temp::new();
     let (view, _open, opened, cx) = pane(cx, &temp, false);
     let mut form = detaching(&view, &opened, cx, false);
-    form.answer(cx, &[(PATHS.0, PATHS.1, &[]), OTHERS]);
+    form.answer(cx, &[(PATHS.0, PATHS.1, &[]), SEEN, OTHERS]);
     assert!(cx.debug_bounds("database-form-no-files").is_some());
     assert!(cx.debug_bounds("database-form-copy-files").is_none());
     click(cx, "database-form-run");
@@ -631,7 +636,7 @@ fn a_detach_deletes_the_files_only_with_its_name_typed(cx: &mut TestAppContext) 
     let temp = Temp::new();
     let (view, _open, opened, cx) = pane(cx, &temp, false);
     let mut form = detaching(&view, &opened, cx, false);
-    form.answer(cx, &[PATHS, OTHERS]);
+    form.answer(cx, &[PATHS, SEEN, OTHERS]);
     let name = "Type the database's name to confirm";
     assert!(cx.debug_bounds(name).is_none());
     click(cx, "database-form-delete-box");
@@ -657,7 +662,28 @@ fn a_detach_deletes_the_files_only_with_its_name_typed(cx: &mut TestAppContext) 
     cx.simulate_input("Ventas");
     click(cx, "database-form-run");
     let script = form.ran().unwrap();
+    // Only the one that was there when the form asked.
+    assert!(script.contains("name = N'Ventas' AND database_id = 7"));
+    assert!(script.contains("= N'2027-01-01T20:10:00.123')"));
     assert!(script.ends_with("\nDROP DATABASE [Ventas];"), "{script}");
+    // While it runs the choice stays, also for the keyboard.
+    for _ in 0..7 {
+        cx.simulate_keystrokes("tab");
+    }
+    cx.simulate_keystrokes("space");
+    cx.simulate_event(gpui_kit::KeyUpEvent {
+        keystroke: gpui_kit::Keystroke::parse("space").unwrap(),
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds(name).is_some(), "unticked while it ran");
+    form.say(cx, finished(true));
+    // It failed: another try is another decision.
+    click(cx, "database-form-run");
+    assert!(form.sent.next().is_none(), "it ran again by itself");
+    click(cx, name);
+    cx.simulate_input("Ventas");
+    click(cx, "database-form-run");
+    assert!(form.ran().unwrap().ends_with("\nDROP DATABASE [Ventas];"));
     form.say(cx, finished(false));
     // Its files aren't there any more: there is nothing to attach.
     let found = crate::features::database::store::recently_detached(

@@ -7,11 +7,12 @@ use std::rc::Rc;
 use gentle_core::sql::connection::Connection;
 use gentle_core::sql::library::Outcome;
 use gentle_core::sql::scripts::{
-    self, DatabaseFile, Secret, database_files_query, parse_database_files,
+    self, DatabaseFile, Secret, Seen, database_files_query, parse_database_files, parse_seen,
+    seen_query,
 };
 use gpui_kit::component::button::Button;
 use gpui_kit::component::input::InputState;
-use gpui_kit::component::{Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{Disableable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
@@ -31,6 +32,8 @@ pub(super) struct Detach {
     /// Its files too, for good: with its name typed.
     delete: bool,
     confirmed: Entity<InputState>,
+    /// Which one it is, for deleting only that one.
+    seen: Option<Seen>,
     /// `None` until the server says, as `files`.
     using: Option<Using>,
     /// On the server; none if this login can't see them.
@@ -55,6 +58,7 @@ impl Detach {
             close: false,
             delete: false,
             confirmed: text("", "", window, cx),
+            seen: None,
             using: None,
             files: None,
             done: false,
@@ -67,7 +71,7 @@ impl Detach {
             database: self.database.clone(),
             offline: self.offline,
             close_connections: self.close,
-            delete: self.delete,
+            delete: self.seen.clone().filter(|_| self.delete),
         }
     }
 
@@ -137,7 +141,8 @@ fn render_delete(runner: &Runner<Detach>, cx: &mut Context<Runner<Detach>>) -> D
         form.delete,
         cx,
         |form: &mut Detach, on| form.delete = on,
-    );
+    )
+    .disabled(busy);
     let check = div()
         .debug_selector(|| "database-form-delete-box".into())
         .self_start()
@@ -183,6 +188,9 @@ impl Page for Detach {
         if runner.form.offline {
             return;
         }
+        runner.ask(seen_query(&database), window, cx, |this, set, _, _| {
+            this.form.seen = parse_seen(&set);
+        });
         ask_who(runner, &database, window, cx, |form, using| {
             form.using = Some(using);
         });
@@ -197,6 +205,9 @@ impl Page for Detach {
             // Once detached, the server can't tell them.
             return Err(t("Reading where its files are…").into());
         }
+        if self.delete && self.seen.is_none() {
+            return Err(t("Finding out which database it is…").into());
+        }
         if self.delete && self.confirmed.read(cx).value() != *self.database {
             let text = t("Type “{name}” to confirm that it is deleted.");
             return Err(text.replace("{name}", &self.database));
@@ -204,7 +215,17 @@ impl Page for Detach {
         self.what().script().map_err(explain)
     }
 
+    /// However it ended, another try is another decision.
+    fn ran(runner: &mut Runner<Self>, window: &mut Window, cx: &mut Context<Runner<Self>>) {
+        let confirmed = runner.form.confirmed.clone();
+        confirmed.update(cx, |input, cx| input.set_value("", window, cx));
+    }
+
     fn draft(&self) -> String {
+        if self.delete && self.seen.is_none() {
+            // Not the one that only detaches it.
+            return String::new();
+        }
         self.what().script().unwrap_or_default()
     }
 

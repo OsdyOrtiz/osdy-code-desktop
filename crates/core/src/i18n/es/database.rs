@@ -636,6 +636,7 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
         "While someone is using it the script fails and changes nothing." => {
             "Mientras alguien la use, el script falla y no cambia nada."
         }
+        "Finding out which database it is…" => "Averiguando cuál es la base de datos…",
         "Bring the database online first." => "Pon antes la base de datos en línea.",
         "The database disappears from the server. Its files aren't deleted: to use it again, it has to be attached with them." => {
             "La base de datos desaparece del servidor. Sus archivos no se borran: para volver a usarla hay que adjuntarla con ellos."
