@@ -40,6 +40,7 @@ mod shell_config;
 mod shell_status;
 mod sign_ins;
 mod snapshot;
+mod sql_colors;
 mod theme;
 mod typing_effects;
 mod typing_preview;
@@ -86,6 +87,7 @@ pub struct SettingsView {
     /// The Appearance sliders: transparency, blur, opacity, panel color.
     glass: theme::GlassSliders,
     typing_preview: Entity<typing_preview::TypingPreview>,
+    sql_colors: Entity<sql_colors::SqlColorsSection>,
     /// Pending background-helper policy command and its feedback.
     background: background::BackgroundUiState,
     /// Gentle Shell and Pi update progress and feedback.
@@ -244,6 +246,7 @@ impl SettingsView {
             _job: Task::ready(()),
             glass: theme::GlassSliders::new(cx),
             typing_preview: cx.new(|cx| typing_preview::TypingPreview::new(window, cx)),
+            sql_colors: cx.new(|cx| sql_colors::SqlColorsSection::new(window, cx)),
             background: background::BackgroundUiState::default(),
             shell_update: upgrade::ShellUpdateUiState::default(),
             _app_update: cx.observe_global::<app_update::AppUpdate>(|_, cx| cx.notify()),

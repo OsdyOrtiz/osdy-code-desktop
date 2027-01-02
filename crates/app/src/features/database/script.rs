@@ -25,6 +25,7 @@ use super::results::{Ran, Tab};
 use super::view::{DatabaseView, Link, RunScript, SaveScript, ViewEvent, warn};
 use crate::features::files::atomic_write;
 use crate::shared::i18n::{Message, t};
+use crate::shared::sql_colors;
 use crate::shared::ui;
 
 /// How a file's text is stored. SSMS writes UTF-16 with a mark; a file is
@@ -122,8 +123,12 @@ impl Script {
             let state = EditorState::new(window, cx)
                 .line_number(true)
                 .soft_wrap(false);
-            let state = if colors { state.language("sql") } else { state };
-            state.default_value(text)
+            let mut state = state.default_value(text);
+            if colors {
+                state = state.language("sql");
+                sql_colors::follow(&mut state, cx);
+            }
+            state
         });
         completion::attach(&editor, id, window, cx);
         Self {

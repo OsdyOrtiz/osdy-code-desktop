@@ -103,40 +103,47 @@ pub(super) fn tokens(sql: &str) -> Vec<Token<'_>> {
 
 /// [`tokens`] with the comments among them.
 pub(super) fn pieces(sql: &str) -> Vec<Token<'_>> {
+    pieces_from(sql, 0).collect()
+}
+
+/// The [`pieces`] from `start` on, a place where one could start: what comes
+/// before it never changes them.
+pub(super) fn pieces_from(sql: &str, mut start: usize) -> impl Iterator<Item = Token<'_>> {
     let bytes = sql.as_bytes();
     let word = |c: char| c.is_alphanumeric() || matches!(c, '_' | '@' | '#' | '$');
-    let mut found = Vec::new();
-    let mut start = 0;
-    while let Some(c) = sql[start..].chars().next() {
-        let (kind, end) = if let Some(end) = skip_quoted(sql, start) {
-            let kind = match bytes[start] {
-                b'\'' => Kind::Text,
-                b'[' | b'"' => Kind::Quoted,
-                _ => Kind::Comment,
+    std::iter::from_fn(move || {
+        while let Some(c) = sql[start..].chars().next() {
+            let (kind, end) = if let Some(end) = skip_quoted(sql, start) {
+                let kind = match bytes[start] {
+                    b'\'' => Kind::Text,
+                    b'[' | b'"' => Kind::Quoted,
+                    _ => Kind::Comment,
+                };
+                (kind, end)
+            } else if word(c) {
+                let len = sql[start..].find(|c| !word(c)).unwrap_or(sql.len() - start);
+                (Kind::Word, start + len)
+            } else {
+                (Kind::Symbol, start + c.len_utf8())
             };
-            (kind, end)
-        } else if word(c) {
-            let len = sql[start..].find(|c| !word(c)).unwrap_or(sql.len() - start);
-            (Kind::Word, start + len)
-        } else {
-            (Kind::Symbol, start + c.len_utf8())
-        };
-        if !c.is_whitespace() {
-            found.push(Token {
+            let token = Token {
                 kind,
                 text: &sql[start..end],
                 start,
-            });
+            };
+            start = end;
+            if !c.is_whitespace() {
+                return Some(token);
+            }
         }
-        start = end;
-    }
-    found
+        None
+    })
 }
 
 /// The words T-SQL keeps for itself: a name spelled like one needs its
 /// brackets.
 #[rustfmt::skip]
-const RESERVED: &[&str] = &[
+pub(super) const RESERVED: &[&str] = &[
     "ADD", "ALL", "ALTER", "AND", "ANY", "AS", "ASC", "AUTHORIZATION", "BACKUP", "BEGIN",
     "BETWEEN", "BREAK", "BROWSE", "BULK", "BY", "CASCADE", "CASE", "CHECK", "CHECKPOINT",
     "CLOSE", "CLUSTERED", "COALESCE", "COLLATE", "COLUMN", "COMMIT", "COMPUTE", "CONSTRAINT",

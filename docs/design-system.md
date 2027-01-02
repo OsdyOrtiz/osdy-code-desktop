@@ -154,6 +154,15 @@ The gaps follow Transparency without a contrast floor; the title bar has one fro
 | `radius` / `radius_lg` | 8 px / 12 px at 100 %, times the interface size |
 | `font_size` / `mono_font_size` | 16 px / 13 px at 100 %, times the interface size (see [Interface size](#interface-size)) |
 
+### SQL colors
+
+The SQL of the Database screen (the scripts, and the preview of what a form or an import will run) has colors of its own, chosen in Configuration › Appearance › SQL colors. Chats, the file viewer and diffs keep the kit's highlighter and its `highlight_theme`.
+
+- **The parts** (`gentle_core::sql::highlight::Part`): keywords (with the types), texts (`N'…'` whole), numbers, comments, functions, names and operators. A name is anything that isn't the language's: bare, dotted, `[between brackets]`, `@variable`, `#temp`, and also `NULL`. Operators are the symbols, commas and parentheses, and `AND OR NOT IN IS LIKE BETWEEN EXISTS HAVING AS`. A function is one only before its parenthesis, so `LEFT JOIN` is a keyword and the `Log` of `INSERT INTO Log (a)` a name.
+- **The highlighter** (`shared/sql_colors.rs`): `sql_colors::follow` gives it to an editor; use it in every new SQL editor of that screen. It reads with the lexer of `sql::tokens`, shared with the batches and the completion, and a change reads again only the pieces it touches. It looks the colors up each time it draws, so a choice reaches the open editors at once.
+- **The sets** (`gentle_core::sql::colors`): each has a table for dark themes and another for light ones. *Like the theme* uses the kit's two tables, the colors these editors always had; since the lexer knows more words than the kit's grammar (`ON`, `DECLARE`, `GETDATE`, `[dbo]`, decimals…), more of them have their part's color. *Management Studio* has its hues, moved just enough to reach 4.5:1 on every built-in theme's editor, and *High contrast* reaches 7:1 (`every_ready_set_reads_on_every_themes_editors`).
+- **Custom**: a color chosen by hand starts from the set that was on and is kept only for the kind of theme in use, dark or light. Choosing another set keeps it in its card until a new one is started. A color under 4.5:1 on the editor's ground (`popover_bg()`) is told with its ratio, and never refused.
+
 ### Light and dark
 
 Views do not branch by mode: they use tokens. The differences live in `Palette::new` (alpha of `window_bg`, untinted `well` in light, alpha of `border`, white `on_accent` in light, softer `backdrop`) and in `apply_theme` (gpui-component's `overlay`). If something really needs it, read it with `themes::palette(|p| p.light)`.

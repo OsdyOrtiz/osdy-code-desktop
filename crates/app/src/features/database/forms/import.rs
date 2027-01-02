@@ -25,6 +25,7 @@ use super::dump::parts::{Link, Sheet, ask, follow, show, unfollow};
 use super::fields::suggest;
 use super::runner::confirm;
 use crate::shared::i18n::t;
+use crate::shared::sql_colors;
 
 mod reading;
 mod render;
@@ -209,10 +210,12 @@ impl Importer {
             this.changed();
         });
         let preview = cx.new(|cx| {
-            EditorState::new(window, cx)
+            let mut state = EditorState::new(window, cx)
                 .line_number(true)
                 .soft_wrap(false)
-                .language("sql")
+                .language("sql");
+            sql_colors::follow(&mut state, cx);
+            state
         });
         Self {
             view,

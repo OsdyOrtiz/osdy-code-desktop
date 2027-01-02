@@ -32,6 +32,7 @@ use super::super::tabs::level_gutter;
 use super::super::view::{DatabaseView, Origin, connecting_line, warn};
 use super::fields::line;
 use crate::shared::i18n::t;
+use crate::shared::sql_colors;
 use crate::shared::ui;
 
 /// How tall what the server says can be before it scrolls.
@@ -207,10 +208,12 @@ pub(super) fn open_on<F: Page>(
     let runner = cx.new(|cx| {
         let form = form(window, cx);
         let preview = cx.new(|cx| {
-            EditorState::new(window, cx)
+            let mut state = EditorState::new(window, cx)
                 .line_number(true)
                 .soft_wrap(false)
-                .language("sql")
+                .language("sql");
+            sql_colors::follow(&mut state, cx);
+            state
         });
         let mut runner = Runner {
             view: pane,

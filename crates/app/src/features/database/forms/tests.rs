@@ -18,7 +18,7 @@ use super::super::driver::{
     Asked, Driver, Event, Finished, Message, OnError, Problem, ProblemKind, Sent,
 };
 use super::super::tests::{
-    Server, Temp, click, connection, finished, open as open_pane, session, text,
+    Server, Temp, click, connection, finished, open as open_pane, painted, session, text,
 };
 use super::super::view::{DatabaseView, Link};
 use super::Form;
@@ -253,6 +253,28 @@ fn a_script_runs_only_from_its_button_and_closing_drops_the_connection(cx: &mut 
     cx.simulate_keystrokes("escape");
     cx.run_until_parked();
     assert!(!has_dialog(cx) && form.closed());
+}
+
+#[gpui_kit::test]
+fn the_script_that_will_run_has_the_chosen_colors(cx: &mut TestAppContext) {
+    use crate::shared::{sql_colors, themes};
+    use gentle_core::sql::colors::{Set, SqlColors};
+    use gentle_core::sql::highlight::Part;
+
+    let temp = Temp::new();
+    let (view, _server, opened, cx) = pane(cx, &temp, false);
+    let (runner, _form) = show(&view, &opened, cx, CreateDatabase::new);
+    click(cx, "Name");
+    cx.simulate_input("Ventas");
+    cx.run_until_parked();
+    let text = script(&runner, cx);
+    let colors = SqlColors::default().choose(Set::HighContrast);
+    cx.update(|_, cx| {
+        sql_colors::read_from(None, cx);
+        sql_colors::choose(colors, cx);
+    });
+    let expected = colors.color(Part::Name, themes::palette(|p| p.light));
+    assert_eq!(painted(cx, &text, "[Ventas]"), expected);
 }
 
 #[gpui_kit::test]

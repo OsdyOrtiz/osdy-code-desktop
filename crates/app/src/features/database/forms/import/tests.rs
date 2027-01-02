@@ -4,6 +4,8 @@
 use std::path::PathBuf;
 
 use async_channel::Sender;
+use gentle_core::sql::colors::{Set, SqlColors};
+use gentle_core::sql::highlight::Part;
 use gentle_core::sql::import::{Blank, NumberFormat, Type, UNDO, batches};
 use gentle_core::sql::results::ResultSet;
 use gentle_core::sql::rows::WRITTEN;
@@ -19,8 +21,9 @@ use super::{Importer, Step};
 use crate::features::database::driver::{
     Asked, Event, Finished, Message, OnError, Problem, ProblemKind,
 };
-use crate::features::database::tests::{Temp, click, error, finished, text};
+use crate::features::database::tests::{Temp, click, error, finished, painted, text};
 use crate::features::database::view::DatabaseView;
+use crate::shared::{sql_colors, themes};
 
 const TABLES: &[&[&str]] = &[&["Tables", "dbo", "Clientes"], &["Tables", "dbo", "Ventas"]];
 
@@ -262,7 +265,12 @@ fn what_is_imported_is_what_was_reviewed(cx: &mut TestAppContext) {
         form.read_with(cx, |form, cx| form.preview.read(cx).value().to_string())
             .unwrap()
     };
-    assert!(shown(cx).contains("CREATE TABLE [Ventas].[dbo].[Clientes nuevos]"));
+    let script = shown(cx);
+    assert!(script.contains("CREATE TABLE [Ventas].[dbo].[Clientes nuevos]"));
+    let colors = SqlColors::default().choose(Set::HighContrast);
+    cx.update(|_, cx| sql_colors::choose(colors, cx));
+    let keyword = colors.color(Part::Keyword, themes::palette(|p| p.light));
+    assert_eq!(painted(cx, &script, "CREATE"), keyword);
     // A change after the review has to be reviewed again.
     click(cx, "database-import-step-1");
     click(cx, "database-import-column-1");
