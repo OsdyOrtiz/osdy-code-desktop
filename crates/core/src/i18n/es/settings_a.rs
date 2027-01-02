@@ -443,6 +443,47 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
         "How much of the theme's color tells the panels apart. At 0% they all share one tint." => {
             "Cuánto color del tema distingue los paneles. Con 0 %, todos comparten el mismo tono."
         }
+        // SQL colors.
+        "SQL colors" => "Colores del SQL",
+        "Reset all" => "Restablecer todo",
+        "Like the theme" => "Como el tema",
+        "High contrast" => "Alto contraste",
+        "Custom" => "Personalizado",
+        "Keywords" => "Palabras clave",
+        "Texts" => "Textos",
+        "Numbers" => "Números",
+        "Comments" => "Comentarios",
+        "Names" => "Nombres",
+        "Operators" => "Operadores",
+        "Each set has colors for dark themes and for light ones." => {
+            "Cada juego trae colores para temas oscuros y para temas claros."
+        }
+        "These changes are for dark themes. Light ones keep their own." => {
+            "Estos cambios son para los temas oscuros. Los claros guardan los suyos."
+        }
+        "These changes are for light themes. Dark ones keep their own." => {
+            "Estos cambios son para los temas claros. Los oscuros guardan los suyos."
+        }
+        "Hard to read on this background: {ratio} to 1" => {
+            "Se lee mal sobre este fondo: {ratio} a 1"
+        }
+        "Type 6 digits, like #7aa2f7" => "Escribe 6 cifras, como #7aa2f7",
+        "Color of {part}: {color}" => "Color de {part}: {color}",
+        "{color}, medium" => "{color} medio",
+        "{color}, soft" => "{color} suave",
+        "Sky blue" => "Celeste",
+        "Magenta" => "Magenta",
+        "Gray" => "Gris",
+        "Medium gray" => "Gris medio",
+        "Faint gray" => "Gris tenue",
+        "Text color" => "Color del texto",
+        "'January'" => "'Enero'",
+        "-- note" => "-- nota",
+        "dbo.Customers" => "dbo.Clientes",
+        "SELECT SUM(5)\n'January' -- note" => "SELECT SUM(5)\n'Enero' -- nota",
+        "-- Balance per customer in January\nSELECT c.Name, COUNT(f.Id) AS Invoices,\n       SUM(f.Balance + f.LateFee) AS Total\nFROM dbo.Invoices AS f\nJOIN dbo.Customers AS c ON c.Id = f.CustomerId\nWHERE f.Month = 'January' AND f.Balance > 1250\nGROUP BY c.Name\nORDER BY Total DESC;" => {
+            "-- Saldo por cliente en enero\nSELECT c.Nombre, COUNT(f.Id) AS Facturas,\n       SUM(f.Saldo + f.Mora) AS Total\nFROM dbo.Facturas AS f\nJOIN dbo.Clientes AS c ON c.Id = f.ClienteId\nWHERE f.Mes = 'Enero' AND f.Saldo > 1250\nGROUP BY c.Nombre\nORDER BY Total DESC;"
+        }
         "Fonts" => "Fuentes",
         "Scene motion" => "Movimiento de las escenas",
         "Typing paws & notes" => "Huellas y notas al escribir",

@@ -27,6 +27,7 @@ use super::store;
 use super::view::{DatabaseView, Link, RunScript, SaveScript, Trouble};
 use crate::features::workspaces::{SavedDatabase, SavedQuery, SavedServer};
 use crate::shared::banner::{BannerConfig, intro::Intro};
+use crate::shared::sql_colors;
 
 /// A temporary folder, removed when dropped.
 pub(super) struct Temp(PathBuf);
@@ -186,6 +187,21 @@ pub(super) fn set(rows: &[&str]) -> ResultSet {
         set.push(vec![Some((*row).into())]);
     }
     set
+}
+
+/// The color of `word`, in `text`, when the editor was last drawn.
+pub(super) fn painted(cx: &mut VisualTestContext, text: &str, word: &str) -> Option<u32> {
+    sql_colors::take_painted();
+    cx.update(|window, cx| {
+        window.refresh();
+        window.draw(cx).clear(cx);
+    });
+    let at = text.find(word).unwrap();
+    let runs = sql_colors::take_painted();
+    let (_, style) = runs.into_iter().find(|(range, _)| range.contains(&at))?;
+    let color = style.color?.to_rgb();
+    let byte = |channel: f32| (channel * 255.).round() as u32;
+    Some(byte(color.r) << 16 | byte(color.g) << 8 | byte(color.b))
 }
 
 /// A screen for the workspace's tests, its connections in `dir`. Connecting
@@ -1107,4 +1123,77 @@ fn a_cell_draws_one_short_line_of_any_value() {
     let long = preview(&"ñ".repeat(100_000));
     assert_eq!(long.chars().count(), 301);
     assert!(long.ends_with('…'));
+}
+
+#[gpui::test]
+fn the_chosen_colors_reach_a_script_already_open(cx: &mut TestAppContext) {
+    use gentle_core::sql::colors::{Set, SqlColors};
+    use gentle_core::sql::highlight::Part;
+    use gpui_kit::component::ActiveTheme as _;
+
+    let temp = Temp::new();
+    let (view, cx) = open(cx, &temp);
+    let _server = Server::connect(&view, cx, false);
+    cx.update(|_, cx| sql_colors::read_from(None, cx));
+    let text = "DECLARE @a int = ISNULL([b], 1)";
+    view.update_in(cx, |view, window, cx| {
+        let editor = view.query().script.editor.clone();
+        editor.update(cx, |editor, cx| editor.replace_all(text, window, cx));
+    });
+    let light = crate::shared::themes::palette(|p| p.light);
+    let kit = cx.update(|_, cx| cx.theme().highlight_theme.clone());
+    // The kit's own for a keyword, on a word its grammar missed.
+    let before = painted(cx, text, "DECLARE").unwrap();
+    assert!([0x0433ff, 0x87b1f6].contains(&before), "{before:06x}");
+
+    let colors = SqlColors::default().choose(Set::HighContrast);
+    cx.update(|_, cx| sql_colors::choose(colors, cx));
+    for (word, part) in [
+        ("DECLARE", Part::Keyword),
+        ("@a", Part::Name),
+        ("ISNULL", Part::Function),
+        ("[b]", Part::Name),
+        ("1", Part::Number),
+    ] {
+        assert_eq!(painted(cx, text, word), colors.color(part, light), "{word}");
+    }
+
+    let colors = colors.pick(Part::Keyword, light, 0x123456);
+    cx.update(|_, cx| sql_colors::choose(colors, cx));
+    assert_eq!(painted(cx, text, "DECLARE"), Some(0x123456));
+
+    // And typing goes on with them.
+    view.update_in(cx, |view, window, cx| {
+        let editor = view.query().script.editor.clone();
+        editor.update(cx, |editor, cx| editor.replace_all("EXEC p", window, cx));
+    });
+    assert_eq!(painted(cx, "EXEC p", "EXEC"), Some(0x123456));
+
+    // Everything else paints with the kit's, which didn't change.
+    cx.update(|_, cx| assert!(std::sync::Arc::ptr_eq(&kit, &cx.theme().highlight_theme)));
+}
+
+/// An editor of another screen: the files', say.
+#[gpui::test]
+fn the_sql_of_other_screens_does_not_follow_the_chosen_colors(cx: &mut TestAppContext) {
+    use gpui_kit::component::input::{Editor, EditorState};
+    use gpui_kit::{Context, IntoElement, ParentElement as _, Render, Styled as _, div};
+
+    struct Other(Entity<EditorState>);
+    impl Render for Other {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().size_full().child(Editor::new(&self.0).size_full())
+        }
+    }
+    cx.update(gpui_kit::init);
+    let (_, cx) = cx.add_window_view(|window, cx| {
+        let editor = cx.new(|cx| {
+            EditorState::new(window, cx)
+                .language("sql")
+                .default_value("SELECT 1")
+        });
+        let other = cx.new(|_| Other(editor));
+        gpui_kit::base::Root::new(other, window, cx)
+    });
+    assert_eq!(painted(cx, "SELECT 1", "SELECT"), None);
 }

@@ -2,7 +2,7 @@
 
 /// The words a script is made of, some with the ones they go with.
 #[rustfmt::skip]
-pub(super) const WORDS: &[&str] = &[
+pub(in crate::sql) const WORDS: &[&str] = &[
     "SELECT", "FROM", "WHERE", "AND", "OR", "NOT", "IN", "IS NULL", "IS NOT NULL", "LIKE",
     "BETWEEN", "EXISTS", "AS", "ON", "JOIN", "INNER JOIN", "LEFT JOIN", "RIGHT JOIN", "FULL JOIN",
     "CROSS JOIN", "CROSS APPLY", "OUTER APPLY", "GROUP BY", "HAVING", "ORDER BY", "ASC", "DESC",
@@ -24,7 +24,7 @@ pub(super) const WORDS: &[&str] = &[
 ];
 
 /// The server's common functions and their arguments.
-pub(super) const FUNCTIONS: &[(&str, &str)] = &[
+pub(in crate::sql) const FUNCTIONS: &[(&str, &str)] = &[
     ("ABS", "number"),
     ("AVG", "expression"),
     ("CAST", "expression AS type"),

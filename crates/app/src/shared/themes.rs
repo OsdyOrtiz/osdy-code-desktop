@@ -1211,6 +1211,7 @@ pub fn init(cx: &mut App) {
         fonts: chosen,
     });
     ui::apply_theme(cx);
+    super::sql_colors::init(cx);
     backdrop::init(cx);
 
     cx.spawn(async move |cx| {

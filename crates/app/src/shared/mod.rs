@@ -13,6 +13,7 @@ pub mod kisses;
 pub mod overlay;
 pub mod pane;
 pub(crate) mod paw_morph;
+pub mod sql_colors;
 pub mod surge;
 pub mod themes;
 pub mod ui;

@@ -8,7 +8,7 @@ mod offers;
 mod place;
 #[cfg(test)]
 mod tests;
-mod words;
+pub(super) mod words;
 
 use super::batches::split;
 use super::schema::Schema;
