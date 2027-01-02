@@ -5,9 +5,9 @@ use std::collections::BTreeSet;
 use std::rc::Rc;
 
 use gentle_core::attachments::human_size;
-use gentle_core::sql::anonymize::Rule;
 use gentle_core::sql::anonymize::run::{Review, Run};
 use gentle_core::sql::anonymize::script::{Decision, Phase, Problem, Trouble};
+use gentle_core::sql::anonymize::{ColumnId, Kind, Rule};
 use gentle_core::sql::catalog::use_database;
 use gentle_core::sql::dump::structure::{Effect, NotCopied};
 use gpui_kit::assets::IconName;
@@ -19,6 +19,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use super::super::results::preview;
+use super::choices::finding;
 use super::columns::left_out;
 use super::parts::{self, button, counted, grouped, heading, line, title, two};
 use super::work::Engine;
@@ -55,10 +56,11 @@ pub(super) struct Reviewed {
 }
 
 /// Whether deciding its columns again is what solves it.
-fn is_leak(trouble: Trouble) -> bool {
+pub(super) fn is_leak(trouble: Trouble) -> bool {
     matches!(
         trouble,
-        Trouble::RealValue
+        Trouble::Personal
+            | Trouble::RealValue
             | Trouble::EmailInside
             | Trouble::NameInside
             | Trouble::NumberInside
@@ -69,10 +71,11 @@ fn is_leak(trouble: Trouble) -> bool {
 /// What leaks goes first.
 fn rank(trouble: Trouble) -> u8 {
     match trouble {
-        trouble if is_leak(trouble) => 0,
-        Trouble::InCode => 1,
-        Trouble::Broken => 2,
-        _ => 3,
+        Trouble::Personal => 0,
+        trouble if is_leak(trouble) => 1,
+        Trouble::InCode => 2,
+        Trouble::Broken => 3,
+        _ => 4,
     }
 }
 
@@ -174,6 +177,13 @@ impl Reviewed {
     }
 }
 
+fn seems(run: &Run, id: ColumnId) -> &'static str {
+    t(match finding(run, id).kind {
+        Kind::Nothing => "It can't be told",
+        kind => kind.label(),
+    })
+}
+
 /// As tall as its rows, up to some of them.
 fn short(rows: usize) -> Rems {
     rems(ROW * rows.min(SEEN) as f32 / 16.)
@@ -190,7 +200,7 @@ impl Anonymizer {
         let wide = v_flex()
             .gap_5()
             .child(self.render_plan(reviewed, new))
-            .children(self.render_found(reviewed, cx))
+            .children(self.render_found(reviewed, run, cx))
             .child(self.render_script(reviewed, cx));
         let [changed, stays] = reviewed.counts;
         let columns = v_flex()
@@ -202,6 +212,7 @@ impl Anonymizer {
         let side = v_flex()
             .gap_5()
             .child(columns)
+            .children(self.render_keep(cx))
             .children(self.render_space(reviewed))
             .child(self.render_coverage(reviewed))
             .child(self.render_not_copied(reviewed, run.not_copied(), cx))
@@ -294,7 +305,7 @@ impl Anonymizer {
     }
 
     /// What was found, by kind, each to be marked as read.
-    fn render_found(&self, reviewed: &Reviewed, cx: &mut Context<Self>) -> Option<Div> {
+    fn render_found(&self, reviewed: &Reviewed, run: &Run, cx: &mut Context<Self>) -> Option<Div> {
         if reviewed.groups.is_empty() {
             return None;
         }
@@ -302,9 +313,14 @@ impl Anonymizer {
             let seen = reviewed.seen.contains(&at);
             let leak = is_leak(group.trouble) || group.trouble == Trouble::InCode;
             let tone = if leak { ui::warning() } else { ui::muted() };
+            // How many times, or what it seems to have.
+            let side = |problem: &Problem, times: u64| match problem.columns[..] {
+                [id] if problem.trouble == Trouble::Personal => seems(run, id).to_owned(),
+                _ => grouped(times),
+            };
             let rows: Rc<Vec<(SharedString, String)>> = Rc::new(
                 (group.found.iter())
-                    .map(|(problem, times)| (problem.place.clone().into(), grouped(*times)))
+                    .map(|(problem, times)| (problem.place.clone().into(), side(problem, *times)))
                     .collect(),
             );
             let count = rows.len();

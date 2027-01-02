@@ -4,7 +4,8 @@
 //! of its own, `records` writes what has to be known if the app dies, and here
 //! is what goes between both and the person.
 //!
-//! Its five steps are `source`, `columns` (whose decisions are `choices`),
+//! Its five steps are `source`, `columns` (whose decisions are `choices`, and
+//! the ones of another time `kept`),
 //! `review`, `progress` and `done`; `remains` is what a cut run left, now or
 //! another day, and the questions before leaving it.
 //!
@@ -31,6 +32,7 @@ use crate::shared::ui;
 mod choices;
 mod columns;
 mod done;
+mod kept;
 mod parts;
 mod progress;
 #[cfg(test)]
@@ -403,13 +405,16 @@ impl Anonymizer {
                         let stops = stops.filter(|(problem, _)| problem.trouble.stops());
                         columns.ask_again(run, &stops.collect::<Vec<_>>());
                     }
-                    None => self.columns = Some(Columns::new(run, cx)),
+                    None => self.columns = Some(Columns::new(run, self.read_kept(), cx)),
                 }
                 false
             }
             Wait::Review(review) => {
                 self.place = Place::Review;
                 if let Some(run) = self.engine.as_ref().and_then(Engine::run) {
+                    if let Some(columns) = &mut self.columns {
+                        columns.choices.looked_for(run, &review.found);
+                    }
                     self.review = Some(Reviewed::new(run, review));
                 }
                 false
@@ -734,6 +739,10 @@ impl Anonymizer {
             && self.quiet.is_none()
     }
 
+    fn shows_columns(&self) -> bool {
+        self.place == Place::Columns && self.left.is_none() && self.over.is_none()
+    }
+
     fn is_narrow(&self) -> bool {
         self.width < 860.
     }
@@ -788,6 +797,7 @@ impl Render for Anonymizer {
         v_flex()
             .debug_selector(|| "database-anonymize-page".into())
             .track_focus(&self.focus)
+            .on_key_down(cx.listener(Self::columns_key))
             .size_full()
             .min_h_0()
             .text_color(ui::fg())

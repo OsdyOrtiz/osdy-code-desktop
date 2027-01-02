@@ -172,6 +172,9 @@ pub enum Trouble {
     Repeated,
     /// A check that the invented values don't pass.
     Broken,
+    /// It looks like someone's, or the app couldn't tell, and it stays as it is.
+    /// Nothing was looked for: it is what was decided.
+    Personal,
     RealValue,
     EmailInside,
     NameInside,
@@ -211,6 +214,7 @@ impl Trouble {
         !matches!(
             self,
             Self::Broken
+                | Self::Personal
                 | Self::RealValue
                 | Self::EmailInside
                 | Self::NameInside
@@ -230,6 +234,9 @@ impl Trouble {
             Self::DoesNotFit => "Some new values don't fit in it, or it can't hold their letters.",
             Self::Repeated => "Some values would be repeated, and it doesn't allow it.",
             Self::Broken => "The invented values don't pass it: it is created without checking.",
+            Self::Personal => {
+                "It looks personal, or the app can't tell, and it keeps its real data."
+            }
             Self::RealValue => "It has real values of another column that is changed.",
             Self::EmailInside => "It has emails inside.",
             Self::NameInside => "It has known names inside.",
@@ -744,14 +751,29 @@ impl<'a> Script<'a> {
         batches
     }
 
+    /// The columns that weren't proposed to stay and do, each with its rows:
+    /// they are for a person to mark, as what is found.
+    pub fn personal(&self) -> Vec<(Problem, u64)> {
+        let stay = self.tables.iter().flat_map(|table| {
+            let stay = table.ways.iter().filter(|way| {
+                let found = &self.source.findings[way.id.table][way.id.column];
+                !way.changed() && !way.of.is_servers() && found.may_be_personal()
+            });
+            stay.map(|way| (table.problem(Trouble::Personal, way), table.rows))
+        });
+        stay.collect()
+    }
+
     /// `answers`: what each batch of [`prepare`](Self::prepare) gave, in order.
-    /// `accepted`: what was found and the person lets be.
+    /// `accepted`: what was found, and what is [`personal`](Self::personal),
+    /// that the person lets be.
     pub fn accept(
         &self,
         answers: &[ResultSet],
         accepted: &[Problem],
     ) -> Result<Ready<'_, 'a>, Refusal> {
         let mut found = answered(&self.prepare(), answers)?;
+        found.extend(self.personal().into_iter().map(|(problem, _)| problem));
         let refused = |problem: &&Problem| problem.trouble.stops() || !accepted.contains(problem);
         if let Some(problem) = found.iter().find(refused) {
             return Err(Refusal::Found(problem.clone()));

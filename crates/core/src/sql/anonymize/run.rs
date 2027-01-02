@@ -499,6 +499,20 @@ impl Run {
         &self.backups
     }
 
+    /// The server's own name, and the database it is about: for a backup, the
+    /// one inside it.
+    pub fn about(&self) -> Option<(&str, &str)> {
+        Some((&self.server.name, self.source_database()?))
+    }
+
+    fn source_database(&self) -> Option<&str> {
+        match (&self.from, &self.backup) {
+            (From::Live(name), _) => Some(name),
+            (_, Some(backup)) => Some(&backup.database),
+            _ => None,
+        }
+    }
+
     /// The tables, with at most three values of each column: they are real, and
     /// only for the screen.
     pub fn tables(&self) -> &[Table] {
@@ -1137,6 +1151,8 @@ impl Run {
                 for (batch, rows) in batches.iter().zip(&answers) {
                     found.extend(batch.problems(rows)?);
                 }
+                let personal = self.with_script(|script| Ok(script.personal()));
+                found.extend(personal.ok()?);
                 let stops = found.iter().any(|(problem, _)| problem.trouble.stops());
                 self.found = found;
                 self.prepared = answers;
@@ -1236,11 +1252,7 @@ impl Run {
     /// Of the temporary ones: what they come from, what they are and what
     /// nobody else has.
     fn temporary_name(&self, what: &str) -> String {
-        let source = match (&self.from, &self.backup) {
-            (From::Live(name), _) => name,
-            (_, Some(backup)) => &backup.database,
-            _ => "",
-        };
+        let source = self.source_database().unwrap_or_default();
         // A name has 128 characters, of UTF-16.
         let mut room = 128 - what.len() - self.suffix.len() - 2;
         let fits = |c: &char| {

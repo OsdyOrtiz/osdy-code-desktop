@@ -595,12 +595,19 @@ fn answers(batches: &[Batch], found: &[(Trouble, &str)]) -> Vec<ResultSet> {
     batches.collect()
 }
 
+/// What is marked of a source where nothing is found.
+fn personal(script: &Script) -> Vec<Problem> {
+    let personal = script.personal().into_iter();
+    personal.map(|(problem, _)| problem).collect()
+}
+
 /// All that makes and checks the new database, with the create first. `found`
 /// is accepted.
 fn copied(script: &Script, found: &[(Trouble, &str)]) -> Vec<Batch> {
     let before = script.prepare();
     let answers = answers(&before, found);
-    let accepted = answered(&before, &answers).unwrap();
+    let mut accepted = answered(&before, &answers).unwrap();
+    accepted.extend(personal(script));
     let ready = script.accept(&answers, &accepted).unwrap();
     let mut all = vec![ready.create(script.source.structure).unwrap()];
     all.extend(ready.copy(&made("NEW", 32_002)).unwrap().batches);
@@ -848,7 +855,8 @@ fn nothing_is_made_until_all_was_answered_and_accepted() {
     let batches = script.prepare();
     let found = (Trouble::NameInside, "[dbo].[notas].[Texto]");
     let good = answers(&batches, &[found]);
-    let accepted = answered(&batches, &good).unwrap();
+    let mut accepted = answered(&batches, &good).unwrap();
+    accepted.extend(personal(&script));
     assert!(script.accept(&good, &accepted).is_ok());
     assert_eq!(
         script.accept(&good, &[]).unwrap_err(),
@@ -875,11 +883,49 @@ fn nothing_is_made_until_all_was_answered_and_accepted() {
 }
 
 #[test]
+fn what_looks_personal_and_stays_has_to_be_marked_each_one() {
+    let mut case = Case::new();
+    // One that was proposed to change, with the one that follows it.
+    let keep = || Some(Decision::Rule(Rule::Keep));
+    case.decide("clientes", "RTN", keep());
+    // One that was proposed to stay.
+    let key = case.decide("clientes", "Id", keep());
+    case.findings[key.table][key.column].group = Group::Stays;
+    let script = case.script().unwrap();
+    let told = script.personal();
+    let places: Vec<_> = told.iter().map(|(one, _)| &*one.place).collect();
+    for place in [
+        "[dbo].[clientes].[RTN]",
+        "[dbo].[contratos].[ClienteRTN]",
+        "[dbo].[notas].[Origen]",
+        "[dbo].[notas].[Texto]",
+    ] {
+        assert!(places.contains(&place), "{place}: {places:?}");
+    }
+    // Neither what changes, nor what was proposed to stay.
+    for place in ["[dbo].[clientes].[Nombre]", "[dbo].[clientes].[Id]"] {
+        assert!(!places.contains(&place), "{place}");
+    }
+    for (one, _) in &told {
+        assert_eq!((one.trouble, one.columns.len()), (Trouble::Personal, 1));
+    }
+    let good = answers(&script.prepare(), &[]);
+    let all = personal(&script);
+    assert!(script.accept(&good, &all).is_ok());
+    for at in 0..all.len() {
+        let mut marked = all.clone();
+        let missing = marked.remove(at);
+        let refused = script.accept(&good, &marked).unwrap_err();
+        assert_eq!(refused, Refusal::Found(missing));
+    }
+}
+
+#[test]
 fn a_source_that_changed_is_not_copied() {
     let case = Case::new();
     let script = case.script().unwrap();
     let good = answers(&script.prepare(), &[]);
-    let ready = script.accept(&good, &[]).unwrap();
+    let ready = script.accept(&good, &personal(&script)).unwrap();
     let mut again = structure();
     assert!(ready.create(&again).is_ok());
     again.tables[0].columns[0].name.push('2');
@@ -895,7 +941,7 @@ fn it_is_opened_only_checked_and_without_the_real_data() {
     let script = case.script().unwrap();
     let ready = || {
         let good = answers(&script.prepare(), &[]);
-        script.accept(&good, &[]).unwrap()
+        script.accept(&good, &personal(&script)).unwrap()
     };
     let ready = ready();
     let copy = || ready.copy(&made("NEW", 32_002)).unwrap();

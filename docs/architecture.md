@@ -291,7 +291,7 @@ database/
 ├── properties.rs, activity.rs         # two more: a database's page, and the server's sessions; cutting one is in activity/cut.rs
 ├── library.rs                         # history and favorites
 ├── memory_project.rs                  # the connection form's choice of a project whose memory the assistant reads
-├── anonymize/                         # a copy without its personal data: a page of its own, its five steps, the records of what it makes
+├── anonymize/                         # a copy without its personal data: a page of its own, its five steps, the records of what it makes and what was decided another time
 ├── agent/                             # the assistant: desk (answers), memory (its notes), shares, mailbox, gentle-database.ts
 └── forms/                             # a dialog each; runner.rs is what those that run a script share
 ```

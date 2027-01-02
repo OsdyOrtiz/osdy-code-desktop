@@ -1280,3 +1280,132 @@ fn an_example_has_the_form_of_its_rule() {
     assert_eq!(show(Rule::Empty, text(40), "Tela"), "NULL");
     assert_eq!(show(Rule::Empty, text(40), " "), "same");
 }
+
+mod saved {
+    use super::*;
+    use crate::sql::anonymize::saved::{Fit, Saved};
+    use crate::sql::anonymize::script::Decision;
+
+    const WHOLE: &str = r#"{"day":"2027-01-01","tables":[{"schema":"dbo","name":"Clientes","columns":[{"name":"Id","type":"int","way":"keep"},{"name":"Nombre","type":"nvarchar(120)","way":"name"},{"name":"Notas","type":"nvarchar(400)","way":"fixed","text":"Reservado"},{"name":"Ciudad","type":"nvarchar(60)","way":"fixed"},{"name":"Codigo","type":"nvarchar(60)"}]},{"schema":"dbo","name":"Facturas","columns":[{"name":"ClienteId","type":"int","way":"keep"}]}]}"#;
+
+    fn tables() -> Vec<Table> {
+        let clients = vec![
+            column("Id", INT, &["1"; 40]),
+            column("Nombre", text(120), &many(PEOPLE, 40)),
+            column("Notas", text(400), &many(PEOPLE, 40)),
+            column("Ciudad", text(60), &["Tela"; 40]),
+            column("Codigo", text(60), &["A"; 40]),
+            column("Version", DataType::RowVersion, &[]),
+        ];
+        let bills = vec![column("ClienteId", INT, &["1"; 40])];
+        vec![table("Clientes", clients), table("Facturas", bills)]
+    }
+
+    fn types() -> Vec<Vec<String>> {
+        let clients = [
+            "int",
+            "nvarchar(120)",
+            "nvarchar(400)",
+            "nvarchar(60)",
+            "nvarchar(60)",
+            "timestamp",
+        ];
+        let owned = |types: &[&str]| types.iter().map(|one| one.to_string()).collect();
+        vec![owned(&clients), owned(&["int"])]
+    }
+
+    fn findings(tables: &[Table]) -> Vec<Vec<Finding>> {
+        let id = |table| ColumnId { table, column: 0 };
+        classify(tables, &[ForeignKey(vec![(id(1), id(0))])], YEAR)
+    }
+
+    fn at(column: usize) -> ColumnId {
+        ColumnId { table: 0, column }
+    }
+
+    fn write(tables: &[Table]) -> String {
+        let fixed = Decision::Fixed("Reservado".into());
+        let (keep, name) = (Decision::Rule(Rule::Keep), Decision::Rule(Rule::Name));
+        let decided = [Some(&keep), Some(&name), Some(&fixed), Some(&fixed), None];
+        let saved = Saved::new(
+            "2027-01-01".into(),
+            tables,
+            &types(),
+            &findings(tables),
+            |id| decided[id.column],
+            |id| id == at(2),
+        );
+        serde_json::to_string(&saved).unwrap()
+    }
+
+    fn fit(tables: &[Table], types: &[Vec<String>]) -> Fit {
+        let saved: Saved = serde_json::from_str(WHOLE).unwrap();
+        assert_eq!(saved.day, "2027-01-01");
+        saved.fit(tables, types, &findings(tables))
+    }
+
+    #[test]
+    fn it_has_names_types_and_ways_and_only_the_texts_that_passed() {
+        let written = write(&tables());
+        // To the letter: no value, and the text of `Ciudad` isn't there.
+        assert_eq!(written, WHOLE);
+        for value in PEOPLE.iter().chain(&["Tela"]) {
+            assert!(!written.contains(value), "{value}");
+        }
+    }
+
+    #[test]
+    fn the_same_columns_come_back_as_they_were_decided() {
+        let (tables, rule) = (tables(), |rule| Some(Decision::Rule(rule)));
+        let same = Fit {
+            ways: vec![
+                (at(0), rule(Rule::Keep)),
+                (at(1), rule(Rule::Name)),
+                (at(2), Some(Decision::Fixed("Reservado".into()))),
+                // Its text has to be written again.
+                (at(3), None),
+            ],
+            ..Fit::default()
+        };
+        assert_eq!(fit(&tables, &types()), same);
+        // Nobody sees a fixed text in a log.
+        assert!(!format!("{same:?}").contains("Reservado"));
+    }
+
+    #[test]
+    fn what_is_new_changed_or_gone_is_told_apart_and_not_decided() {
+        let (mut tables, mut types) = (tables(), types());
+        // `Nombre` has another type, `Notas` can't take a fixed text any more,
+        // `Ciudad` is gone and there is one more; the one that follows is too.
+        types[0][1] = "nvarchar(200)".into();
+        tables[0].unique = vec![vec![2]];
+        tables[0].columns.remove(3);
+        types[0].remove(3);
+        tables[0].columns.push(column("Correo", text(120), &[]));
+        types[0].push("nvarchar(120)".into());
+        tables[0].columns.push(Column {
+            computed: true,
+            ..column("Calculada", INT, &[])
+        });
+        types[0].push("int".into());
+        let found = fit(&tables, &types);
+        assert_eq!(found.ways, [(at(0), Some(Decision::Rule(Rule::Keep)))]);
+        assert_eq!(found.changed, [at(1), at(2)]);
+        assert_eq!((found.new, found.gone), (vec![at(5)], 1));
+    }
+
+    #[test]
+    fn another_schema_with_its_name_is_another_table() {
+        let mut tables = tables();
+        tables[0].schema = "viejo".into();
+        let found = fit(&tables, &types());
+        assert_eq!((found.ways.len(), found.new.len(), found.gone), (0, 5, 5));
+    }
+
+    #[test]
+    fn what_cannot_be_read_is_an_error() {
+        for bad in ["", "{}", "[]", &WHOLE.replace("\"keep\"", "\"otra\"")] {
+            assert!(serde_json::from_str::<Saved>(bad).is_err(), "{bad}");
+        }
+    }
+}

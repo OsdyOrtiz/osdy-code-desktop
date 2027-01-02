@@ -4,15 +4,24 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use gentle_core::sql::anonymize::run::Run;
+use gentle_core::sql::anonymize::saved::{Fit, Saved};
 use gentle_core::sql::anonymize::script::{Decision, Problem, Trouble};
 use gentle_core::sql::anonymize::{ColumnId, DataType, Finding, Group, Kind, Reason, Rule, alike};
 
-/// The lists of columns.
+use super::review::is_leak;
+use crate::shared::i18n::t;
+
+const KEEP: Decision = Decision::Rule(Rule::Keep);
+
+/// What the list shows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Tab {
+    All,
     Undecided,
     Change,
     Stay,
+    /// The ones a saved configuration didn't have as they are now.
+    New,
     /// What isn't copied, which isn't of columns.
     Left,
 }
@@ -33,9 +42,9 @@ pub(super) struct Choices {
     pub(super) followers: BTreeMap<ColumnId, Vec<ColumnId>>,
     /// What was found in the ones that are asked again.
     pub(super) troubles: BTreeMap<ColumnId, Vec<(Trouble, u64)>>,
-    /// The person confirmed the ones that change, and the ones that stay.
-    pub(super) changes_confirmed: bool,
-    pub(super) stays_confirmed: bool,
+    /// The fixed texts that were looked for among the real values, with all
+    /// that is decided now.
+    passed: BTreeSet<ColumnId>,
 }
 
 /// What the server writes by itself.
@@ -61,18 +70,37 @@ fn room(run: &Run, id: ColumnId) -> Option<usize> {
     }
 }
 
-/// What a person would likely choose where nothing is proposed.
+/// What a person would likely choose to change it; `None` when it can't be.
 pub(super) fn suggested(finding: &Finding) -> Option<Rule> {
     let wanted = match finding.kind {
         Kind::FreeText | Kind::Json | Kind::Xml | Kind::Binary | Kind::Opaque => Rule::Empty,
         Kind::Sensitive => Rule::Number,
         Kind::Username => Rule::Name,
         Kind::FileName => Rule::Fixed,
-        Kind::Nothing => return None,
+        // A code that is emptied says nothing to an application.
+        Kind::Nothing => match finding.rules.contains(&Rule::Number) {
+            true => Rule::Number,
+            false => Rule::Date,
+        },
         kind => kind.rule()?,
     };
-    let rules = [wanted, Rule::Empty].into_iter();
-    rules.into_iter().find(|rule| finding.rules.contains(rule))
+    let mut rules = [wanted, Rule::Empty, Rule::Number, Rule::Date].into_iter();
+    rules.find(|rule| finding.rules.contains(rule))
+}
+
+/// What a person chose by its name: a fixed text begins with one.
+pub(super) fn chosen(rule: Rule) -> Decision {
+    match rule {
+        Rule::Fixed => Decision::Fixed(t("Reserved").into()),
+        rule => Decision::Rule(rule),
+    }
+}
+
+pub(super) fn can_change(run: &Run, id: ColumnId) -> bool {
+    finding(run, id)
+        .rules
+        .iter()
+        .any(|rule| *rule != Rule::Keep)
 }
 
 /// Whether the app isn't sure of what it is, more than of what to do with it.
@@ -100,15 +128,13 @@ impl Choices {
             asked: Vec::new(),
             followers: BTreeMap::new(),
             troubles: BTreeMap::new(),
-            changes_confirmed: false,
-            stays_confirmed: false,
+            passed: BTreeSet::new(),
         };
         choices.ask(run);
         choices
     }
 
-    /// Other tables may be copied now. Whether there is something more to
-    /// decide: then nothing is confirmed any more.
+    /// Other tables may be copied now.
     pub(super) fn ask(&mut self, run: &Run) {
         let copied = run.copied();
         let (mut asked, mut followers) = (BTreeSet::new(), BTreeMap::<_, Vec<_>>::new());
@@ -128,12 +154,8 @@ impl Choices {
                 }
             }
         }
-        let asked: Vec<_> = asked.into_iter().collect();
-        if asked.iter().any(|id| !self.asked.contains(id)) {
-            self.changes_confirmed = false;
-            self.stays_confirmed = false;
-        }
-        (self.asked, self.followers) = (asked, followers);
+        (self.asked, self.followers) = (asked.into_iter().collect(), followers);
+        self.passed.clear();
     }
 
     /// `None` also for one that says too little: a fixed text without it.
@@ -153,11 +175,49 @@ impl Choices {
 
     /// Of the ones that are asked.
     pub(super) fn in_tab(&self, run: &Run, tab: Tab, id: ColumnId) -> bool {
-        let decision = self.of(run, id);
-        tab == match decision {
+        tab == match self.changes(run, id) {
+            _ if tab == Tab::All => tab,
             None => Tab::Undecided,
-            Some(Decision::Rule(Rule::Keep)) => Tab::Stay,
-            Some(_) => Tab::Change,
+            Some(false) => Tab::Stay,
+            Some(true) => Tab::Change,
+        }
+    }
+
+    /// Whether it changes; `None` if nobody decided.
+    fn changes(&self, run: &Run, id: ColumnId) -> Option<bool> {
+        self.of(run, id).map(|decision| *decision != KEEP)
+    }
+
+    /// The same of several, without the ones that can't change; `None` too when
+    /// some do and some don't.
+    pub(super) fn all_change(&self, run: &Run, ids: &[ColumnId]) -> Option<bool> {
+        let can = ids.iter().filter(|id| can_change(run, **id));
+        let mut each = can.map(|id| self.changes(run, *id));
+        let first = each.next().unwrap_or(Some(false))?;
+        each.all(|one| one == Some(first)).then_some(first)
+    }
+
+    /// The ones that stay as they are though they may be personal, with the
+    /// ones that go with them.
+    pub(super) fn personal(&self, run: &Run) -> usize {
+        let stay = self.asked.iter().filter(|id| {
+            finding(run, **id).may_be_personal() && self.changes(run, **id) == Some(false)
+        });
+        stay.map(|id| 1 + self.followers.get(id).map_or(0, Vec::len))
+            .sum()
+    }
+
+    /// All of them change, each as it did or as it is suggested; or none does.
+    pub(super) fn check(&mut self, run: &Run, ids: &[ColumnId], on: bool) {
+        for id in ids {
+            let rule = match on {
+                true if self.changes(run, *id) == Some(true) => continue,
+                true => suggested(finding(run, *id)),
+                false => Some(Rule::Keep),
+            };
+            if let Some(rule) = rule {
+                self.decide(run, &[*id], &chosen(rule));
+            }
         }
     }
 
@@ -165,10 +225,10 @@ impl Choices {
     pub(super) fn counts(&self, run: &Run) -> [usize; 3] {
         let mut counts = [0; 3];
         for id in &self.asked {
-            let at = match self.of(run, *id) {
+            let at = match self.changes(run, *id) {
                 None => 0,
-                Some(Decision::Rule(Rule::Keep)) => 2,
-                Some(_) => 1,
+                Some(true) => 1,
+                Some(false) => 2,
             };
             counts[at] += 1;
         }
@@ -177,14 +237,13 @@ impl Choices {
 
     /// Whether nothing is missing to go on.
     pub(super) fn is_whole(&self, run: &Run) -> bool {
-        let [undecided, changed, stays] = self.counts(run);
-        undecided == 0
-            && (changed == 0 || self.changes_confirmed)
-            && (stays == 0 || self.stays_confirmed)
+        self.asked.iter().all(|id| self.of(run, *id).is_some())
     }
 
     /// The ones of `columns` that can take it do.
     pub(super) fn decide(&mut self, run: &Run, columns: &[ColumnId], decision: &Decision) {
+        // Other values are looked for with other decisions.
+        self.passed.clear();
         for id in columns {
             let found = finding(run, *id);
             let rule = match decision {
@@ -234,6 +293,7 @@ impl Choices {
 
     /// Nobody decided the columns of these any more.
     pub(super) fn ask_again(&mut self, run: &Run, found: &[(Problem, u64)]) {
+        self.passed.clear();
         for (problem, times) in found {
             for id in &problem.columns {
                 let id = leader(run, *id);
@@ -242,6 +302,52 @@ impl Choices {
                 if !told.contains(&(problem.trouble, *times)) {
                     told.push((problem.trouble, *times));
                 }
+            }
+        }
+    }
+
+    /// The run looked for the fixed texts, and this is all that it found.
+    pub(super) fn looked_for(&mut self, run: &Run, found: &[(Problem, u64)]) {
+        let has_value = |id: &ColumnId| {
+            let mut found = found.iter();
+            found.any(|(one, _)| is_leak(one.trouble) && one.columns.contains(id))
+        };
+        let asked = self.asked.iter().copied();
+        let passed = asked.filter(|id| self.has_text(run, *id) && !has_value(id));
+        self.passed = passed.collect();
+    }
+
+    fn has_text(&self, run: &Run, id: ColumnId) -> bool {
+        matches!(self.of(run, id), Some(Decision::Fixed(_)))
+    }
+
+    /// The fixed texts that aren't saved yet.
+    pub(super) fn unchecked_texts(&self, run: &Run) -> usize {
+        let asked = self.asked.iter();
+        asked
+            .filter(|id| self.has_text(run, **id) && !self.passed.contains(id))
+            .count()
+    }
+
+    /// To be written on this computer, without its day.
+    pub(super) fn to_save(&self, run: &Run) -> Saved {
+        Saved::new(
+            String::new(),
+            run.tables(),
+            &run.types(),
+            run.findings(),
+            |id| self.of(run, id),
+            |id| self.passed.contains(&id),
+        )
+    }
+
+    /// What was saved, over what is proposed today.
+    pub(super) fn take(&mut self, run: &Run, fit: &Fit) {
+        *self = Self::new(run);
+        for (id, way) in &fit.ways {
+            match way {
+                Some(way) => self.decide(run, &[*id], way),
+                None => self.chosen[id.table][id.column] = None,
             }
         }
     }

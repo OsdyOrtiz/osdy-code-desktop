@@ -8,12 +8,15 @@
 
 use std::fmt;
 
+use serde::{Deserialize, Serialize};
+
 mod classify;
 mod example;
 mod left_out;
 mod names;
 pub mod rules;
 pub mod run;
+pub mod saved;
 pub mod script;
 mod shapes;
 #[cfg(test)]
@@ -227,8 +230,9 @@ impl Kind {
     }
 }
 
-/// What is done with a column.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+/// What is done with a column. Its names are written in [`saved`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Rule {
     /// A whole name: given name and surnames.
     Name,
@@ -369,6 +373,14 @@ pub struct Finding {
     pub rules: Vec<Rule>,
     /// The column it is decided with, tied by foreign keys.
     pub follows: Option<ColumnId>,
+}
+
+impl Finding {
+    /// Whether it looks like someone's or the app can't tell: if it stays as it
+    /// is, a person has to know.
+    pub fn may_be_personal(&self) -> bool {
+        self.group != Group::Stays
+    }
 }
 
 /// The rules a column's type and constraints allow. `unique`: on its own, not

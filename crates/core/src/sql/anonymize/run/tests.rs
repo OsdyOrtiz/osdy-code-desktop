@@ -1292,6 +1292,42 @@ fn it_begins_only_with_every_finding_marked() {
 }
 
 #[test]
+fn a_personal_column_that_stays_is_reviewed_and_reported() {
+    let (mut run, mut server) = (start(false), Server::new());
+    deciding(&mut run, &mut server);
+    assert_eq!(run.about(), Some(("SRV", "ventas")));
+    decide(&mut run);
+    let name = ColumnId {
+        table: 0,
+        column: 1,
+    };
+    run.decide(&[name], Some(&Decision::Rule(Rule::Keep)));
+    run.go_on().unwrap();
+    let waits = |step: &Step| matches!(step, Step::Wait(Wait::Review(_)));
+    let Step::Wait(Wait::Review(review)) =
+        drive(&mut run, &mut server, Vec::new(), Says::Clean, waits)
+    else {
+        panic!()
+    };
+    let personal = review.found.iter().find(|(one, _)| one.columns == [name]);
+    let (problem, rows) = personal.expect("it isn't told");
+    assert_eq!((problem.trouble, *rows), (Trouble::Personal, 40));
+    let others: Vec<_> = all(&review);
+    let others: Vec<_> = others.into_iter().filter(|one| one != problem).collect();
+    assert_eq!(
+        run.begin(&others),
+        Err(vec![Refusal::Found(problem.clone())])
+    );
+    assert!(server.of(NEW).is_none());
+    run.begin(&all(&review)).unwrap();
+    let end = drive(&mut run, &mut server, Vec::new(), Says::Clean, |_| false);
+    let Step::End(End::Done(report)) = end else {
+        panic!("{end:?}")
+    };
+    assert!(report.accepted.iter().any(|(one, _)| one == problem));
+}
+
+#[test]
 fn a_list_that_cannot_be_invented_goes_back_to_decide() {
     let (mut run, mut server) = (start(false), Server::new());
     server.says.insert("Invented values", Err(REFUSED));

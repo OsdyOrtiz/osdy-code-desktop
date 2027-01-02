@@ -177,6 +177,13 @@ pub(super) fn about_rule(decision: &Decision) -> Option<&'static str> {
 
 /// What was found, as a whole.
 pub(super) fn found(trouble: Trouble, count: usize) -> String {
+    if trouble == Trouble::Personal {
+        return self::count(
+            count,
+            "{count} column that looks personal, or that the app can't tell, stays with its real data.",
+            "{count} columns that look personal, or that the app can't tell, stay with their real data.",
+        );
+    }
     let text = t(trouble.text());
     let places = self::count(count, "{count} place", "{count} places");
     format!("{text} {places}.")

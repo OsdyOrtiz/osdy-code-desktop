@@ -1,6 +1,9 @@
 //! The second step: what is done with each column. Thousands of them go in a
 //! virtual list; what is decided is in [`Choices`]. The examples are real
 //! values, read from the run each time they are drawn.
+//!
+//! The check of a column is its decision: checked, it changes. A table's and
+//! the header's are of all of theirs that the list shows.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
@@ -21,7 +24,8 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use super::super::results::preview;
-use super::choices::{self, Choices, Offer, Tab, finding};
+use super::choices::{self, Choices, Offer, Tab, can_change, finding};
+use super::kept::{File, Kept};
 use super::parts::{self, button, grouped, line, title};
 use super::work::Engine;
 use super::{Anonymizer, words};
@@ -49,7 +53,11 @@ pub(super) struct Columns {
     /// The ones of the tab when it was opened: one that is decided stays in
     /// sight until then.
     listed: Vec<ColumnId>,
-    selected: BTreeSet<ColumnId>,
+    /// The row the keyboard is at.
+    cursor: Option<usize>,
+    /// The list's own: a click in it leaves the arrows there.
+    pub(super) focus: FocusHandle,
+    pub(super) kept: Kept,
     open: Option<ColumnId>,
     offer: Option<Offer>,
     rows: Rc<Vec<Row>>,
@@ -57,7 +65,7 @@ pub(super) struct Columns {
     included: BTreeSet<String>,
     /// So that an example is always the same while the page is open.
     salt: u64,
-    search: Option<Entity<InputState>>,
+    pub(super) search: Option<Entity<InputState>>,
     searched: String,
     fixed: Option<Entity<InputState>>,
     /// The bytes the lists may take and the free ones, once all is decided.
@@ -83,13 +91,15 @@ fn rank(run: &Run, id: ColumnId) -> u8 {
 }
 
 impl Columns {
-    pub(super) fn new(run: &Run, cx: &mut Context<Anonymizer>) -> Self {
+    pub(super) fn new(run: &Run, file: File, cx: &mut Context<Anonymizer>) -> Self {
         let mut columns = Self {
             choices: Choices::new(run),
             types: run.types(),
-            tab: Tab::Undecided,
+            tab: Tab::All,
             listed: Vec::new(),
-            selected: BTreeSet::new(),
+            cursor: None,
+            focus: cx.focus_handle().tab_stop(true),
+            kept: Kept::new(file),
             open: None,
             offer: None,
             rows: Rc::default(),
@@ -103,7 +113,8 @@ impl Columns {
             whole: false,
             _typed: Vec::new(),
         };
-        columns.show(run, Tab::Undecided);
+        columns.show(run, Tab::All);
+        columns.use_saved(run);
         cx.notify();
         columns
     }
@@ -177,7 +188,10 @@ impl Columns {
         self.tab = tab;
         let asked = self.choices.asked.iter().copied();
         self.listed = asked
-            .filter(|id| self.choices.in_tab(run, tab, *id))
+            .filter(|id| match tab {
+                Tab::New => self.news(*id).is_some(),
+                tab => self.choices.in_tab(run, tab, *id),
+            })
             .collect();
         if tab == Tab::Stay {
             self.listed.sort_by_cached_key(|id| (rank(run, *id), *id));
@@ -189,9 +203,22 @@ impl Columns {
             self.listed.extend(more);
             self.listed.sort_unstable();
         }
-        self.selected.clear();
-        (self.open, self.offer) = (None, None);
+        (self.open, self.offer, self.cursor) = (None, None, None);
         self.list_again(run);
+    }
+
+    /// What the saved configuration didn't know of it, in a word.
+    fn news(&self, id: ColumnId) -> Option<&'static str> {
+        let fit = self.kept.fit.as_ref()?;
+        if fit.new.contains(&id) {
+            return Some("New one");
+        }
+        fit.changed.contains(&id).then_some("Changed type")
+    }
+
+    fn count_news(&self) -> usize {
+        let fit = self.kept.fit.as_ref();
+        fit.map_or(0, |fit| fit.new.len() + fit.changed.len())
     }
 
     fn list_again(&mut self, run: &Run) {
@@ -212,6 +239,8 @@ impl Columns {
         };
         let top = self.list.logical_scroll_top();
         let same = rows.len() == self.rows.len();
+        let at = self.cursor.and_then(|at| self.rows.get(at));
+        self.cursor = at.and_then(|at| rows.iter().position(|row| row == at));
         self.rows = Rc::new(rows);
         self.list.reset(self.rows.len());
         if same {
@@ -258,38 +287,39 @@ impl Columns {
         self.list_again(run);
     }
 
-    fn select(&mut self, ids: &[ColumnId], on: bool) {
-        for id in ids {
-            if on {
-                self.selected.insert(*id);
-            } else {
-                self.selected.remove(id);
-            }
-        }
+    /// What the check of these says.
+    fn check(&mut self, run: &Run, ids: &[ColumnId], on: bool) {
+        self.choices.check(run, ids, on);
+        self.offer = match ids {
+            [id] => self.choices.offer(run, *id),
+            _ => None,
+        };
+        self.list.remeasure();
     }
 
-    /// What the person chose for one, or for the selected ones.
-    fn choose(&mut self, run: &Run, one: Option<ColumnId>, rule: Rule) {
-        let decision = match rule {
-            Rule::Fixed => Decision::Fixed(t("Reserved").into()),
-            rule => Decision::Rule(rule),
-        };
-        self.offer = None;
-        match one {
-            Some(id) => {
-                self.choices.decide(run, &[id], &decision);
-                if rule == Rule::Fixed && self.open != Some(id) {
-                    self.toggle(run, id);
-                }
-                self.offer = self.choices.offer(run, id);
-            }
-            None => {
-                let all: Vec<_> = self.selected.iter().copied().collect();
-                self.choices.decide(run, &all, &decision);
-                self.selected.clear();
-            }
+    /// What the person chose for one.
+    fn choose(&mut self, run: &Run, id: ColumnId, rule: Rule) {
+        self.choices.decide(run, &[id], &choices::chosen(rule));
+        if rule == Rule::Fixed && self.open != Some(id) {
+            self.toggle(run, id);
         }
+        self.offer = self.choices.offer(run, id);
         self.list.remeasure();
+    }
+
+    /// The row after the one the keyboard is at, or before it. What is under a
+    /// column isn't one.
+    fn step(&mut self, forward: bool) {
+        let is_row = |at: &usize| !matches!(self.rows[*at], Row::Detail(_));
+        let (last, at) = (self.rows.len(), self.cursor);
+        let next = match (forward, at) {
+            (true, at) => (at.map_or(0, |at| at + 1)..last).find(is_row),
+            (false, at) => (0..at.unwrap_or(0)).rev().find(is_row),
+        };
+        if let Some(next) = next.or(at) {
+            self.cursor = Some(next);
+            self.list.scroll_to_reveal_item(next);
+        }
     }
 
     fn same(&mut self, run: &Run, offer: &Offer) {
@@ -316,6 +346,11 @@ impl Columns {
             self.choices.ask_again(run, found);
         }
         self.show(run, Tab::Undecided);
+    }
+
+    /// Whether it can be brought in, or left out again.
+    fn may_come(&self, one: &NotCopied) -> bool {
+        one.effect == Effect::Asks || self.included.contains(&one.name)
     }
 
     fn rule_name(decision: &Decision) -> &'static str {
@@ -345,7 +380,11 @@ fn changed(
 
 impl Anonymizer {
     /// `then`, with the columns and the run they are of.
-    fn with_columns(&mut self, cx: &mut Context<Self>, then: impl FnOnce(&mut Columns, &Run)) {
+    pub(super) fn with_columns(
+        &mut self,
+        cx: &mut Context<Self>,
+        then: impl FnOnce(&mut Columns, &Run),
+    ) {
         if let Some(columns) = &mut self.columns
             && let Some(Engine::Run(run)) = &self.engine
         {
@@ -354,6 +393,55 @@ impl Anonymizer {
             columns.whole = false;
         }
         cx.notify();
+    }
+
+    /// The arrows go by the rows, and open and close one; the space bar is its
+    /// check. Only from the page or the list: a field has its own.
+    pub(super) fn columns_key(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (Some(columns), Some(run)) =
+            (&self.columns, self.engine.as_ref().and_then(Engine::run))
+        else {
+            return;
+        };
+        let here = self.focus.is_focused(window) || columns.focus.is_focused(window);
+        if !here || !self.shows_columns() || event.keystroke.modifiers.modified() {
+            return;
+        }
+        let row = columns.cursor.and_then(|at| columns.rows.get(at)).cloned();
+        match (event.keystroke.key.as_str(), row) {
+            (key @ ("up" | "down"), _) => {
+                let forward = key == "down";
+                self.with_columns(cx, |columns, _| columns.step(forward));
+            }
+            (key @ ("left" | "right"), Some(Row::Column(id))) => {
+                if (columns.open == Some(id)) == (key == "left") {
+                    self.with_columns(cx, |columns, run| columns.toggle(run, id));
+                }
+            }
+            ("space", Some(Row::Left(at))) => {
+                let one = run.not_copied().get(at);
+                if let Some(one) = one.filter(|one| columns.may_come(one)) {
+                    let (name, on) = (one.name.clone(), !columns.included.contains(&one.name));
+                    self.include(&name, on, cx);
+                }
+            }
+            ("space", Some(row)) => {
+                let ids = match row {
+                    Row::Table(_, own) => own.to_vec(),
+                    Row::Column(id) if finding(run, id).follows.is_none() => vec![id],
+                    _ => Vec::new(),
+                };
+                let on = columns.choices.all_change(run, &ids) != Some(true);
+                self.with_columns(cx, |columns, run| columns.check(run, &ids, on));
+            }
+            _ => return,
+        }
+        cx.stop_propagation();
     }
 
     pub(super) fn render_columns(&self, _: &mut Window, cx: &mut Context<Self>) -> AnyElement {
@@ -373,10 +461,10 @@ impl Anonymizer {
                 t("The same value gives always the same result in every table, so the relations go on working. The examples are real data: they are read to be shown here and aren't saved."),
             ))
             .child(self.render_tabs(columns, run, counts, cx))
-            .child(self.render_bulk(columns, run, counts, cx));
+            .child(self.render_note(columns, run, counts, cx))
+            .children(columns.kept.render());
         let list = self.render_list(columns, run, cx);
-        let missing = missing(columns, counts);
-        let status = if missing.is_empty() {
+        let status = if counts[0] == 0 {
             let all = counts.iter().sum::<usize>() as u64;
             let short = |(need, free): (u64, Option<u64>)| free.is_some_and(|free| free < need);
             let tone = match columns.room.is_some_and(short) {
@@ -395,14 +483,15 @@ impl Anonymizer {
                 text.replace("{need}", &human_size(need))
             });
             let text = [Some(text), room].into_iter().flatten().collect::<Vec<_>>();
-            line(text.join(" · "), tone).into_any_element()
+            line(text.join(" · "), tone).truncate().into_any_element()
         } else {
-            let text = format!("{} {}", t("Missing:"), missing.join(" · "));
+            let text = words::count(counts[0], "{count} undecided", "{count} undecided ones");
+            let text = format!("{} {text}", t("Missing:"));
             line(text, ui::muted()).truncate().into_any_element()
         };
         let go = button("database-anonymize-to-review", "Review it")
             .primary()
-            .disabled(!missing.is_empty() || self.busy)
+            .disabled(counts[0] > 0 || self.busy)
             .on_click(cx.listener(|this, _, _, cx| this.go_on(cx)));
         v_flex()
             .flex_1()
@@ -425,16 +514,20 @@ impl Anonymizer {
         cx: &mut Context<Self>,
     ) -> Div {
         let left = run.not_copied().len();
+        let news = columns.count_news();
+        // What each is found by stays when one comes or goes.
         let tabs = [
-            (Tab::Undecided, "Undecided", counts[0]),
-            (Tab::Change, "Change", counts[1]),
-            (Tab::Stay, "Stay as is", counts[2]),
-            (Tab::Left, "Not copied", left),
+            (0_usize, Tab::All, "All of them", counts.iter().sum()),
+            (1, Tab::Undecided, "Undecided", counts[0]),
+            (2, Tab::Change, "Change", counts[1]),
+            (3, Tab::Stay, "Stay as is", counts[2]),
+            (5, Tab::New, "New or changed", news),
+            (4, Tab::Left, "Not copied", left),
         ];
         let tabs = tabs
             .into_iter()
-            .enumerate()
-            .map(|(at, (tab, name, count))| {
+            .filter(|(_, tab, ..)| *tab != Tab::New || news > 0)
+            .map(|(at, tab, name, count)| {
                 let active = columns.tab == tab;
                 h_flex()
                     .id(("database-anonymize-tab", at))
@@ -458,7 +551,7 @@ impl Anonymizer {
                     }))
             });
         let tabs = h_flex()
-            .flex_none()
+            .flex_wrap()
             .p(px(2.))
             .gap(px(2.))
             .rounded_lg()
@@ -475,16 +568,19 @@ impl Anonymizer {
                 .child(Icon::new(IconName::Search).xsmall().text_color(ui::faint()))
                 .child(super::source::input(search, false).cleanable(true))
         });
-        h_flex()
-            .flex_wrap()
-            .justify_between()
-            .gap_2()
-            .child(tabs)
-            .children(search)
+        h_flex().flex_wrap().gap_2().child(tabs).child(
+            h_flex()
+                .flex_1()
+                .min_w(rems(320. / 16.))
+                .gap_2()
+                .justify_end()
+                .children(search)
+                .child(self.render_kept_menu(columns, cx)),
+        )
     }
 
-    /// What can be done with the list, or what it needs.
-    fn render_bulk(
+    /// What the list needs, or what was just decided gives to do.
+    fn render_note(
         &self,
         columns: &Columns,
         run: &Run,
@@ -492,7 +588,6 @@ impl Anonymizer {
         cx: &mut Context<Self>,
     ) -> Div {
         let bar = h_flex()
-            .debug_selector(|| "database-anonymize-bulk".into())
             .min_h(rems(40. / 16.))
             .px_3()
             .py_1p5()
@@ -501,38 +596,10 @@ impl Anonymizer {
             .bg(ui::surface())
             .text_sm();
         let said = |text: String| div().flex_1().min_w_0().child(text);
-        let fine = |text: String| {
-            h_flex()
-                .gap_2()
-                .text_color(ui::success())
-                .child(Icon::new(IconName::CircleCheck).xsmall())
-                .child(text)
+        let warned = |bar: Div, text: String| {
+            let icon = Icon::new(IconName::TriangleAlert).xsmall();
+            bar.child(icon.text_color(ui::warning())).child(said(text))
         };
-        let selected = columns.selected.len();
-        if selected > 0 {
-            let ids: Vec<_> = columns.selected.iter().copied().collect();
-            let rules = Rule::ALL.iter().copied().filter(|rule| {
-                let can = |id: &ColumnId| finding(run, *id).rules.contains(rule);
-                ids.iter().any(can)
-            });
-            let rules: Vec<_> = rules.map(|rule| (rule, None, false)).collect();
-            let text = words::count(selected, "{count} selected", "{count} selected ones");
-            return bar
-                .child(said(text))
-                .child(self.rule_menu(
-                    button("database-anonymize-bulk-rule", "Choose a rule for them").outline(),
-                    None,
-                    rules,
-                    cx,
-                ))
-                .child(
-                    button("database-anonymize-unselect", "Clear the selection")
-                        .ghost()
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.with_columns(cx, |columns, _| columns.selected.clear());
-                        })),
-                );
-        }
         if let Some(offer) = &columns.offer {
             let count = offer.columns.len();
             let text = words::count(
@@ -572,56 +639,52 @@ impl Anonymizer {
                         })),
                 );
         }
-        let login = words::person(&self.origin.connection);
-        let confirm = |id: &'static str, label: String, changes: bool, cx: &mut Context<Self>| {
-            Button::new(id)
-                .debug_selector(move || id.into())
-                .small()
-                .outline()
-                .label(label)
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.with_columns(cx, |columns, _| match changes {
-                        true => columns.choices.changes_confirmed = true,
-                        false => columns.choices.stays_confirmed = true,
-                    });
-                }))
-        };
-        let confirmed = || fine(t("Confirmed by {person}").replace("{person}", &login));
-        match columns.tab {
-            Tab::Undecided if counts[0] == 0 => bar.child(fine(t("None is left undecided.").into())),
-            Tab::Undecided => bar
-                .child(Icon::new(IconName::TriangleAlert).xsmall().text_color(ui::warning()))
-                .child(said(
-                    t("The app can't decide these: it doesn't see what they have inside, or it isn't sure. Nothing starts without your decision.").into(),
-                )),
-            Tab::Change if counts[1] == 0 => bar.child(said(t("No column changes.").into())),
-            Tab::Change if columns.choices.changes_confirmed => bar.child(confirmed()),
-            Tab::Change => bar
-                .child(said(
-                    t("Proposed by their name and by a sample of their rows. Change the ones you want and confirm.").into(),
-                ))
-                .child(confirm(
-                    "database-anonymize-confirm-changes",
-                    words::count(counts[1], "Confirm the change", "Confirm the {count} changes"),
-                    true,
-                    cx,
-                )),
-            Tab::Stay if counts[2] == 0 => bar.child(said(t("No column stays as it is.").into())),
-            Tab::Stay if columns.choices.stays_confirmed => bar.child(confirmed()),
-            Tab::Stay => bar
-                .child(said(
-                    t("Their data go as they are to the new database: numbers, dates and codes that don't look like people's.").into(),
-                ))
-                .child(confirm(
-                    "database-anonymize-confirm-stays",
-                    words::count(counts[2], "Confirm that it stays", "Confirm that {count} stay"),
-                    false,
-                    cx,
-                )),
-            Tab::Left => bar.child(said(
-                t("What isn't copied, or not as it was. What reaches out of the database is left out unless you bring it in.").into(),
-            )),
+        let personal = columns.choices.personal(run);
+        if personal > 0 && matches!(columns.tab, Tab::All | Tab::Stay) {
+            let text = words::count(
+                personal,
+                "{count} column that may be personal stays with its real data. The review asks for it again.",
+                "{count} columns that may be personal stay with their real data. The review asks for them again.",
+            );
+            return warned(bar, text).debug_selector(|| "database-anonymize-personal".into());
         }
+        let text = t(match columns.tab {
+            Tab::All | Tab::Undecided if counts[0] > 0 => {
+                let text = words::count(
+                    counts[0],
+                    "The app can't decide one of them: it doesn't see what it has inside, or it isn't sure. Check it to change it, or choose what is done. Nothing starts without your decision.",
+                    "The app can't decide {count} of them: it doesn't see what they have inside, or it isn't sure. Check them to change them, or choose what is done. Nothing starts without your decision.",
+                );
+                return warned(bar, text);
+            }
+            Tab::Undecided => {
+                return bar.child(
+                    h_flex()
+                        .gap_2()
+                        .text_color(ui::success())
+                        .child(Icon::new(IconName::CircleCheck).xsmall())
+                        .child(t("None is left undecided.")),
+                );
+            }
+            Tab::All => {
+                "The checked ones change, and the others go as they are to the new database."
+            }
+            Tab::Change if counts[1] == 0 => "No column changes.",
+            Tab::Change => {
+                "What is proposed comes from their name and from a sample of their rows. Uncheck the ones that have to stay as they are."
+            }
+            Tab::Stay if counts[2] == 0 => "No column stays as it is.",
+            Tab::Stay => {
+                "Their data go as they are to the new database: numbers, dates and codes that don't look like people's."
+            }
+            Tab::New => {
+                "The saved configuration didn't have these, or had them with another type: they come as the app proposes them, or undecided."
+            }
+            Tab::Left => {
+                "What isn't copied, or not as it was. What reaches out of the database is left out unless you bring it in."
+            }
+        });
+        bar.child(said(text.into()))
     }
 
     fn render_list(&self, columns: &Columns, run: &Run, cx: &mut Context<Self>) -> Div {
@@ -637,9 +700,7 @@ impl Anonymizer {
         if columns.rows.is_empty() {
             let text = match (columns.searched.is_empty(), columns.tab) {
                 (false, _) => "Nothing matches.",
-                (true, Tab::Undecided) => {
-                    "You have decided all of them. Look at the other two groups and confirm them."
-                }
+                (true, Tab::Undecided) => "You have decided all of them.",
                 (true, Tab::Left) => "Everything is copied.",
                 _ => "There are no columns here.",
             };
@@ -649,13 +710,14 @@ impl Anonymizer {
         let list = list(
             columns.list.clone(),
             cx.processor(move |this, at: usize, _, cx| match rows.get(at) {
-                Some(row) => this.render_row(row, cx),
+                Some(row) => this.render_row(row, at, cx),
                 None => div().into_any_element(),
             }),
         );
         body.children(header).child(
             div()
                 .debug_selector(|| "database-anonymize-list".into())
+                .track_focus(&columns.focus)
                 .relative()
                 .flex_1()
                 .min_h_0()
@@ -670,9 +732,8 @@ impl Anonymizer {
             _ => None,
         });
         let all: Vec<_> = rows.flatten().collect();
-        let on = !all.is_empty() && all.iter().all(|id| columns.selected.contains(id));
-        let _ = run;
-        let check = self.select_box("database-anonymize-select-all", all, on, cx);
+        let all_id = "database-anonymize-select-all";
+        let check = self.check_box(all_id, columns, run, all, None, cx);
         let head = |text: &'static str| line(t(text), ui::muted());
         let narrow = self.is_narrow();
         frame()
@@ -693,47 +754,80 @@ impl Anonymizer {
             .child(head("What is done").w(RULE).flex_none())
     }
 
-    fn select_box(
+    /// Whether these change, and the way to say it. Neither way while nobody
+    /// decided, or when only some do.
+    fn check_box(
         &self,
         id: impl Into<ElementId>,
+        columns: &Columns,
+        run: &Run,
         ids: Vec<ColumnId>,
-        on: bool,
+        row: Option<usize>,
         cx: &mut Context<Self>,
     ) -> Div {
         let id = id.into();
-        let selector = id.to_string();
-        let empty = ids.is_empty();
-        div()
-            .debug_selector(move || selector)
-            .flex_none()
-            .w(rems(20. / 16.))
-            .when(!empty, |place| {
-                place.child(Checkbox::new(id).small().checked(on).on_click(cx.listener(
-                    move |this, on: &bool, _, cx| {
-                        this.with_columns(cx, |columns, _| columns.select(&ids, *on));
-                    },
-                )))
-            })
+        let (selector, some) = (id.to_string(), format!("{id}-some"));
+        let place = div().debug_selector(move || selector).flex_none();
+        let place = place.relative().w(rems(20. / 16.));
+        let Some(first) = ids.first() else {
+            return place;
+        };
+        let change = columns.choices.all_change(run, &ids);
+        // One that goes with another is checked there.
+        let own = finding(run, *first).follows.is_none();
+        let off = !own || !ids.iter().any(|id| can_change(run, *id));
+        let tone = match ids.len() {
+            1 => ui::warning(),
+            _ => ui::accent(),
+        };
+        let dash = change.is_none().then(|| {
+            div()
+                .debug_selector(move || some)
+                .absolute()
+                .left(rems(3. / 16.))
+                .top(rems(6. / 16.))
+                .w(rems(8. / 16.))
+                .h(rems(2. / 16.))
+                .rounded_full()
+                .bg(tone)
+        });
+        let check = Checkbox::new(id)
+            .small()
+            .checked(change == Some(true))
+            .disabled(off)
+            // The list has one stop, and its arrows.
+            .tab_stop(false)
+            .on_click(cx.listener(move |this, on: &bool, window, cx| {
+                this.with_columns(cx, |columns, run| {
+                    columns.check(run, &ids, *on);
+                    columns.cursor = row.or(columns.cursor);
+                });
+                if let Some(columns) = &this.columns {
+                    window.focus(&columns.focus, cx);
+                }
+            }));
+        place.child(check).children(dash)
     }
 
-    fn render_row(&mut self, row: &Row, cx: &mut Context<Self>) -> AnyElement {
+    fn render_row(&mut self, row: &Row, at: usize, cx: &mut Context<Self>) -> AnyElement {
         let (Some(columns), Some(run)) =
             (&self.columns, self.engine.as_ref().and_then(Engine::run))
         else {
             return div().into_any_element();
         };
-        match row {
-            Row::Table(at, own) => {
-                let Some(table) = run.tables().get(*at) else {
+        let drawn = match row {
+            Row::Table(table_at, own) => {
+                let Some(table) = run.tables().get(*table_at) else {
                     return div().into_any_element();
                 };
-                let on = !own.is_empty() && own.iter().all(|id| columns.selected.contains(id));
                 let first = own.first().map_or(0, |id| id.column);
-                let id = SharedString::from(format!("database-anonymize-table-{at}-{first}"));
+                let id = format!("database-anonymize-table-{table_at}-{first}");
+                let id = SharedString::from(id);
+                let own = own.to_vec();
                 let rows = words::rows(table.rows);
                 frame()
                     .h(rems(38. / 16.))
-                    .child(self.select_box(id, own.to_vec(), on, cx))
+                    .child(self.check_box(id, columns, run, own, Some(at), cx))
                     .child(
                         div()
                             .min_w_0()
@@ -745,13 +839,18 @@ impl Anonymizer {
                     .child(line(rows, ui::muted()).flex_none())
                     .into_any_element()
             }
-            Row::Column(id) => self.render_column(columns, run, *id, cx),
+            Row::Column(id) => self.render_column(columns, run, *id, at, cx),
             Row::Detail(id) => self.render_detail(columns, run, *id, cx),
-            Row::Left(at) => match run.not_copied().get(*at) {
-                Some(one) => self.render_left_out(columns, one, *at, cx),
+            Row::Left(left) => match run.not_copied().get(*left) {
+                Some(one) => self.render_left_out(columns, one, *left, cx),
                 None => div().into_any_element(),
             },
-        }
+        };
+        let here = columns.cursor == Some(at);
+        div()
+            .when(here, |row| row.bg(ui::selected()))
+            .child(drawn)
+            .into_any_element()
     }
 
     fn render_column(
@@ -759,6 +858,7 @@ impl Anonymizer {
         columns: &Columns,
         run: &Run,
         id: ColumnId,
+        at: usize,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let table = &run.tables()[id.table];
@@ -772,17 +872,17 @@ impl Anonymizer {
             format!("database-anonymize-check-{name}"),
             format!("database-anonymize-column-{name}"),
         );
-        let own = match found.follows {
-            Some(_) => Vec::new(),
-            None => vec![id],
-        };
-        let check = self.select_box(
-            SharedString::from(select),
-            own,
-            columns.selected.contains(&id),
-            cx,
-        );
+        let select = SharedString::from(select);
+        let check = self.check_box(select, columns, run, vec![id], Some(at), cx);
         let narrow = self.is_narrow();
+        let troubled = columns.choices.troubles.contains_key(&id);
+        let hides = matches!(
+            found.kind,
+            Kind::FreeText | Kind::Json | Kind::Xml | Kind::Binary | Kind::Opaque
+        );
+        let stays = decision == Some(&Decision::Rule(Rule::Keep));
+        let alert = hides || troubled || stays && found.may_be_personal();
+        let news = columns.news(id);
         let what = h_flex()
             .id(SharedString::from(selector.clone()))
             .debug_selector(move || selector)
@@ -799,6 +899,11 @@ impl Anonymizer {
                 .xsmall()
                 .text_color(ui::faint()),
             )
+            // Without what it seems beside it, this is all there is to see of it.
+            .when(narrow && alert, |row| {
+                let icon = Icon::new(IconName::TriangleAlert).xsmall();
+                row.child(icon.text_color(ui::warning()))
+            })
             .when(key, |row| {
                 row.child(
                     Icon::new(IconName::KeyRound)
@@ -813,26 +918,28 @@ impl Anonymizer {
                     .text_sm()
                     .child(column.name.clone()),
             )
-            .child(
-                line(columns.types[id.table][id.column].clone(), ui::muted())
-                    .min_w_0()
-                    .truncate()
-                    .font_family(ui::mono()),
-            )
+            // The name keeps its room before the type does.
+            .when(!narrow || news.is_none(), |row| {
+                row.child(
+                    line(columns.types[id.table][id.column].clone(), ui::muted())
+                        .min_w_0()
+                        .flex_shrink(8.)
+                        .truncate()
+                        .font_family(ui::mono()),
+                )
+            })
+            .children(news.map(|news| ui::chip(t(news), ui::info()).flex_none()))
             .on_click(cx.listener(move |this, _, _, cx| {
-                this.with_columns(cx, |columns, run| columns.toggle(run, id));
+                this.with_columns(cx, |columns, run| {
+                    columns.cursor = Some(at);
+                    columns.toggle(run, id);
+                });
             }));
-        let troubled = columns.choices.troubles.contains_key(&id);
-        let hides = matches!(
-            found.kind,
-            Kind::FreeText | Kind::Json | Kind::Xml | Kind::Binary | Kind::Opaque
-        );
         let kind = t(found.kind.label());
         let kind = match choices::is_doubtful(found) && decision.is_none() {
             true => t("{kind}?").replace("{kind}", kind),
             false => kind.into(),
         };
-        let alert = hides || troubled;
         let tone = if alert { ui::warning() } else { ui::fg() };
         let seems = h_flex()
             .w(SEEMS)
@@ -852,7 +959,7 @@ impl Anonymizer {
         };
         let shown = value.map(|value| {
             let after = changed(run, id, decision, value, columns.salt);
-            sample_line(value, after)
+            sample_line(value, after, found.may_be_personal())
         });
         let sample = div()
             .flex_1()
@@ -931,7 +1038,7 @@ impl Anonymizer {
             .when(columns.choices.of(run, id).is_none(), |button| {
                 button.text_color(ui::warning()).border_color(ui::warning())
             });
-        self.rule_menu(button, Some((id, now)), rules.collect(), cx)
+        self.rule_menu(button, (id, now), rules.collect(), cx)
             .into_any_element()
     }
 
@@ -939,7 +1046,7 @@ impl Anonymizer {
     fn rule_menu(
         &self,
         button: Button,
-        of: Option<(ColumnId, Option<Rule>)>,
+        (id, now): (ColumnId, Option<Rule>),
         rules: Vec<(Rule, Option<&'static str>, bool)>,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
@@ -956,13 +1063,11 @@ impl Anonymizer {
                         label = format!("{label} · {}", t("suggested"));
                     }
                     let item = PopupMenuItem::new(label)
-                        .checked(of.is_some_and(|(_, now)| now == Some(rule)))
+                        .checked(now == Some(rule))
                         .disabled(why.is_some())
                         .on_click(move |_, _, cx| {
                             let _ = page.update(cx, |this, cx| {
-                                this.with_columns(cx, |columns, run| {
-                                    columns.choose(run, of.map(|(id, _)| id), rule);
-                                });
+                                this.with_columns(cx, |columns, run| columns.choose(run, id, rule));
                             });
                         });
                     menu.item(item)
@@ -1074,12 +1179,10 @@ impl Anonymizer {
                 .child(line(t(name), ui::muted()))
                 .child(line(text, ui::fg()))
         });
-        let samples = column
-            .sample
-            .values()
-            .into_iter()
-            .take(3)
-            .map(|value| sample_line(value, changed(run, id, decision, value, columns.salt)));
+        let samples = column.sample.values().into_iter().take(3).map(|value| {
+            let after = changed(run, id, decision, value, columns.salt);
+            sample_line(value, after, found.may_be_personal())
+        });
         let samples: Vec<_> = samples.collect();
         let none = samples.is_empty();
         let side = v_flex()
@@ -1116,7 +1219,7 @@ impl Anonymizer {
     ) -> AnyElement {
         let name = one.name.clone();
         let included = columns.included.contains(&name);
-        let can = one.effect == Effect::Asks || included;
+        let can = columns.may_come(one);
         let bring = can.then(|| {
             div()
                 .debug_selector(move || format!("database-anonymize-include-{at}"))
@@ -1183,9 +1286,11 @@ fn frame() -> Div {
     h_flex().w_full().px_3().gap_3().overflow_hidden()
 }
 
-/// A value and what it would be, on one line.
-fn sample_line(value: &str, after: Option<(String, bool)>) -> Div {
+/// A value and what it would be, on one line. `personal`: it is worth a
+/// warning that it stays.
+fn sample_line(value: &str, after: Option<(String, bool)>, personal: bool) -> Div {
     let changes = matches!(after, Some((_, true)));
+    let stays = if personal { ui::warning() } else { ui::muted() };
     h_flex()
         .min_w_0()
         .gap_2()
@@ -1212,29 +1317,10 @@ fn sample_line(value: &str, after: Option<(String, bool)>) -> Div {
                     div()
                         .min_w_0()
                         .truncate()
-                        .when(!changes, |text| text.text_color(ui::warning()))
+                        .when(!changes, |text| text.text_color(stays))
                         .child(text),
                 )
         }))
-}
-
-/// What has to be done before going on.
-fn missing(columns: &Columns, [undecided, changed, stays]: [usize; 3]) -> Vec<String> {
-    let mut missing = Vec::new();
-    if undecided > 0 {
-        missing.push(words::count(
-            undecided,
-            "{count} undecided",
-            "{count} undecided ones",
-        ));
-    }
-    if changed > 0 && !columns.choices.changes_confirmed {
-        missing.push(t("confirm the changes").into());
-    }
-    if stays > 0 && !columns.choices.stays_confirmed {
-        missing.push(t("confirm the ones that stay").into());
-    }
-    missing
 }
 
 /// How many columns have each rule, the most first.

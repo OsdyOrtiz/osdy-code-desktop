@@ -354,10 +354,10 @@ Reviewable with thousands of columns:
 
 - Foreign keys aren't decided apart. Columns tied by them make a group (also in chains, cycles, composite keys and to themselves), with one rule, shown on the referenced one. In a group, a rule one member can't take isn't offered, and what is unique in one is in all. If the referenced one has a proposal and the others don't propose another, it is the group's; otherwise any doubt is the group's.
 - A choice is offered to the others with the same name and kind, as drawn.
-- Undecided ones can be given a rule in bulk, but not confirmed in bulk without one.
+- The check of a column is its decision: checked, it changes; unchecked, it stays. A table's and the header's are of all of theirs that the list shows, with the filter on too. Checking an undecided one gives it its suggested way, and one without signs a number with its format, a date shifted, or nothing at all.
 - "Quedan igual" shows texts first, then whole numbers of 7 to 14 digits, then the rest: what could be wrong is on top.
-- What is proposed to stay is confirmed too, all at once: amounts, GUIDs and the other dates are there.
-- **Nothing starts** with an undecided column or a group without confirmation. `core` refuses to write the script; it isn't only a disabled button.
+- **A column that looks personal, or that the app couldn't decide, and stays as it is** is allowed and never silent: it is told with how many as soon as it is unchecked, and the review lists each one (`Trouble::Personal`, `Script::personal`), to be marked as read as any finding. What was proposed to stay isn't asked again: it has its own list, and going on to the review confirms it.
+- **Nothing starts** with an undecided column, or with one of those without its mark. `core` refuses to write the script; it isn't only a disabled button.
 
 ---
 
@@ -453,6 +453,15 @@ The app reads back `database_id` and `create_date` and saves them. Renaming a da
 **The local record** (`run::Record`), one file per run in the app's data folder, written **before** the restore: the run, the server's own name and login as the server says them, what was about to start, and the names of its databases, each with its number and `create_date` once known. No table, column, value nor message. It goes when nothing provable is left.
 
 If it can't be written, nothing goes on.
+
+**What was decided, saved** (`saved::Saved`), when the person asks for it: one file per server and database in another folder of the app's. For a backup, the database is the one inside it. The file's name is a digest of the server's own name and the database's, and neither is inside. It has the day, and for each column its schema, table, name, type and way. No sample and no value. A fixed text goes in only when it is saved from the review, or afterwards without another decision: then it was looked for among the real values, and isn't one nor has one inside. Otherwise its column comes back undecided.
+
+It comes back by itself when the columns of that database are read, saying from when, and is only what the page starts with:
+
+- A column it doesn't know, or that has another type or can't take its way any more, comes as it is proposed today, or undecided, and is told apart. The ones that are gone are counted.
+- It skips no check: the lists, the searches and the review are made again, and no mark of the review is saved, so the personal columns it leaves as they are have to be marked again.
+- One that can't be read is told and not used. It blocks nothing, and another can be saved over it.
+- Forgetting it takes the file out, and leaves what is decided in the page.
 
 **Proof before every write, change of options and `DROP`**, in the temporary and in the new one. In the same batch, by the server (here, a `DROP`; what has to be alone in its batch goes in an `EXEC`):
 
@@ -586,7 +595,7 @@ The drawing was approved; these differences come from the above. The person said
 
 As built, more differences from the drawing:
 
-- "No se copia" is a fourth list beside the columns, where each thing that reaches out can be brought in. The review shows it too, and takes there.
+- All the columns are in one list. "Sin decidir", "Se cambian" and "Quedan igual" are filters of it, without a button to confirm each. "No se copia" is another list beside them, where each thing that reaches out can be brought in. The review shows it too, and takes there.
 - Each kind of finding has to be marked as read in the review, or its columns decided again. `Run::begin` takes the marked ones, and refuses if one is missing.
 - Of the table in course only the time is told, without its rows.
 - A cut run has one **Borrar** for all that is proved to be its own, and "Dejarlo para otro día". The server's words are shown as they came.
@@ -712,7 +721,7 @@ The first three equal (kept ones included) and the last three 0.
 
 ## What remains risky
 
-- **A column the person leaves as is by mistake** is the likeliest leak. Classifying, searching and confirming make it less likely; nothing makes it impossible.
+- **A column the person leaves as is by mistake** is the likeliest leak. Classifying, searching, and asking again in the review for the ones that look personal make it less likely; nothing makes it impossible.
 - **Recognizing someone by the rest**: the largest debt, the only customer in a town, how many invoices. The invented name doesn't hide it.
 - **The temporary copy** has everything for as long as the person decides, with other administrators able to read it, and outlives a crash of the app.
 - **Names inside texts** are found by pairs of words: one surname alone isn't. Nor what is past the first 398 characters, in tables beyond 1 million rows out of the sample, or written in pieces.

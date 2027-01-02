@@ -1,7 +1,8 @@
-//! What is written on this computer before a run makes anything: a file for
-//! each one, with the names of its databases and nothing of their contents
-//! (ADR-0013). It is what says, if the app dies, that there is real data left
-//! on a server.
+//! What is written on this computer (ADR-0013). Before a run makes anything, a
+//! file for each one, with the names of its databases and nothing of their
+//! contents: it is what says, if the app dies, that there is real data left on
+//! a server. And, when the person saves it, what was decided of a database's
+//! columns.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -9,11 +10,15 @@ use std::sync::{Mutex, MutexGuard};
 
 use anyhow::{Result, ensure};
 use gentle_core::sql::anonymize::run::Record;
+use gentle_core::sql::anonymize::saved::Saved;
+use sha2::{Digest as _, Sha256};
 
 use crate::features::database::library::save_private;
 
 /// Their folder in the app's own.
 const FOLDER: &str = "database-anonymize";
+/// The one of what was decided.
+const COLUMNS: &str = "database-anonymize-columns";
 
 /// The runs that a page of this app has in its hands.
 static HELD: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
@@ -51,10 +56,42 @@ pub(super) fn save(data: &Path, record: &Record) -> Result<()> {
 }
 
 pub(super) fn forget(data: &Path, run: &str) -> Result<()> {
-    match std::fs::remove_file(path(data, run)?) {
+    remove(&path(data, run)?)
+}
+
+fn remove(path: &Path) -> Result<()> {
+    match std::fs::remove_file(path) {
         Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error.into()),
         _ => Ok(()),
     }
+}
+
+/// Of a server, by its own name, and a database. The file says neither.
+fn columns_path(data: &Path, (server, database): (&str, &str)) -> PathBuf {
+    let digest = Sha256::digest(serde_json::json!([server, database]).to_string());
+    let name: String = digest
+        .iter()
+        .take(16)
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    data.join(COLUMNS).join(format!("{name}.json"))
+}
+
+/// `None` when there is none; an error when it can't be read.
+pub(super) fn columns(data: &Path, of: (&str, &str)) -> Result<Option<Saved>> {
+    match std::fs::read(columns_path(data, of)) {
+        Ok(json) => Ok(Some(serde_json::from_slice(&json)?)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+pub(super) fn save_columns(data: &Path, of: (&str, &str), saved: &Saved) -> Result<()> {
+    save_private(&columns_path(data, of), &serde_json::to_vec(saved)?)
+}
+
+pub(super) fn forget_columns(data: &Path, of: (&str, &str)) -> Result<()> {
+    remove(&columns_path(data, of))
 }
 
 /// The ones left behind: of every server, and of no page. What can't be read

@@ -622,7 +622,19 @@ fn check_found(wait: &Step) {
     let Step::Wait(Wait::Review(review)) = wait else {
         panic!("{wait:?}");
     };
-    let all = review.found.iter().map(|(one, times)| {
+    // The ones that are asked and aren't changed.
+    let asked = ASKED.iter().filter(|(table, name)| {
+        let mut changes = CHANGES.iter();
+        !changes.any(|(a, b, _)| (a, b) == (table, name))
+    });
+    let asked: BTreeSet<_> = asked
+        .map(|(table, name)| format!("[dbo].[{table}].[{name}]"))
+        .collect();
+    let (personal, found): (Vec<_>, Vec<_>) =
+        (review.found.iter()).partition(|(one, _)| one.trouble == Trouble::Personal);
+    let personal: BTreeSet<_> = personal.iter().map(|(one, _)| one.place.clone()).collect();
+    assert_eq!(personal, asked);
+    let all = found.iter().map(|(one, times)| {
         let name = format!("{:?}", one.trouble);
         (name, one.place.clone(), *times)
     });

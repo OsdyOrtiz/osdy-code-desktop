@@ -1638,15 +1638,8 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
         "Cancel the anonymization?" => "¿Cancelar la anonimización?",
         "Change" => "Se cambian",
         "Check it" => "Comprobar",
-        "Choose a rule for them" => "Elegir una regla para ellas",
         "Choose…" => "Elegir…",
-        "Clear the selection" => "Quitar la selección",
-        "Confirm that it stays" => "Confirmar que queda igual",
         "Confirm that you do it in production." => "Confirma que lo haces en producción.",
-        "Confirm that {count} stay" => "Confirmar que {count} quedan igual",
-        "Confirm the change" => "Confirmar el cambio",
-        "Confirm the {count} changes" => "Confirmar los {count} cambios",
-        "Confirmed by {person}" => "Confirmadas por {person}",
         "Copying" => "Copiando",
         "Create “{name}”" => "Crear “{name}”",
         "Decide them again" => "Decidirlas otra vez",
@@ -1842,9 +1835,6 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
         "Proposed by the app, confirmed all at once by {person}" => {
             "Propuestas por la app, confirmadas en grupo por {person}"
         }
-        "Proposed by their name and by a sample of their rows. Change the ones you want and confirm." => {
-            "Propuestas por el nombre y por una muestra de sus filas. Cambia las que quieras y confirma."
-        }
         "Quit and leave it" => "Salir y dejarla",
         "Read the columns" => "Leer columnas",
         "Real data" => "Datos reales",
@@ -1876,9 +1866,6 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
             "Deteniendo… El servidor deshace lo que estaba haciendo."
         }
         "Temporary copy" => "Copia temporal",
-        "The app can't decide these: it doesn't see what they have inside, or it isn't sure. Nothing starts without your decision." => {
-            "La app no puede decidir estas: o no ve qué tienen dentro, o duda. Sin una decisión tuya no se empieza."
-        }
         "The app closed, or you left it for another day. This is what it left on the server." => {
             "La app se cerró, o lo dejaste para otro día. Esto es lo que quedó en el servidor."
         }
@@ -2033,9 +2020,6 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
         "You can go on working in other tabs. If you close the app, it stops." => {
             "Puedes seguir trabajando en otras pestañas. Si cierras la app, se detiene."
         }
-        "You have decided all of them. Look at the other two groups and confirm them." => {
-            "Ya decidiste todas. Revisa los otros dos grupos y confírmalos."
-        }
         "You stopped it" => "Lo detuviste",
         "Your customers' data stay on the server until you drop it. When you connect again, the app reminds you." => {
             "Los datos de tus clientes quedan en el servidor hasta que la borres. Cuando vuelvas a conectarte, la app te lo recuerda."
@@ -2043,8 +2027,6 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
         "about {time} left" => "quedan unos {time}",
         "by its foreign key" => "por su clave foránea",
         "chosen by you" => "elegida por ti",
-        "confirm the changes" => "confirmar los cambios",
-        "confirm the ones that stay" => "confirmar las que quedan igual",
         "decided by {person}" => "decidida por {person}",
         "it is unique" => "es única",
         "not its type" => "no es su tipo",
@@ -2060,7 +2042,6 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
         "{count} of the {all} values looked at." => "{count} de los {all} valores revisados.",
         "{count} place" => "{count} lugar",
         "{count} places" => "{count} lugares",
-        "{count} selected ones" => "{count} seleccionadas",
         "{count} undecided" => "{count} sin decidir",
         "{count} undecided ones" => "{count} sin decidir",
         "{done} of {all} rows" => "{done} de {all} filas",
@@ -2456,6 +2437,77 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
         "The connection was lost: it isn't known whether the session was cut." => {
             "Se perdió la conexión: no se sabe si la sesión se cortó."
         }
+        // Anonymizing: the check of each column, and what is kept of it.
+        "It looks personal, or the app can't tell, and it keeps its real data." => {
+            "Parece personal, o la app no puede saberlo, y queda con sus datos reales."
+        }
+        "Changed type" => "Cambió de tipo",
+        "For the next time with this database: names, types and what is done with each column. No value is saved." => {
+            "Para la próxima vez con esta base: nombres, tipos y qué se hace con cada columna. No se guarda ningún valor."
+        }
+        "Forget the saved one" => "Olvidar la guardada",
+        "It begins with the configuration saved on {date}" => {
+            "Empieza con la configuración guardada el {date}"
+        }
+        "It can't be told" => "No se puede saber",
+        "New one" => "Nueva",
+        "New or changed" => "Nuevas o distintas",
+        "Save this configuration" => "Guardar esta configuración",
+        "Save this one over it" => "Guardar esta en su lugar",
+        "Save what was decided" => "Guardar lo decidido",
+        "Saved configuration" => "Configuración",
+        "The app can't decide one of them: it doesn't see what it has inside, or it isn't sure. Check it to change it, or choose what is done. Nothing starts without your decision." => {
+            "La app no puede decidir una: no ve qué tiene dentro, o no está segura. Márcala para que se cambie, o elige qué se hace. Nada empieza sin tu decisión."
+        }
+        "The app can't decide {count} of them: it doesn't see what they have inside, or it isn't sure. Check them to change them, or choose what is done. Nothing starts without your decision." => {
+            "La app no puede decidir {count}: no ve qué tienen dentro, o no está segura. Márcalas para que se cambien, o elige qué se hace. Nada empieza sin tu decisión."
+        }
+        "The checked ones change, and the others go as they are to the new database." => {
+            "Las marcadas se cambian, y las demás pasan tal cual a la base nueva."
+        }
+        "The configuration couldn't be saved on this computer." => {
+            "No se pudo guardar la configuración en este equipo."
+        }
+        "The saved configuration can't be read, so it isn't used. You can save another one over it." => {
+            "La configuración guardada no se puede leer, así que no se usa. Puedes guardar otra en su lugar."
+        }
+        "The saved configuration couldn't be taken out of this computer." => {
+            "No se pudo borrar de este equipo la configuración guardada."
+        }
+        "The saved configuration didn't have these, or had them with another type: they come as the app proposes them, or undecided." => {
+            "La configuración guardada no tenía estas columnas, o las tenía con otro tipo: vienen como las propone la app, o sin decidir."
+        }
+        "There is a configuration saved on {date}" => "Hay una configuración guardada el {date}",
+        "Use the saved one" => "Usar la guardada",
+        "Use what the app proposes" => "Usar lo que propone la app",
+        "What is proposed comes from their name and from a sample of their rows. Uncheck the ones that have to stay as they are." => {
+            "Lo propuesto sale de su nombre y de una muestra de sus filas. Desmarca las que tengan que quedar igual."
+        }
+        "You have decided all of them." => "Ya las decidiste todas.",
+        "without a fixed text, which is saved from the review, once checked" => {
+            "sin un texto fijo, que se guarda desde Revisar, ya comprobado"
+        }
+        "without {count} fixed texts, which are saved from the review, once checked" => {
+            "sin {count} textos fijos, que se guardan desde Revisar, ya comprobados"
+        }
+        "{count} column that looks personal, or that the app can't tell, stays with its real data." => {
+            "{count} columna que parece personal, o que la app no puede saber, queda con sus datos reales."
+        }
+        "{count} columns that look personal, or that the app can't tell, stay with their real data." => {
+            "{count} columnas que parecen personales, o que la app no puede saber, quedan con sus datos reales."
+        }
+        "{count} column that may be personal stays with its real data. The review asks for it again." => {
+            "{count} columna que puede ser personal queda con sus datos reales. En Revisar se pregunta otra vez."
+        }
+        "{count} columns that may be personal stay with their real data. The review asks for them again." => {
+            "{count} columnas que pueden ser personales quedan con sus datos reales. En Revisar se pregunta otra vez."
+        }
+        "{count} new column" => "{count} columna nueva",
+        "{count} new columns" => "{count} columnas nuevas",
+        "{count} that are gone" => "{count} que ya no están",
+        "{count} that is gone" => "{count} que ya no está",
+        "{count} that changed" => "{count} que cambió",
+        "{count} that have changed" => "{count} que cambiaron",
         _ => return None,
     })
 }

@@ -47,6 +47,8 @@ enum Trick {
     Lost,
     /// Counts one of what it looks for.
     Finds,
+    /// Counts one of each thing it looks for in this column.
+    FindsIn(&'static str),
     /// Waits without an answer.
     Hang,
 }
@@ -459,6 +461,17 @@ fn pump(page: &Entity<Anonymizer>, fake: &Shared, cx: &mut VisualTestContext) {
                         .collect();
                     let _ = reply.try_send(Ok(rows(&[&all])));
                 }
+                Some(Trick::FindsIn(column)) => {
+                    let Answer::Counts(asked) = &batch.answer else {
+                        panic!("{batch:?} counts nothing");
+                    };
+                    let here = |one: &str| one.ends_with(&format!(".[{column}]"));
+                    let all = asked.iter().map(|one| {
+                        let is = !one.trouble.stops() && here(&one.place);
+                        if is { "1" } else { "0" }
+                    });
+                    let _ = reply.try_send(Ok(rows(&[&all.collect::<Vec<_>>()])));
+                }
                 Some(Trick::Stop) => {
                     page.update(cx, |page, cx| page.stop(cx));
                     assert!(fake.borrow().links[at].0.sent.query_cancelled());
@@ -581,6 +594,10 @@ const CITY: ColumnId = ColumnId {
     table: 0,
     column: 2,
 };
+const NAME: ColumnId = ColumnId {
+    table: 0,
+    column: 1,
+};
 
 fn decide(page: &Entity<Anonymizer>, cx: &mut VisualTestContext) {
     with(page, cx, |columns, run| {
@@ -588,8 +605,6 @@ fn decide(page: &Entity<Anonymizer>, cx: &mut VisualTestContext) {
         columns
             .choices
             .decide(run, &[CLIENT_NOTES, CALL_NOTES], &empty);
-        columns.choices.changes_confirmed = true;
-        columns.choices.stays_confirmed = true;
     });
     cx.run_until_parked();
 }
@@ -609,6 +624,15 @@ fn review(
 
 fn records(temp: &Temp) -> Vec<PathBuf> {
     let folder = temp.connections().with_file_name("database-anonymize");
+    let files = std::fs::read_dir(folder).into_iter().flatten().flatten();
+    files.map(|file| file.path()).collect()
+}
+
+/// What was decided and saved.
+fn kept(temp: &Temp) -> Vec<PathBuf> {
+    let folder = temp
+        .connections()
+        .with_file_name("database-anonymize-columns");
     let files = std::fs::read_dir(folder).into_iter().flatten().flatten();
     files.map(|file| file.path()).collect()
 }
@@ -675,28 +699,13 @@ fn each_thing_is_sent_at_its_step_and_not_before(cx: &mut TestAppContext) {
     use Phase::*;
     assert_eq!(fake.borrow().phases(), BTreeSet::from([Ask, Restore, Read]));
 
-    // Nothing goes on with an undecided column, nor without confirming.
+    // Nothing goes on with an undecided column.
     let sent = fake.borrow().ran.len();
     on(&page, &fake, cx);
     with(&page, cx, |columns, run| {
         assert_eq!(columns.choices.counts(run), [2, 1, 3]);
         let keep = Decision::Rule(Rule::Empty);
         columns.choices.decide(run, &[CLIENT_NOTES], &keep);
-        columns.choices.changes_confirmed = true;
-        columns.choices.stays_confirmed = true;
-    });
-    on(&page, &fake, cx);
-    with(&page, cx, |columns, run| {
-        let empty = Decision::Rule(Rule::Empty);
-        columns.choices.decide(run, &[CALL_NOTES], &empty);
-        columns.choices.changes_confirmed = false;
-    });
-    on(&page, &fake, cx);
-    with(&page, cx, |columns, _| {
-        columns.choices.changes_confirmed = true
-    });
-    with(&page, cx, |columns, _| {
-        columns.choices.stays_confirmed = false
     });
     on(&page, &fake, cx);
     assert_eq!(
@@ -727,6 +736,366 @@ fn each_thing_is_sent_at_its_step_and_not_before(cx: &mut TestAppContext) {
         assert!(text.contains("without how many times an equal one is repeated"));
         assert!(text.contains("Before creating the new database, and not again at the end"));
     });
+}
+
+/// The columns step, as it opens.
+fn columns_step(
+    view: &Entity<DatabaseView>,
+    fake: &Shared,
+    cx: &mut VisualTestContext,
+) -> Entity<Anonymizer> {
+    let page = read_backup(view, fake, cx);
+    on(&page, fake, cx);
+    assert_eq!(place(&page, cx), Place::Columns);
+    page
+}
+
+/// The undecided ones, the ones that change and the ones that stay.
+fn counts(page: &Entity<Anonymizer>, cx: &mut VisualTestContext) -> [usize; 3] {
+    with(page, cx, |columns, run| columns.choices.counts(run))
+}
+
+fn rule(page: &Entity<Anonymizer>, cx: &mut VisualTestContext, id: ColumnId) -> Option<Rule> {
+    with(page, cx, |columns, run| match columns.choices.of(run, id) {
+        Some(Decision::Rule(rule)) => Some(*rule),
+        Some(Decision::Fixed(_)) => Some(Rule::Fixed),
+        None => None,
+    })
+}
+
+fn search(page: &Entity<Anonymizer>, cx: &mut VisualTestContext, text: &'static str) {
+    page.update_in(cx, |page, window, cx| {
+        let search = page.columns.as_ref().unwrap().search.clone().unwrap();
+        search.update(cx, |search, cx| {
+            search.set_value("", window, cx);
+            search.focus(window, cx);
+        });
+    });
+    cx.simulate_input(text);
+    cx.run_until_parked();
+}
+
+#[gpui_kit::test]
+fn a_check_says_whether_the_column_changes(cx: &mut TestAppContext) {
+    let temp = Temp::new();
+    let (view, cx, fake) = connect(cx, &temp, false);
+    let page = columns_step(&view, &fake, cx);
+    // All are in one list: the ones that change, the ones that stay and the
+    // ones nobody decided.
+    assert_eq!(counts(&page, cx), [2, 1, 3]);
+    let check = "database-anonymize-check-clientes.Nombre";
+    click(cx, check);
+    assert_eq!(rule(&page, cx, NAME), Some(Rule::Keep));
+    assert_eq!(counts(&page, cx), [2, 0, 4]);
+    click(cx, check);
+    assert_eq!(rule(&page, cx, NAME), Some(Rule::Name));
+    // An undecided one takes its suggested way.
+    click(cx, "database-anonymize-check-clientes.Notas");
+    assert_eq!(rule(&page, cx, CLIENT_NOTES), Some(Rule::Empty));
+    assert_eq!(rule(&page, cx, CALL_NOTES), None);
+    // Checked again, one that was given another way keeps it.
+    with(&page, cx, |columns, run| {
+        let given = Decision::Rule(Rule::Company);
+        columns.choices.decide(run, &[NAME], &given);
+    });
+    click(cx, "database-anonymize-table-0-0");
+    assert_eq!(rule(&page, cx, NAME), Some(Rule::Company));
+}
+
+#[gpui_kit::test]
+fn a_tables_check_and_the_headers_are_of_all_of_theirs(cx: &mut TestAppContext) {
+    let temp = Temp::new();
+    let (view, cx, fake) = connect(cx, &temp, false);
+    let page = columns_step(&view, &fake, cx);
+    let (table, all) = (
+        "database-anonymize-table-0-0",
+        "database-anonymize-select-all",
+    );
+    let some = |cx: &mut VisualTestContext| {
+        let of = |selector| cx.debug_bounds(selector).is_some();
+        [
+            "database-anonymize-table-0-0-some",
+            "database-anonymize-select-all-some",
+        ]
+        .map(of)
+    };
+    assert_eq!(some(cx), [true, true]);
+    // With some of them, it checks the others.
+    click(cx, table);
+    assert_eq!((counts(&page, cx), some(cx)), ([1, 4, 1], [false, true]));
+    click(cx, table);
+    assert_eq!((counts(&page, cx), some(cx)), ([1, 0, 5], [false, true]));
+    click(cx, all);
+    assert_eq!((counts(&page, cx), some(cx)), ([0, 6, 0], [false, false]));
+    assert_eq!(rule(&page, cx, CALL_NOTES), Some(Rule::Empty));
+    assert_eq!(rule(&page, cx, NAME), Some(Rule::Name));
+    click(cx, all);
+    assert_eq!((counts(&page, cx), some(cx)), ([0, 0, 6], [false, false]));
+
+    // With a filter, only the ones it shows.
+    search(&page, cx, "notas");
+    click(cx, all);
+    assert_eq!(counts(&page, cx), [0, 2, 4]);
+    search(&page, cx, "llamadas.notas");
+    click(cx, all);
+    assert_eq!(counts(&page, cx), [0, 1, 5]);
+    assert_eq!(rule(&page, cx, CLIENT_NOTES), Some(Rule::Empty));
+    search(&page, cx, "nada de esto");
+    assert!(cx.debug_bounds(all).is_none());
+}
+
+#[gpui_kit::test]
+fn the_arrows_and_the_space_bar_check_without_the_mouse(cx: &mut TestAppContext) {
+    let temp = Temp::new();
+    let (view, cx, fake) = connect(cx, &temp, false);
+    let page = columns_step(&view, &fake, cx);
+    view.update_in(cx, |view, window, cx| view.focus_anonymizer(window, cx));
+    // The table, its first column and the second.
+    cx.simulate_keystrokes("down down down space");
+    assert_eq!(rule(&page, cx, NAME), Some(Rule::Keep));
+    // Its detail isn't a place to stop.
+    cx.simulate_keystrokes("right");
+    assert!(cx.debug_bounds("database-anonymize-detail").is_some());
+    cx.simulate_keystrokes("down space");
+    assert_eq!(rule(&page, cx, CITY), Some(Rule::Number));
+    cx.simulate_keystrokes("up left");
+    assert!(cx.debug_bounds("database-anonymize-detail").is_none());
+    cx.simulate_keystrokes("up up up up space");
+    assert_eq!(counts(&page, cx), [1, 4, 1]);
+    // In the field, a space is a space.
+    page.update_in(cx, |page, window, cx| {
+        let search = page.columns.as_ref().unwrap().search.clone().unwrap();
+        search.update(cx, |search, cx| search.focus(window, cx));
+    });
+    cx.simulate_keystrokes("down space");
+    assert_eq!(counts(&page, cx), [1, 4, 1]);
+}
+
+#[gpui_kit::test]
+fn a_personal_column_that_is_unchecked_has_to_be_marked_in_the_review(cx: &mut TestAppContext) {
+    let temp = Temp::new();
+    let (view, cx, fake) = connect(cx, &temp, false);
+    let page = columns_step(&view, &fake, cx);
+    click(cx, "database-anonymize-select-all");
+    click(cx, "database-anonymize-select-all");
+    // It is allowed, and said before going on.
+    assert!(cx.debug_bounds("database-anonymize-personal").is_some());
+    on(&page, &fake, cx);
+    assert_eq!(place(&page, cx), Place::Review);
+    page.read_with(cx, |page, _| {
+        let found = page.review.as_ref().unwrap().found(0).unwrap();
+        let places: Vec<_> = found.iter().map(|(one, _)| &*one.place).collect();
+        // Not the ones that were proposed to stay.
+        let expected = [
+            "[dbo].[clientes].[Nombre]",
+            "[dbo].[clientes].[Notas]",
+            "[dbo].[llamadas].[Notas]",
+        ];
+        assert_eq!(places, expected);
+    });
+    // Nothing starts without the mark.
+    let sent = fake.borrow().ran.len();
+    on(&page, &fake, cx);
+    assert_eq!(
+        (fake.borrow().ran.len(), place(&page, cx)),
+        (sent, Place::Review)
+    );
+    // Decided again, they are asked; left as they are, marked again.
+    click(cx, "database-anonymize-again-0");
+    assert_eq!(counts(&page, cx), [3, 0, 3]);
+    click(cx, "database-anonymize-select-all");
+    click(cx, "database-anonymize-select-all");
+    on(&page, &fake, cx);
+    on(&page, &fake, cx);
+    assert_eq!(place(&page, cx), Place::Review);
+    click(cx, "database-anonymize-found-0");
+    on(&page, &fake, cx);
+    assert_eq!(place(&page, cx), Place::Done);
+    page.read_with(cx, |page, _| {
+        let text = page.finished.as_ref().unwrap().text("ana");
+        assert!(text.contains("- dbo.clientes.Nombre: It looks personal"));
+    });
+}
+
+/// Another page, on the server's own database, up to its columns.
+fn live_columns(
+    view: &Entity<DatabaseView>,
+    fake: &Shared,
+    cx: &mut VisualTestContext,
+    database: &str,
+) -> Entity<Anonymizer> {
+    view.update(cx, |view, _| view.anonymizers.clear());
+    view.update_in(cx, |view, window, cx| {
+        view.open_anonymizer(Some(database.into()), window, cx);
+    });
+    let page = page(view, cx);
+    settle(&page, fake, cx);
+    on(&page, fake, cx);
+    assert_eq!(place(&page, cx), Place::Columns);
+    page
+}
+
+fn save(page: &Entity<Anonymizer>, cx: &mut VisualTestContext) {
+    page.update(cx, |page, cx| page.save_columns(cx));
+    cx.run_until_parked();
+}
+
+#[gpui_kit::test]
+fn what_was_decided_comes_back_for_the_same_database(cx: &mut TestAppContext) {
+    let temp = Temp::new();
+    let (view, cx, fake) = connect(cx, &temp, false);
+    let first = columns_step(&view, &fake, cx);
+    let told = |cx: &mut VisualTestContext| cx.debug_bounds("database-anonymize-kept").is_some();
+    assert!(!told(cx));
+    click(cx, "database-anonymize-check-clientes.Nombre");
+    click(cx, "database-anonymize-check-clientes.Notas");
+    save(&first, cx);
+    assert!(told(cx));
+    let [file] = &kept(&temp)[..] else {
+        panic!("one file");
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = std::fs::metadata(file).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+    // Neither the server nor the database, and the file's name isn't theirs.
+    let text = std::fs::read_to_string(file).unwrap();
+    for name in ["SRV", "example", "ventas"] {
+        assert!(!text.contains(name) && !file.to_string_lossy().contains(name));
+    }
+
+    // The backup's database is the server's with its name, changed since:
+    // `Ciudad` has another type, one is new and one is gone.
+    fake.borrow_mut().tables = vec![
+        (
+            "clientes".into(),
+            vec![
+                ("Id", "int", 4),
+                ("Nombre", "nvarchar", 240),
+                ("Ciudad", "nvarchar", 80),
+                ("Notas", "nvarchar", 400),
+                ("Zona", "nvarchar", 60),
+            ],
+        ),
+        ("llamadas".into(), vec![("Id", "int", 4)]),
+    ];
+    let page = live_columns(&view, &fake, cx, "ventas");
+    assert!(told(cx));
+    assert_eq!(rule(&page, cx, NAME), Some(Rule::Keep));
+    assert_eq!(rule(&page, cx, CLIENT_NOTES), Some(Rule::Empty));
+    with(&page, cx, |columns, _| {
+        let fit = columns.kept.fit.as_ref().unwrap();
+        let new = ColumnId {
+            table: 0,
+            column: 4,
+        };
+        assert_eq!((&fit.new[..], &fit.changed[..]), (&[new][..], &[CITY][..]));
+        assert_eq!(fit.gone, 1);
+    });
+    // They have a list of their own.
+    click(cx, "database-anonymize-tab-5");
+    for (column, there) in [("Zona", true), ("Ciudad", true), ("Notas", false)] {
+        let selector = format!("database-anonymize-column-clientes.{column}");
+        let drawn = cx.debug_bounds(Box::leak(selector.into_boxed_str()));
+        assert_eq!(drawn.is_some(), there, "{column}");
+    }
+
+    // It skips nothing: `Nombre` stays, and has to be marked again.
+    on(&page, &fake, cx);
+    let sent = fake.borrow().ran.len();
+    on(&page, &fake, cx);
+    assert_eq!(
+        (fake.borrow().ran.len(), place(&page, cx)),
+        (sent, Place::Review)
+    );
+
+    // Another database has its own.
+    fake.borrow_mut().databases.get_mut("otra").unwrap().mark = None;
+    live_columns(&view, &fake, cx, "otra");
+    assert!(!told(cx));
+
+    // Forgotten, what is decided stays in the page, and the next begins anew.
+    let page = live_columns(&view, &fake, cx, "ventas");
+    page.update(cx, |page, cx| page.forget_columns(cx));
+    cx.run_until_parked();
+    assert!(!told(cx) && kept(&temp).is_empty());
+    assert_eq!(rule(&page, cx, NAME), Some(Rule::Keep));
+    let page = live_columns(&view, &fake, cx, "ventas");
+    assert_eq!(rule(&page, cx, NAME), Some(Rule::Name));
+}
+
+#[gpui_kit::test]
+fn a_fixed_text_is_saved_only_once_it_was_looked_for(cx: &mut TestAppContext) {
+    let temp = Temp::new();
+    let (view, cx, fake) = connect(cx, &temp, false);
+    let page = columns_step(&view, &fake, cx);
+    let fixed = || Decision::Fixed("TEXTOFIJO".into());
+    with(&page, cx, |columns, run| {
+        let empty = Decision::Rule(Rule::Empty);
+        columns.choices.decide(run, &[CALL_NOTES], &empty);
+        columns.choices.decide(run, &[CLIENT_NOTES], &fixed());
+    });
+    let has = |temp: &Temp| {
+        let text = std::fs::read_to_string(&kept(temp)[0]).unwrap();
+        assert!(text.contains(r#""way":"fixed""#));
+        text.contains("TEXTOFIJO")
+    };
+    save(&page, cx);
+    assert!(!has(&temp));
+    on(&page, &fake, cx);
+    assert_eq!(place(&page, cx), Place::Review);
+    click(cx, "database-anonymize-keep");
+    assert!(has(&temp));
+    // With another decision, others are the real values it has to be looked for
+    // among.
+    page.update(cx, |page, cx| page.back(None, cx));
+    save(&page, cx);
+    assert!(has(&temp));
+    with(&page, cx, |columns, run| {
+        let number = Decision::Rule(Rule::Number);
+        columns.choices.decide(run, &[CITY], &number);
+    });
+    save(&page, cx);
+    assert!(!has(&temp));
+    // It comes back to be decided.
+    let page = live_columns(&view, &fake, cx, "ventas");
+    assert_eq!(rule(&page, cx, CLIENT_NOTES), None);
+    assert_eq!(rule(&page, cx, CALL_NOTES), Some(Rule::Empty));
+
+    // One with a real value inside is let be by the person, and isn't saved.
+    with(&page, cx, |columns, run| {
+        columns.choices.decide(run, &[CLIENT_NOTES], &fixed());
+    });
+    fake.borrow_mut()
+        .tricks
+        .push(("Real values written in the code", Trick::FindsIn("Notas")));
+    on(&page, &fake, cx);
+    assert_eq!(place(&page, cx), Place::Review);
+    save(&page, cx);
+    assert!(!has(&temp));
+}
+
+#[gpui_kit::test]
+fn a_saved_file_that_cannot_be_read_is_told_and_is_not_in_the_way(cx: &mut TestAppContext) {
+    let temp = Temp::new();
+    let (view, cx, fake) = connect(cx, &temp, false);
+    let page = columns_step(&view, &fake, cx);
+    save(&page, cx);
+    std::fs::write(&kept(&temp)[0], "{\"day\":").unwrap();
+    let page = live_columns(&view, &fake, cx, "ventas");
+    assert!(cx.debug_bounds("database-anonymize-kept").is_some());
+    with(&page, cx, |columns, _| {
+        assert!(matches!(columns.kept.file, super::kept::File::Unread));
+    });
+    assert_eq!(counts(&page, cx), [2, 1, 3]);
+    decide(&page, cx);
+    on(&page, &fake, cx);
+    assert_eq!(place(&page, cx), Place::Review);
+    save(&page, cx);
+    let page = live_columns(&view, &fake, cx, "ventas");
+    assert_eq!(counts(&page, cx), [0, 3, 3]);
 }
 
 #[gpui_kit::test]
@@ -818,7 +1187,7 @@ fn no_matches_is_not_said_when_the_code_has_one(cx: &mut TestAppContext) {
         on(&page, &fake, cx);
         decide(&page, cx);
         // The only code there is to be copied.
-        click(cx, "database-anonymize-tab-3");
+        click(cx, "database-anonymize-tab-4");
         click(cx, "database-anonymize-include-0");
         on(&page, &fake, cx);
         let said =
@@ -1211,6 +1580,10 @@ fn no_value_gets_out_of_the_page(cx: &mut TestAppContext) {
         columns.choices.decide(run, &[CITY], &fixed);
     });
     cx.run_until_parked();
+    // What is saved of it has names, and neither a value nor a text that
+    // wasn't looked for.
+    save(&page, cx);
+    assert!(written(&temp).contains("Ciudad") && !written(&temp).contains("TEXTOFIJO"));
     for debug in [
         format!(
             "{:?}",
@@ -1241,6 +1614,8 @@ fn no_value_gets_out_of_the_page(cx: &mut TestAppContext) {
         let text = page.review.as_ref().unwrap().text();
         assert!(text.contains("TEXTOFIJO") && !text.contains(SECRET));
     });
+    save(&page, cx);
+    assert!(written(&temp).contains("TEXTOFIJO") && !written(&temp).contains(SECRET));
     // An error's words are for the page, and go with what comes next.
     fake.borrow_mut().tricks.push(("Rows", Trick::Error(2_628)));
     on(&page, &fake, cx);
@@ -1310,7 +1685,7 @@ fn what_reaches_out_is_brought_in_only_if_asked(cx: &mut TestAppContext) {
         })
     };
     assert_eq!(asks(&page, cx), 1);
-    click(cx, "database-anonymize-tab-3");
+    click(cx, "database-anonymize-tab-4");
     click(cx, "database-anonymize-include-0");
     assert_eq!(asks(&page, cx), 0);
     // No column is added: what was confirmed stays so.
@@ -1382,6 +1757,7 @@ mod texts {
             include_str!("choices.rs"),
             include_str!("columns.rs"),
             include_str!("done.rs"),
+            include_str!("kept.rs"),
             include_str!("parts.rs"),
             include_str!("progress.rs"),
             include_str!("remains.rs"),
