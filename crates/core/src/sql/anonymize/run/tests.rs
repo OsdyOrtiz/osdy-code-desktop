@@ -934,14 +934,16 @@ fn what_cannot_be_used_is_refused_before_anything_is_made() {
         rejected(false, "The backups of the file", Ok(ResultSet::default())),
         Some(Reject::NotABackup)
     );
-    let room = rows(&[&[r"C:\", "9999999", "9"], &[r"D:\", "1499", "100000"]]);
-    assert_eq!(
-        rejected(false, "The room on the disks", Ok(room)),
-        Some(Reject::NoRoom {
-            need: 1500,
-            free: 1499
-        })
-    );
+    // What it takes, and what the filling leaves free: it isn't begun to be cut.
+    let need = 1500 + (2 << 30);
+    let room = |free: u64| {
+        let free = free.to_string();
+        let room = rows(&[&[r"C:\", "9999999", "9"], &[r"D:\", &free, "100000"]]);
+        rejected(false, "The room on the disks", Ok(room))
+    };
+    let free = need - 1;
+    assert_eq!(room(free), Some(Reject::NoRoom { need, free }));
+    assert_eq!(room(need), None);
     // Nobody knows: the server will say.
     assert_eq!(rejected(false, "The room on the disks", Err(300)), None);
 

@@ -1758,7 +1758,9 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
         "It moves up to 180 days: the year and the age can almost be told." => {
             "Se corre hasta 180 días: el año y la edad casi se adivinan."
         }
-        "It needs {need} and there are {free} free." => "Necesita {need} y hay {free} libres.",
+        "With what is left for the rest of the server, it needs {need} and there are {free} free." => {
+            "Con lo que se deja libre para el resto del servidor, necesita {need} y hay {free} libres."
+        }
         "It says which databases were made, in case the app closes: nothing goes on without it. Check the disk and the permissions of the app's folder." => {
             "Dice qué bases se crearon, por si la app se cierra: sin eso no se sigue. Revisa el disco y los permisos de la carpeta de la app."
         }

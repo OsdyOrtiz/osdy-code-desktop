@@ -494,7 +494,7 @@ Between the `SINGLE_USER` and the `DROP` the number and the time are looked at a
 
 What the lists' 2 KB are made of wasn't measured: by their types the two rows are under 400 bytes, and the rest is likely the log of each step and pages split when the rows grow. What is cheap is done: every statement is its own transaction, so the log is reused between them, and the 64 random bytes aren't written before the round that uses them. Packing them more isn't worth it until `real_anonymize` measures which part is which.
 
-If the volume can't be read (permission, or no database there yet), it says so and lets it go on. During the filling, under 5% or 2 GB free, it stops before the next table.
+If the volume can't be read (permission, or no database there yet), it says so and lets it go on. 5% of the disk is left free for the rest of the server, never under 2 GB nor over 10: 5% of a large disk was more than the whole copy, and stopped it. It is asked for on top of the restore before starting, and during the filling, under it, it stops before the next table.
 
 **When it is cut** (`anonymize/run`). Whatever happens, at any step, the run does the same:
 

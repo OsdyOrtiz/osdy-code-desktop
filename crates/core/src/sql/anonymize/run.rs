@@ -1014,12 +1014,15 @@ impl Run {
             }
             Stage::Volumes => {
                 self.spaces = first.map(server::parse_space).unwrap_or_default();
-                let free = asked::free_in(&self.server.data, &self.spaces);
-                match (self.need, free) {
-                    (Some(need), Some(free)) if need > free => {
-                        self.reject(Reject::NoRoom { need, free });
-                    }
-                    _ => self.state = State::Start,
+                let disk = asked::disk_of(&self.server.data, &self.spaces);
+                // The filling would stop under its floor.
+                let short = self.need.zip(disk).and_then(|(need, disk)| {
+                    let (need, free) = (need + disk.floor(), disk.free);
+                    (need > free).then_some(Reject::NoRoom { need, free })
+                });
+                match short {
+                    Some(why) => self.reject(why),
+                    None => self.state = State::Start,
                 }
             }
             Stage::Copy => {

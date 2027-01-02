@@ -418,9 +418,14 @@ pub struct Space {
 }
 
 impl Space {
-    /// Nothing more is filled with this: under 5% or 2 GB.
+    /// What is left free for the rest of the server: 5%, from 2 to 10 GB.
+    pub fn floor(&self) -> u64 {
+        (self.total / 20).clamp(2 << 30, 10 << 30)
+    }
+
+    /// Nothing more is filled with this.
     pub fn is_short(&self) -> bool {
-        self.free < self.total / 20 || self.free < 2 << 30
+        self.free < self.floor()
     }
 }
 

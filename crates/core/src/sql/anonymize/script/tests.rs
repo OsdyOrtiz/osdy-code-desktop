@@ -1526,8 +1526,11 @@ fn a_full_disk_is_seen_before_the_next_table() {
         server::parse_space(&set(vec![cells(&row)])).remove(0)
     };
     assert!(space(1, 10).is_short());
-    assert!(space(20, 511).is_short());
-    assert!(!space(30, 511).is_short());
+    assert!(!space(3, 10).is_short());
+    assert!(space(4, 100).is_short());
+    // A large disk doesn't ask for more the larger it is.
+    assert!(space(9, 4_000).is_short());
+    assert!(!space(11, 4_000).is_short());
     assert!(server::space_query("a'b").contains("DB_ID(N'a''b')"));
     assert!(server::size_query("a]b").contains("[a]]b].sys.allocation_units"));
 }

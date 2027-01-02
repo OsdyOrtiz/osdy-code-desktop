@@ -640,7 +640,7 @@ impl Anonymizer {
                 Reject::NoRoom { need, free } => format!(
                     "{} {}",
                     t(why.text()),
-                    t("It needs {need} and there are {free} free.")
+                    t("With what is left for the rest of the server, it needs {need} and there are {free} free.")
                         .replace("{need}", &human_size(*need))
                         .replace("{free}", &human_size(*free))
                 ),

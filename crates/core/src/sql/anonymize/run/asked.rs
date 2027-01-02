@@ -227,15 +227,18 @@ WHERE NOT EXISTS (SELECT 1 FROM [master].sys.certificates AS c WHERE c.thumbprin
     )
 }
 
-/// The free bytes of the disk a folder is in: the one with the longest name
-/// that starts it. `None` when nobody knows.
-pub(super) fn free_in(folder: &str, spaces: &[super::Space]) -> Option<u64> {
+/// The disk a folder is in: the one with the longest name that starts it.
+/// `None` when nobody knows.
+pub(super) fn disk_of<'a>(folder: &str, spaces: &'a [super::Space]) -> Option<&'a super::Space> {
     let folder = folder.to_lowercase();
     let holds = |space: &&super::Space| folder.starts_with(&space.volume.to_lowercase());
     let volume = spaces.iter().filter(holds);
-    volume
-        .max_by_key(|space| space.volume.len())
-        .map(|space| space.free)
+    volume.max_by_key(|space| space.volume.len())
+}
+
+/// Its free bytes.
+pub(super) fn free_in(folder: &str, spaces: &[super::Space]) -> Option<u64> {
+    disk_of(folder, spaces).map(|space| space.free)
 }
 
 /// A database that rows are read from.
