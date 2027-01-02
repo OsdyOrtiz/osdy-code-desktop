@@ -88,6 +88,11 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
             "“{project}” ya no está en Engram, así que el asistente no encuentra nada ahí."
         }
         "The projects can't be read: {why}" => "No se pueden leer los proyectos: {why}",
+        "Look at your query" => "Mirar tu consulta",
+        "Read the structure" => "Leer la estructura",
+        "Write in the editor" => "Escribir en el editor",
+        "Look in its memory" => "Buscar en su memoria",
+        "Save in its memory" => "Guardar en su memoria",
         "It keeps decisions and preferences in Engram. Those it uses go to your model's provider." => {
             "Guarda decisiones y preferencias en Engram. Las que usa van al proveedor de tu modelo."
         }

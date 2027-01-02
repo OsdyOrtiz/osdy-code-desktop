@@ -27,6 +27,11 @@ pub fn summarize_in(language: Language, name: &str, args: &Value, details: &Valu
         "find" => ("Find", arg("pattern")),
         "ls" => ("List", arg("path")),
         "todo" => ("Todo", arg("action")),
+        "db_screen" => ("Look at your query", String::new()),
+        "db_schema" => ("Read the structure", String::new()),
+        "db_write" => ("Write in the editor", String::new()),
+        "db_recall" => ("Look in its memory", arg("search")),
+        "db_remember" => ("Save in its memory", arg("topic")),
         // `click app · text/Save`, `open https://… `, `screenshot app`.
         "browser" => {
             let head = [arg("op"), arg("tab")]
@@ -172,6 +177,22 @@ mod tests {
                 added: Some(2),
                 removed: Some(1)
             }
+        );
+    }
+
+    #[test]
+    fn the_database_agents_tools_have_names_a_person_reads() {
+        for name in crate::sql::agent::TOOLS {
+            let told = summarize_in(Language::Spanish, name, &json!({}), &Value::Null);
+            assert!(!told.title.starts_with("Db "), "{name}");
+            let english = summarize(name, &json!({}), &Value::Null);
+            assert_ne!(told.title, english.title, "{name} is in Spanish");
+        }
+        let args = json!({"about": "preference", "topic": "Alias", "text": "In lower case"});
+        let told = summarize("db_remember", &args, &Value::Null);
+        assert_eq!(
+            (&*told.title, &*told.subject),
+            ("Save in its memory", "Alias")
         );
     }
 

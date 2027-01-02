@@ -387,9 +387,9 @@ impl DatabaseAgent {
             false => t("Turn memory off"),
         };
         h_flex()
-            .flex_wrap()
+            .items_end()
             .gap_1()
-            .child(div().flex_1().child(text))
+            .child(div().flex_1().min_w_0().child(text))
             .child(
                 Button::new("database-agent-memory")
                     .debug_selector(|| "database-agent-memory".into())
