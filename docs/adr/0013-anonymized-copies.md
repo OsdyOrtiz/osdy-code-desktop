@@ -509,7 +509,7 @@ The `DROP` takes the database from inside it. While the session is there nobody 
 
 What the lists' 2 KB are made of wasn't measured: by their types the two rows are under 400 bytes, and the rest is likely the log of each step and pages split when the rows grow. What is cheap is done: every statement is its own transaction, so the log is reused between them, and the 64 random bytes aren't written before the round that uses them. Packing them more isn't worth it until `real_anonymize` measures which part is which.
 
-If the volume can't be read (permission, no database there yet, or the server gives no name of it), it says so and lets it go on. 5% of the disk is left free for the rest of the server, never under 2 GB nor over 10: 5% of a large disk was more than the whole copy, and stopped it. It is asked for on each of those disks on top of what goes there before starting, and during the filling, under it, it stops before the next table.
+If the volume can't be read (permission, no database there yet, or the server gives no name of it), it says so and lets it go on. 5% of the disk is left free for the rest of the server, never under 2 GB nor over 10: 5% of a large disk was more than the whole copy, and stopped it. The server only tells of the disks that already have files of some database: a folder that is a mount point of its own without any is taken for the disk it hangs from. It is asked for on each of those disks on top of what goes there before starting, and during the filling, under it, it stops before the next table.
 
 **When it is cut** (`anonymize/run`). Whatever happens, at any step, the run does the same:
 
