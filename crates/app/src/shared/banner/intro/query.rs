@@ -138,6 +138,12 @@ fn table(t: f32) -> f32 {
     1. - smooth(seg(t, LEAP, LEAP + 0.32))
 }
 
+/// The ink of what stays when the table goes: it crosses from the night to the
+/// panel as the table fades.
+fn crossing(t: f32) -> Ink {
+    Ink::night().toward(ground(), 1. - table(t))
+}
+
 #[derive(Clone, Copy, Debug)]
 struct Cursor {
     /// Its center.
@@ -292,6 +298,7 @@ fn letter(sheet: &Sheet, letter: &Letter, t: f32) -> Option<Pose> {
     if d < 0. {
         return None;
     }
+    let ink = crossing(t);
     let pop = 1. + 0.38 * (1. - bounce(seg(d, 0., 0.3)));
     let leaves = sheet.passing(letter.mid) + 0.01;
     let p = seg(t, leaves, leaves + 0.4);
@@ -310,7 +317,7 @@ fn letter(sheet: &Sheet, letter: &Letter, t: f32) -> Option<Pose> {
         scale,
         stretch: [pop, pop],
         turn: 0.1 * (PI * p).sin() * side,
-        color: mix(letter.color(), name::flash(), 1. - seg(d, 0.02, 0.26)),
+        color: mix(letter.word.color(ink), ink.flash, 1. - seg(d, 0.02, 0.26)),
     })
 }
 
@@ -364,7 +371,7 @@ fn paint_scene(pen: &mut Pen, sheet: &Sheet, now: Moment) {
             pen.layer(|pen| {
                 for y in [0.32, 0.77] {
                     let at = [x, lockup.height * y];
-                    pen.halo(at, 150. * lockup.scale, osdy(), 0.12 * strength);
+                    pen.halo(at, 150. * lockup.scale, Ink::night().osdy, 0.12 * strength);
                 }
             });
         }
@@ -374,7 +381,7 @@ fn paint_scene(pen: &mut Pen, sheet: &Sheet, now: Moment) {
             };
             if let Some((x, _)) = glow {
                 let away = (one.mid - x) / (70. * lockup.scale);
-                pose.color = mix(pose.color, name::flash(), 0.45 * (-away * away).exp());
+                pose.color = mix(pose.color, crossing(t).flash, 0.45 * (-away * away).exp());
             }
             name::letter(pen, one, pose);
         }
@@ -394,7 +401,7 @@ fn paint_scene(pen: &mut Pen, sheet: &Sheet, now: Moment) {
     let d = t - HIT;
     if d > 0. && d < 0.34 {
         let e = ease_out(d / 0.34);
-        let color = brow().opacity(0.75 * (1. - d / 0.34));
+        let color = ground().brow.opacity(0.75 * (1. - d / 0.34));
         pen.layer(|pen| {
             for j in 0..10 {
                 let side = if j < 5 { -1. } else { 1. };
@@ -460,12 +467,19 @@ fn paint_sheet(pen: &mut Pen, sheet: &Sheet, bar: Cursor, t: f32) {
             1. + 0.1 * gone,
         ))
         .compose(moved([-center, -mid]));
-    let (night, code, muted) = (night(), code(), ui::muted());
+    let (night, muted) = (night(), night::muted());
+    let Ink {
+        osdy,
+        code,
+        brow,
+        flash,
+        ..
+    } = Ink::night();
 
     pen.layer(|pen| {
         let reach = (width * 0.5).min(430. * u);
         let alpha = 0.2 * left_over * seg(t, 0., 0.2);
-        wide_halo(pen, [center, (top + bottom) / 2.], reach, osdy(), alpha);
+        wide_halo(pen, [center, (top + bottom) / 2.], reach, osdy, alpha);
     });
     pen.layer(|pen| {
         let wide = (right - left) * lerp(0.14, 1., ease_out(seg(t, 0., 0.16)));
@@ -493,7 +507,7 @@ fn paint_sheet(pen: &mut Pen, sheet: &Sheet, bar: Cursor, t: f32) {
             let color = match i {
                 0..6 | 13..18 => code,
                 23 => muted,
-                _ => brow(),
+                _ => brow,
             };
             let at = [sheet.text + (i as f32 + 0.5) * sheet.advance, mid + u];
             character(
@@ -504,7 +518,7 @@ fn paint_sheet(pen: &mut Pen, sheet: &Sheet, bar: Cursor, t: f32) {
                     1. + 0.5 * (1. - tall),
                     tall * (1. + 0.18 * born),
                 )),
-                mix(color, name::flash(), (0.8 * born).max(seg(d, -0.05, 0.))),
+                mix(color, flash, (0.8 * born).max(seg(d, -0.05, 0.))),
             );
         }
     });
@@ -563,8 +577,9 @@ fn paint_cursor(pen: &mut Pen, sheet: &Sheet, bar: Cursor, t: f32, shown: f32, p
         turn,
         hot,
     } = bar;
+    let (ink, light) = (crossing(t), Ink::night());
     if hot > 0. {
-        let trail = mix(amber(), name::flash(), 0.5);
+        let trail = mix(light.amber, light.flash, 0.5);
         pen.layer(|pen| {
             if t < SCAN {
                 let v = 1. - seg(t, HIT + DASH - 0.04, HIT + DASH + 0.06);
@@ -595,8 +610,13 @@ fn paint_cursor(pen: &mut Pen, sheet: &Sheet, bar: Cursor, t: f32, shown: f32, p
         });
     }
     pen.layer(|pen| {
-        pen.halo([x, y], (70. * u).min(width - x), amber(), 0.4 * hot * shown);
-        let color = mix(amber(), name::flash(), hot * 0.6).opacity(pulse * shown);
+        pen.halo(
+            [x, y],
+            (70. * u).min(width - x),
+            light.amber,
+            0.4 * hot * shown,
+        );
+        let color = mix(ink.amber, ink.flash, hot * 0.6).opacity(pulse * shown);
         let bar = [-length / 2., -thick / 2., length, thick];
         if t >= SETTLED {
             pen.rect([x + bar[0], y + bar[1], length, thick], px(0.), color);
@@ -739,7 +759,7 @@ fn character(pen: &mut Pen, ch: char, side: f32, m: TransformationMatrix, color:
 
 #[cfg(test)]
 mod tests {
-    use super::super::{BannerConfig, Moment, PI};
+    use super::super::{BannerConfig, Moment, PI, mix};
     use super::{
         CELLS, DASH, DURATION, GLYPHS, HIT, KEYS, LAND, LAST, LEAP, OPEN, QUERY, SCAN, SETTLED,
         STEP, Sheet, Word, cursor, letter, raccoon, sweep, table,
@@ -821,6 +841,28 @@ mod tests {
         }
         let read = SCAN + CELLS as f32 * STEP;
         assert!(read < LEAP, "all read before the table goes");
+    }
+
+    /// The table is night; what it leaves ends on the panel.
+    #[test]
+    fn letters_and_cursor_change_ink_as_the_table_fades() {
+        use super::{Ink, crossing, ground};
+        use crate::shared::themes::{test_catalog, with_test_theme};
+        for theme in test_catalog() {
+            with_test_theme(&theme, || {
+                let (night, panel) = (Ink::night(), ground());
+                assert_eq!(night != panel, theme.light, "{}", theme.name);
+                assert!(near(crossing(LEAP).osdy.l, night.osdy.l));
+                let half = crossing(LEAP + 0.16);
+                let middle = mix(night.osdy, panel.osdy, 1. - table(LEAP + 0.16));
+                assert_eq!(half.osdy, middle);
+                let sheet = Sheet::new(BOTH, 1268., DURATION);
+                for one in &sheet.lockup.letters {
+                    let (end, rest) = (letter(&sheet, one, DURATION).unwrap(), one.pose());
+                    assert!((end.color.l - rest.color.l).abs() < 1e-3);
+                }
+            });
+        }
     }
 
     #[test]

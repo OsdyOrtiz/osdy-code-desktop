@@ -14,9 +14,9 @@ use std::f32::consts::{PI, TAU};
 use gpui_kit::*;
 
 use super::{
-    BADGE, BADGE_CANVAS, BADGE_LAYERS, BannerConfig, GAP, GLYPH_LAYERS, HOLD, HOP, SPACE, WORDMARK,
-    WORDMARK_ASPECT, WORDMARK_CANVAS_HEIGHT, WORDMARK_CANVAS_WIDTH, cursor_breath, eyes_closed,
-    glyph_edge, ink, orbit, solid_well,
+    BADGE, BADGE_CANVAS, BADGE_LAYERS, BannerConfig, GAP, GLYPH_LAYERS, HOLD, HOP, Ink, NIGHT,
+    SPACE, WORDMARK, WORDMARK_ASPECT, WORDMARK_CANVAS_HEIGHT, WORDMARK_CANVAS_WIDTH, cursor_breath,
+    eyes_closed, glyph_edge, mix, night, orbit,
 };
 use crate::shared::kisses::noise;
 use crate::shared::ui;
@@ -237,51 +237,32 @@ const LETTER_MIDS: [f32; 8] = [92.6, 210.4, 323.3, 435., 604.85, 717.45, 844.8, 
 struct Letter {
     path: &'static str,
     mid: f32,
-    color: Hsla,
+}
+
+impl Ink {
+    /// That of letter `i` of the wordmark.
+    fn letter(&self, i: usize) -> Hsla {
+        if i < SPACE { self.osdy } else { self.code }
+    }
 }
 
 fn letters() -> impl Iterator<Item = (usize, Letter)> {
-    let (osdy, code) = (osdy(), code());
     GLYPH_LAYERS
         .into_iter()
         .flatten()
         .zip(LETTER_MIDS)
         .enumerate()
-        .map(move |(i, (path, mid))| {
-            let color = if i < SPACE { osdy } else { code };
-            (i, Letter { path, mid, color })
-        })
+        .map(|(i, (path, mid))| (i, Letter { path, mid }))
 }
 
-fn osdy() -> Hsla {
-    ink(ui::info, 0x7aa2f7)
+/// The ink of what an opening paints straight on its pane. Only the terminal's
+/// stays on its own night.
+fn ground() -> Ink {
+    Ink::on(ui::panel())
 }
-fn code() -> Hsla {
-    ink(ui::purple, 0xbb9af7)
-}
-fn cyan() -> Hsla {
-    ink(ui::teal, 0x7dcfff)
-}
-fn amber() -> Hsla {
-    ink(ui::warning, 0xe0af68)
-}
-fn brow() -> Hsla {
-    ink(ui::muted, 0xb4c3f8)
-}
+
 fn night() -> Hsla {
-    ink(solid_well, 0x15162a)
-}
-
-/// `a` turned into `b` by `t`, channel by channel.
-fn mix(a: Hsla, b: Hsla, t: f32) -> Hsla {
-    let (a, b): (Rgba, Rgba) = (a.into(), b.into());
-    Rgba {
-        r: lerp(a.r, b.r, t),
-        g: lerp(a.g, b.g, t),
-        b: lerp(a.b, b.b, t),
-        a: lerp(a.a, b.a, t),
-    }
-    .into()
+    rgb(NIGHT).into()
 }
 
 fn lerp(a: f32, b: f32, t: f32) -> f32 {
@@ -373,6 +354,7 @@ fn paint_orbit(pen: &mut Pen, config: BannerConfig, width: f32, now: Moment) {
     let [cx, cy] = center;
     let u = header.scale / 4.;
     let warp = (-t * 3.2).exp();
+    let (ink, light) = (ground(), Ink::night());
     let logo = config.show_rose;
     let ring = Ring {
         center,
@@ -380,6 +362,7 @@ fn paint_orbit(pen: &mut Pen, config: BannerConfig, width: f32, now: Moment) {
         u,
         // The far arc only hides once there is a raccoon in front of it.
         hidden: if logo { seg(t, 0.8, 1.1) } else { 0. },
+        ink,
     };
 
     paint_stars(pen, width, cy, t, warp);
@@ -390,8 +373,8 @@ fn paint_orbit(pen: &mut Pen, config: BannerConfig, width: f32, now: Moment) {
         0.
     };
     pen.layer(|pen| {
-        pen.halo(center, 230. * k, osdy(), 0.5 * flash);
-        pen.halo(center, 150. * k, code(), 0.45 * flash);
+        pen.halo(center, 230. * k, light.osdy, 0.5 * flash);
+        pen.halo(center, 150. * k, light.code, 0.45 * flash);
     });
 
     // Without a badge the comets only launch the letters, then leave.
@@ -427,7 +410,7 @@ fn paint_orbit(pen: &mut Pen, config: BannerConfig, width: f32, now: Moment) {
                 ring.at(&spot(angle, 1. + 2.2 * ease_out(wave)))
             })
             .collect();
-        let color = cyan().opacity(0.6 * (1. - wave).powf(1.5));
+        let color = ink.cyan.opacity(0.6 * (1. - wave).powf(1.5));
         pen.layer(|pen| pen.polyline(&points, (4. * (1. - wave) + 0.6) * u, color));
     }
 
@@ -481,17 +464,18 @@ fn paint_orbit(pen: &mut Pen, config: BannerConfig, width: f32, now: Moment) {
                 .scale(size(grow, grow))
                 .compose(moved([-letter.mid, -94.]));
             let alpha = if echo > 0 { 0.12 } else { p * 4. };
-            pen.glyph(&header, letter.path, place, letter.color.opacity(alpha));
+            let color = ink.letter(i).opacity(alpha);
+            pen.glyph(&header, letter.path, place, color);
             let shine = 0.6 * (PI * seg(p, 0.6, 1.)).sin();
             if echo == 0 && shine > 0.01 {
-                pen.glyph(&header, letter.path, place, white().opacity(shine));
+                pen.glyph(&header, letter.path, place, ink.flash.opacity(shine));
             }
         }
     }
     let grown = ease_out(seg(t, 2.36, ORBIT_CURSOR));
     if grown > 0. {
         let [x, y, w, h] = header.cursor();
-        let color = amber().opacity(now.pulse(ORBIT_CURSOR));
+        let color = ink.amber.opacity(now.pulse(ORBIT_CURSOR));
         pen.layer(|pen| pen.rect([x, y, w * grown, h], px(0.), color));
     }
 }
@@ -502,7 +486,7 @@ fn paint_stars(pen: &mut Pen, width: f32, cy: f32, t: f32, warp: f32) {
     if sky <= 0. || width <= 0. {
         return;
     }
-    let (brow, cyan) = (brow(), cyan());
+    let Ink { brow, cyan, .. } = ground();
     let reach = (width * 0.6).max(300.);
     pen.layer(|pen| {
         for i in 0..130 {

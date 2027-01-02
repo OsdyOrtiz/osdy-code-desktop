@@ -45,6 +45,8 @@ pub(super) struct Ring {
     pub u: f32,
     /// How much of the far arc hides behind the raccoon.
     pub hidden: f32,
+    /// What its dust, rail and comets are painted with.
+    pub ink: Ink,
 }
 
 impl Ring {
@@ -57,7 +59,7 @@ impl Ring {
 
     /// `heat` is how recently a comet passed an angle, `None` before it did.
     pub fn dust(&self, pen: &mut Pen, front: bool, heat: impl Fn(f32) -> Option<f32>) {
-        let colors = [osdy(), code()];
+        let colors = [self.ink.osdy, self.ink.code];
         for i in 0..120 {
             let angle = i as f32 / 120. * TAU;
             let p = spot(angle, 1. + (noise(i, 21) - 0.5).powi(3) * 0.4);
@@ -71,7 +73,7 @@ impl Ring {
             let side = (0.9 + 1.1 * noise(i, 22) * near + 1.2 * hot) * self.u.max(0.7);
             let alpha = (0.2 + 0.45 * near + 0.35 * hot) * p.seen(self.hidden);
             let [x, y] = self.at(&p);
-            let color = mix(colors[i % 2], white(), 0.6 * hot).opacity(alpha);
+            let color = mix(colors[i % 2], self.ink.flash, 0.6 * hot).opacity(alpha);
             pen.rect([x - side / 2., y - side / 2., side, side], px(0.), color);
         }
     }
@@ -79,7 +81,7 @@ impl Ring {
     /// Two arcs, each `sweep` radians on from where `start` puts comet `n`.
     pub fn rail(&self, pen: &mut Pen, front: bool, start: impl Fn(usize) -> f32, sweep: f32) {
         const STEPS: usize = 48;
-        let color = code();
+        let color = self.ink.code;
         let step = sweep / STEPS as f32;
         for n in 0..2 {
             for i in 0..STEPS {
@@ -106,7 +108,8 @@ impl Ring {
         alpha: f32,
         flare: f32,
     ) {
-        let colors = [cyan(), code()];
+        let of = |ink: Ink| [ink.cyan, ink.code];
+        let (colors, glows) = (of(self.ink), of(Ink::night()));
         let seen = |p: &Spot| {
             let seen = p.seen(self.hidden) * alpha;
             (p.is_front() == front && seen > 0.01).then_some(seen)
@@ -126,21 +129,22 @@ impl Ring {
                     let (a, b) = (self.at(&q), self.at(&p));
                     let glow = color.opacity(0.16 * left * seen);
                     pen.segment(a, b, 13. * left * self.u + 1., glow);
-                    let core = mix(color, white(), 0.5 * left).opacity(0.9 * left * left * seen);
+                    let core =
+                        mix(color, self.ink.flash, 0.5 * left).opacity(0.9 * left * left * seen);
                     pen.segment(a, b, 4. * left * self.u + 0.4, core);
                 }
             }
         });
         pen.layer(|pen| {
-            for (n, color) in colors.into_iter().enumerate() {
+            for (n, glow) in glows.into_iter().enumerate() {
                 let Some(head) = path(n, 0) else {
                     continue;
                 };
                 if let Some(seen) = seen(&head) {
                     let side = (0.8 + 0.2 * head.depth) * flare * self.u.max(0.6);
                     let at = self.at(&head);
-                    pen.halo(at, 24. * side, color, 0.8 * seen);
-                    pen.disc(at, 3.2 * side, white().opacity(seen));
+                    pen.halo(at, 24. * side, glow, 0.8 * seen);
+                    pen.disc(at, 3.2 * side, self.ink.flash.opacity(seen));
                 }
             }
         });

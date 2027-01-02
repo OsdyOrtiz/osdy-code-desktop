@@ -7,11 +7,15 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::shared::kisses::{noise, paint_particle};
-use crate::shared::{themes, ui};
+use crate::shared::ui;
 
+mod ink;
+use ink::Ink;
 pub mod intro;
 #[path = "brand/orbit.rs"]
 mod orbit;
+#[cfg(test)]
+mod painted;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BannerConfig {
@@ -81,8 +85,8 @@ pub fn read_config(config_home: &Path) -> BannerConfig {
 }
 
 /// The brand's Tokyo Night palette, the same in every app theme: the
-/// welcome screen is drawn in it. The banner follows the theme, except the
-/// default one, where it keeps the artwork's own colors.
+/// welcome screen is drawn in it, and the banner takes its blue, violet and
+/// amber from it on a dark ground.
 /// Blue and violet carry the brand, green marks finished steps and amber is
 /// the small warm accent (the step counter).
 pub mod night {
@@ -144,6 +148,8 @@ pub const WRITE: Duration = Duration::from_millis(1300);
 
 const BADGE: f32 = 48.;
 const BADGE_CANVAS: f32 = 384.;
+/// The disc's radius there.
+const DISC: f32 = 137.;
 const GAP: f32 = 5.;
 const WORDMARK: f32 = 122.;
 const WORDMARK_CANVAS_WIDTH: f32 = 1130.;
@@ -309,39 +315,36 @@ fn badge_bob(progress: f32) -> f32 {
     8. * (2. * std::f32::consts::TAU * progress).sin()
 }
 
-/// One of `ui`'s palette reads, resolved at paint time so a theme switch repaints.
-type ThemeColor = fn() -> Hsla;
+/// The brand's own night, in every theme: the badge's disc, what is under the
+/// loose raccoon, and what the openings put behind their letters.
+const NIGHT: u32 = 0x15162a;
+/// The raccoon's eyes, open or shut.
+const EYES: u32 = 0x74cbfd;
 
-/// The brand's own color in the default theme, the theme's color in any other.
-fn ink(theme: ThemeColor, own: u32) -> Hsla {
-    if themes::is_default() {
-        rgb(own).into()
-    } else {
-        theme()
-    }
-}
-
-/// The raccoon's one-color layers, bottom to top, with the theme color and the
-/// artwork's own color. The disc and nose take the theme's well so the badge
-/// reads as a darker hole.
-const BADGE_LAYERS: [(&str, ThemeColor, u32); 8] = [
-    ("brand/badge/disc.svg", solid_well, 0x15162a),
-    ("brand/badge/blue-fur.svg", ui::info, 0x739bfd),
-    ("brand/badge/inner-ears.svg", ui::faint, 0x71779f),
-    ("brand/badge/amber-tuft.svg", ui::warning, 0xe3aa69),
-    ("brand/badge/brows-and-cheeks.svg", ui::muted, 0xb4c3f8),
-    ("brand/badge/muzzle.svg", ui::fg, 0xc3cef9),
-    ("brand/badge/nose.svg", solid_well, 0x16182b),
-    ("brand/badge/code-eyes.svg", ui::teal, 0x74cbfd),
+/// The raccoon's one-color layers, bottom to top, and the artwork's own color
+/// for each.
+const BADGE_LAYERS: [(&str, u32); 8] = [
+    ("brand/badge/disc.svg", NIGHT),
+    ("brand/badge/blue-fur.svg", 0x739bfd),
+    ("brand/badge/inner-ears.svg", 0x71779f),
+    ("brand/badge/amber-tuft.svg", 0xe3aa69),
+    ("brand/badge/brows-and-cheeks.svg", 0xb4c3f8),
+    ("brand/badge/muzzle.svg", 0xc3cef9),
+    ("brand/badge/nose.svg", 0x16182b),
+    ("brand/badge/code-eyes.svg", EYES),
 ];
 
-/// The well without the glass theme's see-through alpha: the nose and the blink
-/// covers must hide what sits under them.
-fn solid_well() -> Hsla {
-    Hsla {
-        a: 1.,
-        ..ui::well()
+/// `a` turned into `b` by `t`, channel by channel.
+fn mix(a: Hsla, b: Hsla, t: f32) -> Hsla {
+    let (a, b): (Rgba, Rgba) = (a.into(), b.into());
+    let lerp = |a: f32, b: f32| a + (b - a) * t;
+    Rgba {
+        r: lerp(a.r, b.r),
+        g: lerp(a.g, b.g),
+        b: lerp(a.b, b.b),
+        a: lerp(a.a, b.a),
     }
+    .into()
 }
 
 /// One tinted layer stretched over its parent.
@@ -354,19 +357,20 @@ fn layer(path: &'static str, color: Hsla) -> impl IntoElement {
         .text_color(color)
 }
 
-/// Circular badge in the theme's colors, static when the caller has reduced motion enabled.
+/// Circular badge over a screen, static when the caller has reduced motion enabled.
 pub fn badge(side: f32, still: bool) -> AnyElement {
-    badge_with(side, still, false)
+    badge_with(side, still, false, Ink::on(ui::screen_bg()))
 }
 
 /// The badge; `landed` plays its reaction to the wordmark's last key once.
-fn badge_with(side: f32, still: bool, landed: bool) -> AnyElement {
+/// `around` is the ink of what leaves the disc.
+fn badge_with(side: f32, still: bool, landed: bool, around: Ink) -> AnyElement {
     let side = px(side);
     let art = move || {
         div()
             .relative()
             .size(side)
-            .children(BADGE_LAYERS.map(|(path, theme, own)| layer(path, ink(theme, own))))
+            .children(BADGE_LAYERS.map(|(path, color)| layer(path, rgb(color).into())))
     };
     let badge = div().relative().flex_none().size(side);
     if still {
@@ -386,8 +390,8 @@ fn badge_with(side: f32, still: bool, landed: bool) -> AnyElement {
                             .absolute()
                             .inset_0()
                             .opacity(if visible { 1. } else { 0. })
-                            .child(layer(eye[0], ink(solid_well, 0x15162a)))
-                            .child(layer(eye[1], ink(ui::teal, 0x74cbfd)))
+                            .child(layer(eye[0], rgb(NIGHT).into()))
+                            .child(layer(eye[1], rgb(EYES).into()))
                     };
                     // Moving their parent keeps the image and eye masks in lockstep.
                     div()
@@ -412,7 +416,7 @@ fn badge_with(side: f32, still: bool, landed: bool) -> AnyElement {
                                 )),
                         )
                         // The comet has a fixed path; only its occlusion follows the disc.
-                        .child(orbit_comet(4. * t + 0.18, bob, now.burst))
+                        .child(orbit_comet(4. * t + 0.18, bob, now.burst, around))
                 };
                 if landed {
                     el.child(div().absolute().inset_0().with_animation(
@@ -428,42 +432,42 @@ fn badge_with(side: f32, still: bool, landed: bool) -> AnyElement {
         .into_any_element()
 }
 
-fn orbit_comet(phase: f32, bob: f32, burst: f32) -> impl IntoElement {
+fn orbit_comet(phase: f32, bob: f32, burst: f32, around: Ink) -> impl IntoElement {
     canvas(
         |_, _, _| {},
         move |bounds, _, window, _| {
             let scale = bounds.size.width / BADGE_CANVAS;
-            let purple = ink(ui::purple, 0xbb9af7);
-            let cyan = ink(ui::teal, 0x7dcfff);
+            let glow = Ink::night();
             for i in (0..=10).rev() {
                 let p = orbit::position(phase - i as f32 * 0.006, bob);
                 if p.visibility == 0. {
                     continue;
                 }
+                let ink = comet_ink(&p, bob, around);
                 let x = bounds.origin.x + scale * p.x;
                 let y = bounds.origin.y + scale * p.y;
-                let mut disc = |diameter: f32, ink: Hsla, alpha: f32| {
+                let mut disc = |diameter: f32, color: Hsla, alpha: f32| {
                     let side = scale * diameter;
                     let at = point(x - side / 2., y - side / 2.);
                     window.paint_quad(
                         fill(
                             Bounds::new(at, size(side, side)),
-                            ink.opacity(alpha * p.visibility),
+                            color.opacity(alpha * p.visibility),
                         )
                         .corner_radii(side / 2.),
                     );
                 };
                 if i == 0 {
                     // The flash swells the halo for a moment after the last key.
-                    disc(33. * (1. + 1.6 * burst), purple, 0.18 + 0.25 * burst);
-                    disc(23. * (1. + 0.8 * burst), cyan, 0.45);
-                    disc(14., cyan, 0.95);
-                    disc(8., white(), 1.);
+                    disc(33. * (1. + 1.6 * burst), glow.code, 0.18 + 0.25 * burst);
+                    disc(23. * (1. + 0.8 * burst), glow.cyan, 0.45);
+                    disc(14., ink.cyan, 0.95);
+                    disc(8., ink.flash, 1.);
                 } else {
                     let fade = 1. - i as f32 / 11.;
                     disc(
                         5. + 8. * fade,
-                        if i < 4 { cyan } else { purple },
+                        if i < 4 { ink.cyan } else { ink.code },
                         0.82 * fade,
                     );
                 }
@@ -474,11 +478,20 @@ fn orbit_comet(phase: f32, bob: f32, burst: f32) -> impl IntoElement {
     .inset_0()
 }
 
+/// The comet's ink where it is: over the disc, that of the night.
+fn comet_ink(at: &orbit::OrbitPoint, bob: f32, around: Ink) -> Ink {
+    if (at.x - 192.).hypot(at.y - 192. - bob) < DISC {
+        Ink::night()
+    } else {
+        around
+    }
+}
+
 fn cursor_glyph() -> impl IntoElement {
     svg()
         .path("brand/cursor.svg")
         .size_full()
-        .text_color(ink(ui::warning, 0xe0af68))
+        .text_color(night::amber())
 }
 
 /// The cursor `now` seconds into the typing; once `landed` it holds, then breathes.
@@ -540,9 +553,9 @@ fn wordmark(scale: f32, now: f32, cursor: AnyElement) -> impl IntoElement {
         // Italic glyphs can cross the advance; stack whole layers without clipping.
         .children(visible_glyphs(now).map(|(k, path)| {
             let color = if k < SPACE {
-                ink(ui::info, 0x7aa2f7)
+                night::blue()
             } else {
-                ink(ui::purple, 0xbb9af7)
+                night::violet()
             };
             layer(path, color)
         }))
@@ -637,8 +650,9 @@ fn particle_layer(config: BannerConfig, scale: f32, now: f32, landed: bool) -> A
         .into_any_element()
 }
 
-/// The brand in the theme's colors, or its own in the default theme. Reduced motion shows the completed,
-/// static art regardless of the caller's reveal progress.
+/// The brand as the welcome shows it, which is night in every theme. Reduced
+/// motion shows the completed, static art regardless of the caller's reveal
+/// progress.
 pub fn banner(config: BannerConfig, scale: f32, reveal: f32) -> impl IntoElement {
     Banner {
         config,
@@ -677,7 +691,7 @@ impl RenderOnce for Banner {
             .items_center()
             .gap(px(scale * GAP))
             .when(config.show_rose, |el| {
-                el.child(badge_with(BADGE * scale, still, landed))
+                el.child(badge_with(BADGE * scale, still, landed, Ink::night()))
             })
             .when(config.show_text_logo, |el| {
                 el.child(wordmark(scale, now, cursor(now, still, landed)))
@@ -690,7 +704,30 @@ impl RenderOnce for Banner {
 
 #[cfg(test)]
 mod tests {
-    use super::{BannerConfig, read_config};
+    use super::{BannerConfig, banner, night, painted::Studio, read_config};
+    use crate::shared::themes::{Theme, test_catalog};
+    use gpui_kit::{Background, IntoElement as _, white};
+
+    fn theme(name: &str) -> Theme {
+        let mut all = test_catalog().into_iter();
+        all.find(|theme| theme.name == name).expect(name)
+    }
+
+    #[test]
+    fn the_welcome_keeps_the_dark_ground_ink_in_a_light_theme() {
+        let (dark, light) = (theme("Mapache Neon Tokyo"), theme("Clay Light"));
+        for still in [false, true] {
+            let mut studio = Studio::new(still);
+            for reveal in [0., 0.5, 1.] {
+                let scene = move || banner(BannerConfig::default(), 2.6, reveal).into_any_element();
+                let expected = studio.paint(&dark, scene);
+                assert_eq!(studio.paint(&light, scene), expected, "{still} {reveal}");
+                let has = |color| expected.contains(&Background::from(color));
+                let inks = [night::blue(), night::violet(), night::amber()];
+                assert!(reveal < 1. || inks.into_iter().all(has));
+            }
+        }
+    }
 
     #[test]
     fn cursor_advances_per_key_and_reaches_its_final_position_at_write() {
@@ -899,6 +936,17 @@ mod tests {
             assert!(bob(progress).abs() <= 8.);
             assert!(near(bob(progress), bob(progress + 0.5)));
         }
+    }
+
+    #[test]
+    fn a_comet_takes_the_ink_of_the_night_only_over_the_disc() {
+        use super::{Ink, comet_ink, orbit::position};
+        let (night, day) = (Ink::night(), Ink::on(white()));
+        // At its ends the orbit leaves the disc; the near arc crosses it.
+        for (phase, ink) in [(0., day), (0.5, day), (0.25, night)] {
+            assert_eq!(comet_ink(&position(phase, 0.), 0., day), ink, "{phase}");
+        }
+        assert_eq!(comet_ink(&position(0., 0.), 0., night), night);
     }
 
     #[test]

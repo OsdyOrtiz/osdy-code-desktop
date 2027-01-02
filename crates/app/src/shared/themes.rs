@@ -968,8 +968,6 @@ impl TermColors {
 struct Resolved {
     palette: ui::Palette,
     term: TermColors,
-    /// The active theme is [`DEFAULT_THEME`]: the brand keeps its own colors.
-    is_default: bool,
 }
 
 impl Resolved {
@@ -977,8 +975,6 @@ impl Resolved {
         Self {
             palette: ui::Palette::new(theme, glass),
             term: TermColors::new(theme),
-            // The bundled copy only: an imported theme of the same name tints the brand.
-            is_default: theme.name == DEFAULT_THEME && theme.file.is_none(),
         }
     }
 }
@@ -1049,15 +1045,34 @@ fn initial_theme() -> Resolved {
     Resolved::new(&default, Glass::DEFAULT)
 }
 
-/// Read the active UI palette.
-pub fn palette<R>(read: impl FnOnce(&ui::Palette) -> R) -> R {
-    let active = ACTIVE.read().unwrap_or_else(|e| e.into_inner());
-    read(&active.palette)
+#[cfg(test)]
+thread_local! {
+    static TEST_PALETTE: std::cell::RefCell<Option<ui::Palette>> =
+        const { std::cell::RefCell::new(None) };
 }
 
-/// Whether the active theme is [`DEFAULT_THEME`].
-pub fn is_default() -> bool {
-    ACTIVE.read().unwrap_or_else(|e| e.into_inner()).is_default
+/// Draw in `theme`'s colors without changing the theme of other tests.
+#[cfg(test)]
+pub(crate) fn with_test_theme<R>(theme: &Theme, test: impl FnOnce() -> R) -> R {
+    struct Reset(Option<ui::Palette>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TEST_PALETTE.set(self.0.take());
+        }
+    }
+    let palette = ui::Palette::new(theme, Glass::DEFAULT);
+    let _reset = Reset(TEST_PALETTE.replace(Some(palette)));
+    test()
+}
+
+/// Read the active UI palette.
+pub fn palette<R>(read: impl FnOnce(&ui::Palette) -> R) -> R {
+    #[cfg(test)]
+    if let Some(palette) = TEST_PALETTE.with_borrow(Clone::clone) {
+        return read(&palette);
+    }
+    let active = ACTIVE.read().unwrap_or_else(|e| e.into_inner());
+    read(&active.palette)
 }
 
 /// Read the active terminal colors.
@@ -1912,34 +1927,6 @@ mod tests {
         assert_eq!(persisted.as_deref(), Some("Studio"));
         assert_eq!(chosen, [DEFAULT_THEME, DEFAULT_THEME]);
         assert_eq!(after, before);
-    }
-
-    #[test]
-    fn only_the_default_theme_resolves_as_default() {
-        let themes: Vec<_> = example_themes()
-            .into_iter()
-            .chain(builtin_themes())
-            .collect();
-        let default = themes.iter().find(|t| t.name == DEFAULT_THEME).unwrap();
-        let other = themes.iter().find(|t| t.name != DEFAULT_THEME).unwrap();
-        assert!(Resolved::new(default, Glass::DEFAULT).is_default);
-        assert!(!Resolved::new(other, Glass::DEFAULT).is_default);
-    }
-
-    #[test]
-    fn an_import_named_like_the_bundled_default_still_tints_the_banner() {
-        let path = Path::new("imported.gentletheme");
-        let imported = parse_pi_theme(
-            r##"{"name":"Mapache Neon Tokyo","colors":{"accent":"#d9436a"}}"##,
-            Source::App,
-            Some(path),
-        )
-        .unwrap();
-        let catalog = load_catalog(Vec::new(), vec![imported]);
-        let active = &catalog[pick_default(&catalog, None)];
-
-        assert_eq!(active.file.as_deref(), Some(path));
-        assert!(!Resolved::new(active, Glass::DEFAULT).is_default);
     }
 
     #[test]

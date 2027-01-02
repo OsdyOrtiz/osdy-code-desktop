@@ -54,13 +54,14 @@ const TABLES: [Table; 3] = [
     },
 ];
 
-fn muzzle() -> Hsla {
-    ink(ui::fg, 0xc3cef9)
+/// The color of table `i` and of the word it becomes.
+fn color(i: usize, ink: Ink) -> Hsla {
+    [ink.osdy, ink.code, ink.brow][i]
 }
 
-/// The color of table `i` and of the word it becomes.
-fn color(i: usize) -> Hsla {
-    [osdy, code, brow][i]()
+/// The ink of the headers: with the crash they leave their tables.
+fn crossing(t: f32) -> Ink {
+    Ink::night().toward(ground(), seg(t, HIT + 0.05, HIT + 0.15))
 }
 
 /// The prototype's own noise: it decides where each ray of a spark points.
@@ -485,7 +486,7 @@ impl Join {
                 grown * (1. - wave),
             ],
             turn: -0.1 * (1. - grown),
-            color: mix(rest.color, name::flash(), fresh.max(0.55 * near)),
+            color: mix(rest.color, ground().flash, fresh.max(0.55 * near)),
             ..rest
         })
     }
@@ -728,11 +729,12 @@ impl Join {
             0.
         };
         let shown = 1. - seg(t, HIT, HIT + 0.05);
-        let line = mix(cyan(), name::flash(), hot.max(0.6 * tight)).opacity(shown);
-        pen.polyline(&points, 7. * u, cyan().opacity(0.18 * shown));
+        let ink = ground();
+        let line = mix(ink.cyan, ink.flash, hot.max(0.6 * tight)).opacity(shown);
+        pen.polyline(&points, 7. * u, ink.cyan.opacity(0.18 * shown));
         pen.polyline(&points, 2.4 * u, line);
         pen.disc(points[points.len() - 1], 1.2 * u, line);
-        pen.disc(a, 4. * u, amber().opacity(shown));
+        pen.disc(a, 4. * u, ink.amber.opacity(shown));
         if plugged {
             let q = bounce(seg(t, plug, plug + 0.25));
             let size = [13. * u * q, 8. * u * q];
@@ -751,7 +753,7 @@ impl Join {
             u, across, tall, ..
         } = *self;
         let table = &TABLES[i];
-        let color = color(i);
+        let color = color(i, Ink::night());
         let p = bounce(seg(since, 0., 0.44));
         let sheet = Sheet((p != 1.).then(|| {
             let [x, y] = self.table_at(i, t);
@@ -792,7 +794,9 @@ impl Join {
             0.
         };
         let corners = [r, if open { 0. } else { r }];
-        sheet.fill(pen, rect, corners, mix(color, name::flash(), flash));
+        let ink = crossing(t);
+        let header = mix(self::color(i, ink), ink.flash, flash);
+        sheet.fill(pen, rect, corners, header);
         let shown = 1. - seg(t, HIT + 0.04, HIT + 0.14);
         if shown > 0. {
             let at = [x + 12. * u, y + bar / 2. + 0.5 * u];
@@ -815,7 +819,8 @@ impl Join {
     ) {
         let u = self.u;
         let table = &TABLES[i];
-        let color = color(i);
+        let ink = Ink::night();
+        let color = color(i, ink);
         let (own, foreign) = (r == 0, table.foreign == Some(r));
         // It lights up as its cable gets there.
         let plug = if foreign {
@@ -833,7 +838,7 @@ impl Join {
         let hot = lit * (-5. * (t - plug).max(0.)).exp();
         if lit > 0. {
             let alpha = (0.16 * lit + 0.5 * hot).min(1.);
-            let light = mix(cyan(), name::flash(), 0.5 * hot).opacity(alpha);
+            let light = mix(ink.cyan, ink.flash, 0.5 * hot).opacity(alpha);
             sheet.fill(pen, [x + 1., y, w - 2., h], [0., 0.], light);
         } else if r > 0 {
             let line = [x + 10. * u, y, w - 20. * u, u.max(0.6)];
@@ -844,10 +849,10 @@ impl Join {
         let sheet = &sheet.folded(middle, fold);
         let mark = x + 17. * u;
         if own {
-            paint_key(pen, sheet, [mark, middle], 11. * u, amber());
+            paint_key(pen, sheet, [mark, middle], 11. * u, ink.amber);
         } else {
             let (r, color) = if foreign {
-                (3.4 * u, cyan())
+                (3.4 * u, ink.cyan)
             } else {
                 (2.4 * u, color.opacity(0.4))
             };
@@ -857,9 +862,13 @@ impl Join {
         let main = own || foreign;
         let side = 12.5 * u;
         let text = side >= 7.8;
-        let calm = if main { muzzle() } else { ui::muted() };
+        let calm = if main {
+            rgb(0xc3cef9).into()
+        } else {
+            night::muted()
+        };
         let alpha = if text || main { 1. } else { 0.6 };
-        let name = mix(calm, name::flash(), hot).opacity(alpha);
+        let name = mix(calm, ink.flash, hot).opacity(alpha);
         if text {
             let at = [x + 33. * u, middle + 0.5 * u];
             let side = side.max(9.);
@@ -877,13 +886,14 @@ impl Join {
 
     /// The headers once their tables are gone.
     fn paint_strips(&self, pen: &mut Pen, t: f32) {
+        let ink = ground();
         for i in 0..3 {
             let Strip { gone, rect } = self.strip(i, t);
             let stays = i == 2 && self.config.show_text_logo;
-            let alpha = lerp(1., if stays { 0.55 } else { 0. }, gone);
+            let alpha = lerp(1., if stays { ink.line } else { 0. }, gone);
             if alpha > 0. {
                 let r = rect[3] / 2. * (1. - gone);
-                pen.rect(rect, px(r), color(i).opacity(alpha));
+                pen.rect(rect, px(r), color(i, ink).opacity(alpha));
             }
         }
     }
@@ -901,6 +911,7 @@ impl Join {
             end,
             ..
         } = *self;
+        let ink = ground();
         let thin = self.thin();
         let front = lerp(start, end, seg(t, LAND + 0.02, LAND + 0.34));
         // Under "Management" it already is there: it was its header.
@@ -908,11 +919,11 @@ impl Join {
         for [from, to] in [[start + 6. * z, left], [left + width, end]] {
             if front > from {
                 let part = [from, y - thin / 2., to.min(front) - from, thin];
-                pen.rect(part, px(0.), brow().opacity(0.55));
+                pen.rect(part, px(0.), ink.brow.opacity(ink.line));
             }
         }
         let r = 4. * z * bounce(seg(t, LAND, LAND + 0.3));
-        let ring = amber().opacity(0.95);
+        let ring = ink.amber.opacity(0.95);
         Sheet(None).ring(pen, [start + 2. * z, y], r, 1.8 * z, ring);
         for [x, ..] in &self.words[..2] {
             let on = LAND + 0.02 + 0.32 * (x - start) / (end - start);
@@ -921,7 +932,7 @@ impl Join {
                 continue;
             }
             let near = bright * (-((at - x) / (26. * z)).powi(2)).exp();
-            let color = mix(brow(), name::flash(), near).opacity(0.75 + 0.25 * near);
+            let color = mix(ink.brow, ink.flash, near).opacity(lerp(ink.crow, 1., near));
             let size = [9. * z * q, 4.6 * z * q];
             paint_crow(pen, [x + 3. * z, y], 1., size, thin * 1.1, color);
         }
@@ -935,26 +946,30 @@ impl Join {
                 break;
             }
             let left = 1. - i as f32 / 14.;
-            let color = mix(cyan(), name::flash(), left).opacity(bright * left.powf(1.6));
+            let color = mix(ink.cyan, ink.flash, left).opacity(bright * left.powf(1.6));
             let part = [x - step, y - thin * 0.8, step, thin * 1.6];
             pen.rect(part, px(0.), color);
         }
-        paint_halo(pen, [at, y], 15. * z, cyan(), 0.6 * bright);
-        pen.disc([at, y], 2.3 * z, name::flash().opacity(bright));
+        paint_halo(pen, [at, y], 15. * z, Ink::night().cyan, 0.6 * bright);
+        pen.disc([at, y], 2.3 * z, ink.flash.opacity(bright));
     }
 
     /// Those of each plug, and those of the crash.
     fn paint_sparks(&self, pen: &mut Pen, t: f32) {
         let u = self.u;
+        let (ink, light) = (ground(), Ink::night());
         for (n, plug) in PLUG.into_iter().enumerate() {
             let at = self.port(n + 1, n + 1, self.side(n), t.min(HIT));
-            paint_spark(pen, at, t - plug, 26. * u, 9, cyan(), n + 1);
+            let colors = [ink.cyan, ink.flash, light.cyan];
+            paint_spark(pen, at, t - plug, 26. * u, 9, colors, n + 1);
         }
         let [_, [x1, y1], [x2, y2]] = self.joined;
         let y = y1 + self.tall / 2.;
         let second = if self.wide { [x2, y] } else { [x1, y2] };
         for (i, at) in [[x1, y], second].into_iter().enumerate() {
-            paint_spark(pen, at, t - HIT, 52. * u, 12, color(i), 7 + i);
+            // Between the tables, which are night.
+            let colors = [color(i, light), light.flash, color(i, light)];
+            paint_spark(pen, at, t - HIT, 52. * u, 12, colors, 7 + i);
         }
     }
 
@@ -974,7 +989,7 @@ impl Join {
                 y + (90. - n * 9. * e) * k,
             ];
             let r = (9. - n * 1.4) * k * (1. - 0.5 * e);
-            pen.disc(at, r, brow().opacity(0.6 * (1. - p)));
+            pen.disc(at, r, ground().brow.opacity(0.6 * (1. - p)));
         }
     }
 
@@ -988,10 +1003,16 @@ impl Join {
         let [x, y, w, h] = self.lockup.cursor;
         let middle = y + h / 2.;
         if p < 1. {
-            paint_halo(pen, [x + w / 2., middle], w, amber(), 0.5 * (1. - p));
+            paint_halo(
+                pen,
+                [x + w / 2., middle],
+                w,
+                Ink::night().amber,
+                0.5 * (1. - p),
+            );
         }
         let bar = [x, middle - h * grown / 2., w * grown, h * grown];
-        pen.rect(bar, px(0.), amber().opacity(now.pulse(DURATION)));
+        pen.rect(bar, px(0.), ground().amber.opacity(now.pulse(DURATION)));
     }
 }
 
@@ -1162,14 +1183,15 @@ fn paint_halo(pen: &mut Pen, [x, y]: [f32; 2], radius: f32, color: Hsla, alpha: 
     }
 }
 
-/// A flash and rays that fly off and go out in 0.42 s.
+/// A flash and rays that fly off and go out in 0.42 s: the rays' color, what
+/// they are while hot, and their glow.
 fn paint_spark(
     pen: &mut Pen,
     [x, y]: [f32; 2],
     since: f32,
     size: f32,
     rays: usize,
-    color: Hsla,
+    [color, hot, glow]: [Hsla; 3],
     seed: usize,
 ) {
     if !(0. ..=0.42).contains(&since) {
@@ -1177,10 +1199,10 @@ fn paint_spark(
     }
     let p = ease_out(since / 0.42);
     let left = 1. - since / 0.42;
-    paint_halo(pen, [x, y], size * 2.6, color, 0.75 * left * left);
+    paint_halo(pen, [x, y], size * 2.6, glow, 0.75 * left * left);
     let tail = (0.3 * p).max(p - 0.4 * left);
     let line = size * 0.11 * left + 0.4;
-    let color = mix(color, name::flash(), left).opacity(left);
+    let color = mix(color, hot, left).opacity(left);
     for i in 0..rays {
         let angle = (i as f32 + hash(i, seed) * 0.7) / rays as f32 * TAU;
         let far = size * (0.7 + 0.9 * hash(i, seed + 1));
@@ -1363,6 +1385,33 @@ mod tests {
                     assert_eq!(pose.scale, rest.scale);
                 }
             }
+        }
+    }
+
+    /// Each header is the night's until the crash takes it off its table.
+    #[test]
+    fn the_headers_change_ink_with_the_crash() {
+        use super::{Ink, crossing, ground};
+        use crate::shared::themes::{test_catalog, with_test_theme};
+        for theme in test_catalog() {
+            with_test_theme(&theme, || {
+                let (night, panel) = (Ink::night(), ground());
+                assert_eq!(night != panel, theme.light, "{}", theme.name);
+                for (t, ink) in [
+                    (HIT, night),
+                    (HIT + 0.05, night),
+                    (HIT + 0.15, panel),
+                    (DURATION, panel),
+                ] {
+                    for (got, expected) in [
+                        (crossing(t).osdy, ink.osdy),
+                        (crossing(t).code, ink.code),
+                        (crossing(t).brow, ink.brow),
+                    ] {
+                        assert!((got.l - expected.l).abs() < 1e-3, "{} at {t}", theme.name);
+                    }
+                }
+            });
         }
     }
 

@@ -291,13 +291,19 @@ impl Lockup {
     }
 }
 
+impl Word {
+    pub fn color(self, ink: Ink) -> Hsla {
+        match self {
+            Self::Osdy => ink.osdy,
+            Self::Sql => ink.code,
+            Self::Management => ink.brow,
+        }
+    }
+}
+
 impl Letter {
     pub fn color(&self) -> Hsla {
-        match self.word {
-            Word::Osdy => osdy(),
-            Word::Sql => code(),
-            Word::Management => brow(),
-        }
+        self.word.color(ground())
     }
 
     pub fn pose(&self) -> Pose {
@@ -350,13 +356,6 @@ pub(super) fn head(pen: &mut Pen, head: Head) {
         .rotate(Radians(turn))
         .compose(moved([-BADGE_CANVAS / 2.; 2]));
     let rest = BADGE_CANVAS * rest;
-    pen.sprite(
-        "brand/badge/head.svg",
-        [BADGE_CANVAS; 2],
-        rest,
-        body,
-        night(),
-    );
     pen.face(rest, lids, 0., |i| {
         let place = if i == pen::EYES {
             body.compose(moved(look))
@@ -365,10 +364,4 @@ pub(super) fn head(pen: &mut Pen, head: Head) {
         };
         Some((place, 1.))
     });
-}
-
-/// What a letter or a line flashes to: white, except on a light theme, where
-/// that would hide it.
-pub(super) fn flash() -> Hsla {
-    if night().l > 0.5 { ui::fg() } else { white() }
 }

@@ -585,6 +585,44 @@ mod tests {
         }
     }
 
+    /// The head under the loose raccoon is as wide as all its layers and six
+    /// units more, so that none of them touches the ground.
+    #[test]
+    fn the_head_stands_out_six_units_from_every_layer() {
+        use resvg::tiny_skia::{Pixmap, Transform};
+
+        let ink = |path: &str| {
+            let bytes = AppAssets.load(path).unwrap().unwrap();
+            let tree = Tree::from_data(&bytes, &Options::default()).unwrap();
+            let mut image = Pixmap::new(384, 384).unwrap();
+            resvg::render(&tree, Transform::identity(), &mut image.as_mut());
+            image
+        };
+        let head = ink("brand/badge/head.svg");
+        let covers = |x: i32, y: i32| head.pixel(x as u32, y as u32).unwrap().alpha() == 255;
+        for layer in [
+            "blue-fur",
+            "inner-ears",
+            "amber-tuft",
+            "brows-and-cheeks",
+            "muzzle",
+            "nose",
+            "code-eyes",
+        ] {
+            let image = ink(&format!("brand/badge/{layer}.svg"));
+            for (i, pixel) in image.pixels().iter().enumerate() {
+                let (x, y) = (i as i32 % 384, i as i32 / 384);
+                if pixel.alpha() == 255 {
+                    for (dx, dy) in [(-5, 0), (5, 0), (0, -5), (0, 5)] {
+                        assert!(covers(x + dx, y + dy), "{layer} at {x}, {y}");
+                    }
+                }
+            }
+        }
+        let left = (0..384).find(|&x| (0..384).any(|y| head.pixel(x, y).unwrap().alpha() > 0));
+        assert!(left.is_some_and(|x| x > 60), "no more than the contour");
+    }
+
     /// Every icon a workspace badge offers is embedded: the picker draws
     /// nothing for one that isn't.
     #[test]

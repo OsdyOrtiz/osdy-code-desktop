@@ -2,6 +2,9 @@ use super::*;
 // Not from the glob: GPUI exports a `test` attribute that shadows `#[test]`.
 use std::prelude::v1::test;
 
+use crate::shared::banner::painted::Studio;
+use crate::shared::themes::test_catalog;
+
 const BOTH: BannerConfig = config(true, true);
 const NONE: BannerConfig = config(false, false);
 const DATABASE: [Intro; 3] = [Intro::Query, Intro::Cylinder, Intro::Join];
@@ -213,6 +216,86 @@ fn the_database_name_fits_its_pane_with_its_letters_in_order() {
                     assert!(pair[1].left >= pair[0].right - lean * pair[0].scale);
                 }
             }
+        }
+    }
+}
+
+/// Each opening halfway, as what its letters are on changes, and at its end.
+const MOMENTS: [(Intro, &[f32]); 5] = [
+    (Intro::Orbit, &[0.5, 1.2, 1.9, 2.8]),
+    (Intro::Terminal, &[0.8, 1.7, 3.3]),
+    (Intro::Query, &[1.1, 2.4, 2.5, 3.25]),
+    (Intro::Cylinder, &[0.7, 1.7, 2.1, 3.4]),
+    (Intro::Join, &[1.5, 2.1, 2.4, 2.9, 3.4]),
+];
+
+fn scene(intro: Intro, at: f32) -> impl Fn() -> AnyElement + 'static {
+    move || intro.render(BOTH, 1000., at).into_any_element()
+}
+
+#[test]
+fn every_theme_of_a_kind_paints_the_same_colors() {
+    let mut studio = Studio::new(false);
+    let themes = test_catalog();
+    for (intro, moments) in MOMENTS {
+        for &at in moments {
+            let mut kinds = [None, None];
+            for theme in &themes {
+                let colors = studio.paint(theme, scene(intro, at));
+                assert!(colors.len() > 8, "{intro:?} at {at} paints");
+                let kind = &mut kinds[usize::from(theme.light)];
+                let (first, expected) = kind.get_or_insert_with(|| (&theme.name, colors.clone()));
+                let same = colors == *expected;
+                assert!(same, "{intro:?} at {at}: {} and {first}", theme.name);
+            }
+            let [Some((_, dark)), Some((_, light))] = kinds else {
+                panic!("a catalog of both kinds");
+            };
+            let changes = intro != Intro::Terminal;
+            assert_eq!(dark != light, changes, "{intro:?} at {at}");
+        }
+    }
+}
+
+/// Before anything leaves the query's line, the cylinder and the tables.
+#[test]
+fn what_sits_on_the_night_keeps_its_ink_on_any_ground() {
+    let mut studio = Studio::new(false);
+    let themes = test_catalog();
+    for (intro, at) in [
+        (Intro::Query, 0.985),
+        (Intro::Query, 1.45),
+        (Intro::Cylinder, 1.3),
+        (Intro::Join, 0.3),
+    ] {
+        let expected = studio.paint(&themes[0], scene(intro, at));
+        for theme in &themes[1..] {
+            let same = studio.paint(theme, scene(intro, at)) == expected;
+            assert!(same, "{intro:?} at {at}: {}", theme.name);
+        }
+    }
+}
+
+/// On a panel the head needs its own night under it, contour included.
+#[test]
+fn the_loose_raccoon_has_the_night_under_it() {
+    let mut studio = Studio::new(false);
+    for theme in &test_catalog() {
+        for (intro, at) in [
+            (Intro::Orbit, 1.2),
+            (Intro::Orbit, 2.8),
+            (Intro::Terminal, 3.3),
+            (Intro::Query, 3.25),
+            (Intro::Cylinder, 3.4),
+            (Intro::Join, 3.4),
+        ] {
+            let colors = studio.paint(theme, scene(intro, at));
+            let find = |hex: u32| {
+                let color = Background::from(Hsla::from(rgb(hex)));
+                colors.iter().rposition(|one| *one == color)
+            };
+            let (head, fur) = (find(0x15162a), find(0x739bfd));
+            assert!(head.is_some() && head < fur, "{intro:?}: {}", theme.name);
         }
     }
 }

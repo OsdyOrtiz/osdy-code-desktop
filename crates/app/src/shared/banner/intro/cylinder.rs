@@ -74,7 +74,8 @@ fn flight_time(i: usize) -> f32 {
 }
 
 fn tiers() -> [Hsla; 3] {
-    [osdy(), code(), cyan()]
+    let ink = Ink::night();
+    [ink.osdy, ink.code, ink.cyan]
 }
 
 struct Stage {
@@ -536,7 +537,7 @@ impl Brush<'_, '_> {
             [-radii[0], radii[0]],
             |x| y + 9. - arch(x, radii),
             |x| y + arch(x, radii),
-            mix(night(), amber(), 0.5 * glow),
+            mix(night(), Ink::night().amber, 0.5 * glow),
         );
     }
 
@@ -628,7 +629,7 @@ fn paint_stack(brush: &mut Brush, stack: &Stack, light: &Light, t: f32) {
             [-round[0], round[0]],
             |x| top - arch(x, round),
             |x| bottom + arch(x, round),
-            mix(night(), amber(), light.warm),
+            mix(night(), Ink::night().amber, light.warm),
         );
     }
     let lit = (light.lit * 0.7).max(light.flash * 0.6).max(open * 0.35);
@@ -660,7 +661,7 @@ fn paint_stack(brush: &mut Brush, stack: &Stack, light: &Light, t: f32) {
         }
         if open > 0.05 && i < 2 {
             let slit = oval(tops[i] - 1., [RX * 0.93, RY], 0.12, PI - 0.24);
-            brush.stroke(&slit, 3., amber().opacity(open));
+            brush.stroke(&slit, 3., Ink::night().amber.opacity(open));
         }
     }
 }
@@ -745,7 +746,7 @@ fn paint_trail(pen: &mut Pen, flight: &Flight, t: f32, color: Hsla, u: f32, seed
             }
         }
     });
-    let pale = mix(color, white(), 0.5);
+    let pale = mix(color, ground().flash, 0.5);
     pen.layer(|pen| {
         for n in 1..5 {
             let leg = flight.leg(t - 0.02 - n as f32 * 0.03);
@@ -780,7 +781,7 @@ fn flying(letter: &Letter, leg: Leg) -> Pose {
         scale,
         stretch: [1., 1.],
         turn: leg.turn,
-        color: mix(letter.color(), name::flash(), 0.55 * (1. - leg.p * 0.6)),
+        color: mix(letter.color(), ground().flash, 0.55 * (1. - leg.p * 0.6)),
     }
 }
 
@@ -790,7 +791,11 @@ fn landed(letter: &Letter, d: f32) -> Pose {
     let give = 0.3 * shake(d, 13., 30.) * (1. - seg(d, 0.35, 0.6));
     Pose {
         stretch: [1. + give * 0.35, 1. - give],
-        color: mix(letter.color(), name::flash(), 0.6 * (1. - seg(d, 0., 0.22))),
+        color: mix(
+            letter.color(),
+            ground().flash,
+            0.6 * (1. - seg(d, 0., 0.22)),
+        ),
         ..letter.pose()
     }
 }
@@ -837,8 +842,6 @@ fn paint_head(
         .rotate(Radians(head.turn - 0.06 * (PI * wink).sin()))
         .compose(moved([-BADGE_CANVAS / 2.; 2]));
     let rest = BADGE_CANVAS * HEAD * stage.u;
-    let canvas = [BADGE_CANVAS; 2];
-    pen.sprite("brand/badge/head.svg", canvas, rest, body, night());
     pen.face(rest, lids, 0., |i| {
         let m = if i == pen::EYES {
             body.compose(moved(look))
@@ -869,7 +872,7 @@ fn paint_dust(brush: &mut Brush, tops: [f32; 3], t: f32) {
             let rise = (3. + 30. * noise(n, seed + 5)) * e * (1. - 0.55 * e);
             let at = [side * (RX - 3. + (8. + 44. * h) * e), y + 7. - rise];
             let radius = (5. - 2.4 * h) * (1. - 0.6 * e);
-            brush.dot(at, radius, brow().opacity(0.75 * alpha * (1. - p)));
+            brush.dot(at, radius, ground().brow.opacity(0.75 * alpha * (1. - p)));
         }
     }
 }
@@ -889,7 +892,7 @@ fn paint_slide_dust(pen: &mut Pen, stage: &Stage, t: f32) {
             (FOOT - 6. - rise) * stage.u,
         ];
         let radius = (3.6 - 1.5 * noise(n, 4)) * stage.u * (1. - 0.5 * e);
-        pen.disc(at, radius, brow().opacity(0.6 * (1. - e)));
+        pen.disc(at, radius, ground().brow.opacity(0.6 * (1. - e)));
     }
 }
 
@@ -919,7 +922,7 @@ pub(super) fn paint(pen: &mut Pen, config: BannerConfig, width: f32, now: Moment
         pen.layer(|pen| {
             let alpha = 0.24 * seg(t, 0.15, 0.5);
             let center = [stand.x, FOOT * u - 97. * k];
-            glow(pen, center, 150. * k, osdy(), alpha);
+            glow(pen, center, 150. * k, Ink::night().osdy, alpha);
         });
         pen.layer(|pen| {
             let mut brush = Brush {
@@ -933,13 +936,13 @@ pub(super) fn paint(pen: &mut Pen, config: BannerConfig, width: f32, now: Moment
             brush.ellipse(BASE + 4., shade, night().opacity(0.55 * grow));
             paint_stack(&mut brush, &stack, &light, t);
             if t >= PEEK && !seated {
-                brush.mouth(mouth, code(), light.warm);
+                brush.mouth(mouth, tiers()[1], light.warm);
             }
             if tossed {
                 brush.lid(lid, stack.heights[2], light.lid(&stack), false);
             }
             if seated {
-                brush.mouth(mouth, cyan(), 0.25 * light.flash);
+                brush.mouth(mouth, tiers()[2], 0.25 * light.flash);
                 paint_beads(&mut brush, stack.tops, total, true);
             }
         });
@@ -948,7 +951,7 @@ pub(super) fn paint(pen: &mut Pen, config: BannerConfig, width: f32, now: Moment
             pen.above(edge, |pen| {
                 pen.layer(|pen| {
                     let center = place(m, 0., mouth - 6.);
-                    glow(pen, center, 95. * k, amber(), 0.5 * light.warm);
+                    glow(pen, center, 95. * k, Ink::night().amber, 0.5 * light.warm);
                 });
             });
         }
@@ -1042,13 +1045,19 @@ fn paint_cursor(pen: &mut Pen, stage: &Stage, now: Moment) {
     let [_, _, w, h] = stage.lockup.cursor;
     let alpha = now.pulse(DURATION);
     if leg.p < 1. {
-        paint_trail(pen, &flight, now.t, amber(), stage.u * 0.7, 31);
+        paint_trail(pen, &flight, now.t, ground().amber, stage.u * 0.7, 31);
     }
     let [wide, tall] = cursor_stretch(now.t - flight.lands());
     let bar = [-w / 2. * wide, -h * tall, w * wide, h * tall];
     pen.layer(|pen| {
-        glow(pen, leg.at, w * 0.9, amber(), 0.3 * alpha * leg.zoom);
-        let color = amber().opacity(alpha);
+        glow(
+            pen,
+            leg.at,
+            w * 0.9,
+            Ink::night().amber,
+            0.3 * alpha * leg.zoom,
+        );
+        let color = ground().amber.opacity(alpha);
         let [x, foot] = [leg.at[0], leg.at[1] + h / 2.];
         if leg.p >= 1. {
             pen.rect([x + bar[0], foot + bar[1], bar[2], bar[3]], px(0.), color);
