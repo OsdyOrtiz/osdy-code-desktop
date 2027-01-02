@@ -262,6 +262,7 @@ impl FontsUi {
         subscriptions.push(
             cx.observe_global_in::<themes::Themes>(window, |this, window, cx| {
                 this.sync_size_inputs(window, cx);
+                this.glass.follow_theme(window, cx);
             }),
         );
         Self {

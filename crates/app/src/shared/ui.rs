@@ -152,7 +152,7 @@ impl Palette {
         let second = second_color(t);
         // A zone's color, from the neutral one to its own, and how much of
         // what only a colored zone draws is there.
-        let zones = glass.color.clamp(0., Glass::MAX_COLOR);
+        let zones = glass.color_on(t).clamp(0., Glass::MAX_COLOR);
         let shown = zones.min(1.);
         let zone = |plain: u32, own: u32| mix(plain, own, zones);
         let toward = |color: u32, dark: f32, light: f32| {
@@ -358,7 +358,8 @@ impl Palette {
             (pane_a(panel_c), side_a(leading_c), side_a(trailing_c));
         let top_bar_a = match t.clear_top_bar {
             true => 0.,
-            false => own_a(top_bar_c) * shown,
+            // Its text reads from where a scene starts on, not only at 100 %.
+            false => own_a(top_bar_c) * (zones / Glass::SCENE_COLOR).min(1.),
         };
         let header_a = if t.oled { 1. } else { 0.75 } * shown;
         // Cards, wells and rows sit on a pane, in the middle or at a side.
@@ -2051,7 +2052,7 @@ mod tests {
 
     fn with_color(color: f32) -> Glass {
         Glass {
-            color,
+            color: Some(color),
             ..Glass::DEFAULT
         }
     }
@@ -2083,6 +2084,25 @@ mod tests {
     }
 
     #[test]
+    fn a_theme_with_a_scene_starts_with_less_panel_color_to_show_it() {
+        for theme in [themes::example_themes(), themes::builtin_themes()].concat() {
+            let scene = theme.background.as_ref();
+            let scene = scene.is_some_and(|b| b.scene.is_some() || b.image.is_some());
+            let start = if scene { Glass::SCENE_COLOR } else { 1. };
+            assert_eq!(Glass::DEFAULT.color_on(&theme), start, "{}", theme.name);
+            let plain = |glass| format!("{:?}", Palette::new(&theme, glass).panel);
+            assert_eq!(
+                plain(Glass::DEFAULT),
+                plain(with_color(start)),
+                "{}",
+                theme.name
+            );
+            // What a person chose goes for every theme.
+            assert_eq!(with_color(0.7).color_on(&theme), 0.7, "{}", theme.name);
+        }
+    }
+
+    #[test]
     fn only_a_theme_that_asks_for_it_has_a_clear_top_bar() {
         for theme in [themes::example_themes(), themes::builtin_themes()].concat() {
             let p = Palette::new(&theme, Glass::DEFAULT);
@@ -2105,7 +2125,8 @@ mod tests {
             if theme.bg == 0x000000 {
                 continue;
             }
-            let p = Palette::new(&theme, Glass::DEFAULT);
+            // At 100 %: a scene starts under it, to be seen.
+            let p = Palette::new(&theme, with_color(1.));
             let ground = solid(p.window_bg);
             let off = [p.panel, p.leading, p.trailing].map(|c| ratio(solid(c), ground));
             assert!(
@@ -2154,7 +2175,7 @@ mod tests {
             transparency,
             blur: 0.,
             opacity: 0.,
-            color: 0.,
+            color: Some(0.),
         }
     }
 
@@ -2375,7 +2396,12 @@ mod tests {
             };
             let glasses = [Glass::DEFAULT, clear_at(SAFE_TRANSPARENCY), clear_at(0.)]
                 .into_iter()
-                .flat_map(|glass| [0., 1., Glass::MAX_COLOR].map(|color| Glass { color, ..glass }));
+                .flat_map(|glass| {
+                    [0., Glass::SCENE_COLOR, 1., Glass::MAX_COLOR].map(|color| Glass {
+                        color: Some(color),
+                        ..glass
+                    })
+                });
             for glass in glasses {
                 let p = Palette::new(theme, glass);
                 for &backdrop in &backdrops {
@@ -2470,7 +2496,7 @@ mod tests {
             transparency: 1.,
             blur: 1.,
             opacity: 1.,
-            color: 0.,
+            color: Some(0.),
         };
         assert_eq!(
             Palette::new(&theme, clear_at(0.)),
