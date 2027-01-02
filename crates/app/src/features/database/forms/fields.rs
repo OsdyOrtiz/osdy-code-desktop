@@ -1,19 +1,46 @@
 //! How the forms draw their fields. Each change goes to the form and writes
 //! the script again.
 
+use gpui_kit::assets::IconName;
 use gpui_kit::component::button::Button;
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
-use gpui_kit::component::{Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::*;
 
+use super::super::driver::Message;
+use super::super::results::heading;
 use super::runner::{Page, Runner};
 use crate::shared::i18n::t;
 use crate::shared::ui;
 
 pub(super) fn line(text: impl Into<SharedString>, color: Hsla) -> Div {
     div().text_xs().text_color(color).child(text.into())
+}
+
+/// A line after its icon.
+pub(super) fn said(icon: IconName, text: impl Into<SharedString>, tone: Hsla) -> Div {
+    h_flex()
+        .items_start()
+        .gap_2()
+        .child(
+            Icon::new(icon)
+                .xsmall()
+                .flex_none()
+                .mt_0p5()
+                .text_color(tone),
+        )
+        .child(line(text, tone).flex_1().min_w_0())
+}
+
+/// The server's own words.
+pub(super) fn words(message: &Message) -> Div {
+    v_flex()
+        .text_xs()
+        .text_color(ui::muted())
+        .children(heading(message))
+        .child(message.text.clone())
 }
 
 /// A text field's state.

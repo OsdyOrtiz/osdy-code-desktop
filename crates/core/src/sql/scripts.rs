@@ -249,6 +249,16 @@ pub enum AttachTrouble {
     Taken,
 }
 
+/// Why the server couldn't open a path. It goes there as the account it runs as,
+/// so what it can't do says nothing of the person's own permissions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiskTrouble {
+    Denied,
+    NotFound,
+    /// The other computer, or what it shares.
+    Network,
+}
+
 /// Someone else's connection to a database.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Session {
@@ -504,7 +514,15 @@ pub fn parse_file_exists(set: &ResultSet) -> Option<bool> {
 /// for an empty one. Someone who isn't an administrator may get nothing at all.
 pub fn folder_query(folder: &str) -> String {
     if folder.is_empty() {
-        return "EXEC master.dbo.xp_fixeddrives;".to_owned();
+        // SQL Server 2017 or later, and not for everyone: it also has the disks
+        // mounted in a folder.
+        return "IF OBJECT_ID(N'sys.dm_os_enumerate_fixed_drives') IS NOT NULL
+    AND 1 IN (HAS_PERMS_BY_NAME(NULL, NULL, 'VIEW SERVER STATE'),
+        HAS_PERMS_BY_NAME(NULL, NULL, 'VIEW SERVER PERFORMANCE STATE'))
+    EXEC (N'SELECT fixed_drive_path AS drive FROM sys.dm_os_enumerate_fixed_drives ORDER BY drive;');
+ELSE
+    EXEC master.dbo.xp_fixeddrives;"
+            .to_owned();
     }
     format!(
         "SET NOCOUNT ON;
@@ -522,7 +540,10 @@ ORDER BY is_file, name;",
 pub fn parse_folder(folder: &str, set: &ResultSet) -> Vec<FolderEntry> {
     if folder.is_empty() {
         let drives = columns(set, ["drive"]).into_iter();
-        let drives = drives.map(|[drive]| format!("{drive}:\\"));
+        let drives = drives.map(|[drive]| match drive.len() {
+            1 => format!("{drive}:\\"),
+            _ => drive,
+        });
         return drives
             .map(|drive| FolderEntry {
                 path: drive.clone(),
@@ -562,6 +583,21 @@ pub fn folder_way(folder: &str) -> Vec<(String, String)> {
         way.push((part.to_owned(), path));
     }
     way
+}
+
+/// Where to look for what is typed: the folder of a file, or the folder itself.
+/// Empty for a name without a folder.
+pub fn folder_of(path: &str) -> String {
+    let whole = path.starts_with('/') || path.starts_with("\\\\") || path.get(1..2) == Some(":");
+    if !whole {
+        return String::new();
+    }
+    let mut way = folder_way(path);
+    let is_file = way.last().is_some_and(|(name, _)| name.contains('.'));
+    if is_file && way.len() > 1 && !path.ends_with(['\\', '/']) {
+        way.pop();
+    }
+    way.pop().map(|(_, folder)| folder).unwrap_or_default()
 }
 
 /// Only Linux tells two paths apart by their case.
@@ -610,6 +646,45 @@ pub fn attach_trouble(number: u32, text: &str) -> Option<AttachTrouble> {
         32 => Some(AttachTrouble::InUse),
         _ => None,
     }
+}
+
+/// Of a backup's file, or of a database's, from the server's error.
+pub fn disk_trouble(number: u32, text: &str) -> Option<DiskTrouble> {
+    if !matches!(number, 3201..=3203 | 3634 | 5120 | 5123 | 5133) {
+        return None;
+    }
+    match system_error(text)? {
+        2 | 3 | 15 => Some(DiskTrouble::NotFound),
+        5 | 65 | 1326 => Some(DiskTrouble::Denied),
+        51 | 53 | 64 | 67 | 1231 => Some(DiskTrouble::Network),
+        _ => None,
+    }
+}
+
+/// The account the server runs as. It needs `VIEW SERVER STATE`.
+pub fn service_account_query() -> String {
+    "SELECT TOP (1) service_account AS account
+FROM sys.dm_server_services
+WHERE filename LIKE N'%sqlservr.exe%';"
+        .to_owned()
+}
+
+pub fn parse_service_account(set: &ResultSet) -> Option<String> {
+    let [account] = columns(set, ["account"]).pop()?;
+    (!account.is_empty()).then_some(account)
+}
+
+/// Whether `account` only exists in the server's computer, and so another one
+/// sees that computer's own (`DOMAIN\COMPUTER$`) instead.
+pub fn goes_as_computer(account: &str) -> bool {
+    let account = account.to_lowercase();
+    let own = [
+        "localsystem",
+        "nt authority\\system",
+        "nt authority\\network service",
+        "nt authority\\networkservice",
+    ];
+    account.starts_with("nt service\\") || own.contains(&account.as_str())
 }
 
 /// The operating system's error, which is always as `5(Access is denied.)`.
@@ -869,7 +944,7 @@ fn file_name(name: &str) -> String {
 
 /// With the server's separator, not this computer's. Without a folder the
 /// server puts it in its own.
-fn in_folder(folder: &str, file: &str) -> String {
+pub fn in_folder(folder: &str, file: &str) -> String {
     if folder.is_empty() {
         return file.to_owned();
     }
@@ -2546,10 +2621,24 @@ ORDER BY is_file, name;"
             entry("D:\\Data\\v.mdf", "v.mdf", true),
         ];
         assert_eq!(parse_folder("D:\\Data", &listed), expected);
-        // Its drives.
-        assert_eq!(folder_query(""), "EXEC master.dbo.xp_fixeddrives;");
+        // Its drives, as each version says them.
+        assert_eq!(
+            folder_query(""),
+            "IF OBJECT_ID(N'sys.dm_os_enumerate_fixed_drives') IS NOT NULL
+    AND 1 IN (HAS_PERMS_BY_NAME(NULL, NULL, 'VIEW SERVER STATE'),
+        HAS_PERMS_BY_NAME(NULL, NULL, 'VIEW SERVER PERFORMANCE STATE'))
+    EXEC (N'SELECT fixed_drive_path AS drive FROM sys.dm_os_enumerate_fixed_drives ORDER BY drive;');
+ELSE
+    EXEC master.dbo.xp_fixeddrives;"
+        );
         let drives = result(&["drive", "MB free"], &[&[Some("D"), Some("9")]]);
         assert_eq!(parse_folder("", &drives), [entry("D:\\", "D:\\", false)]);
+        let drives = result(&["drive"], &[&[Some("C:\\")], &[Some("D:\\mnt\\")]]);
+        let expected = [
+            entry("C:\\", "C:\\", false),
+            entry("D:\\mnt\\", "D:\\mnt\\", false),
+        ];
+        assert_eq!(parse_folder("", &drives), expected);
 
         let way = |folder: &str| -> Vec<(String, String)> { folder_way(folder) };
         let steps = |steps: &[(&str, &str)]| -> Vec<(String, String)> {
@@ -2579,6 +2668,86 @@ ORDER BY is_file, name;"
             way("/var/opt"),
             steps(&[("/", "/"), ("var", "/var"), ("opt", "/var/opt")])
         );
+    }
+
+    #[test]
+    fn the_folder_of_what_is_typed_is_where_to_look() {
+        for (typed, folder) in [
+            ("D:\\b\\v.bak", "D:\\b"),
+            ("D:\\v.bak", "D:\\"),
+            ("D:\\b", "D:\\b"),
+            ("D:\\b.old\\", "D:\\b.old"),
+            ("\\\\nas.corp\\sql", "\\\\nas.corp\\sql"),
+            ("\\\\nas.corp\\sql\\v.bak", "\\\\nas.corp\\sql"),
+            ("/var/opt/v.bak", "/var/opt"),
+            // Only the server knows where a bare name goes.
+            ("v.bak", ""),
+            ("", ""),
+        ] {
+            assert_eq!(folder_of(typed), folder, "{typed}");
+        }
+    }
+
+    #[test]
+    fn why_a_path_could_not_be_opened_is_known_in_any_language() {
+        let said = |error: &str| {
+            format!("Cannot open backup device '\\\\n\\5(a).bak'. Operating system error {error}.")
+        };
+        for (error, why) in [
+            ("5(Access is denied.)", Some(DiskTrouble::Denied)),
+            ("5(Acceso denegado.)", Some(DiskTrouble::Denied)),
+            (
+                "1326(The user name or password is incorrect.)",
+                Some(DiskTrouble::Denied),
+            ),
+            (
+                "2(The system cannot find the file specified.)",
+                Some(DiskTrouble::NotFound),
+            ),
+            (
+                "3(The system cannot find the path specified.)",
+                Some(DiskTrouble::NotFound),
+            ),
+            (
+                "53(The network path was not found.)",
+                Some(DiskTrouble::Network),
+            ),
+            (
+                "67(The network name cannot be found.)",
+                Some(DiskTrouble::Network),
+            ),
+            ("112(There is not enough space on the disk.)", None),
+        ] {
+            assert_eq!(disk_trouble(3201, &said(error)), why, "{error}");
+        }
+        // Another error that happens to have something like it.
+        assert_eq!(disk_trouble(3241, &said("5(x)")), None);
+    }
+
+    #[test]
+    fn the_servers_account_is_told_only_if_it_says_it() {
+        let sql = service_account_query();
+        assert!(sql.contains("sys.dm_server_services") && sql.contains("sqlservr.exe"));
+        let answer = |account| parse_service_account(&result(&["account"], &[&[account]]));
+        assert_eq!(
+            answer(Some("NT Service\\MSSQLSERVER")).as_deref(),
+            Some("NT Service\\MSSQLSERVER")
+        );
+        assert_eq!(answer(None), None);
+        assert_eq!(parse_service_account(&ResultSet::default()), None);
+
+        for (account, as_computer) in [
+            ("NT Service\\MSSQLSERVER", true),
+            ("NT AUTHORITY\\NETWORK SERVICE", true),
+            ("NT AUTHORITY\\NETWORKSERVICE", true),
+            ("LocalSystem", true),
+            // It has no name on the network.
+            ("NT AUTHORITY\\LOCAL SERVICE", false),
+            ("CORP\\sqlsvc", false),
+            (".\\sql", false),
+        ] {
+            assert_eq!(goes_as_computer(account), as_computer, "{account}");
+        }
     }
 
     #[test]

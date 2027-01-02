@@ -11,6 +11,7 @@ mod design;
 mod detach;
 mod dump;
 mod fields;
+mod folders;
 mod import;
 mod login;
 mod permissions;

@@ -385,7 +385,7 @@ impl DatabaseView {
             .child(
                 Icon::new(IconName::Database)
                     .xsmall()
-                    .text_color(ui::muted()),
+                    .text_color(if usable { ui::muted() } else { ui::faint() }),
             )
             .child(
                 div()

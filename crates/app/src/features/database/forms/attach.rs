@@ -7,11 +7,10 @@ use std::time::Duration;
 
 use gentle_core::sql::connection::Connection;
 use gentle_core::sql::scripts::{
-    self, AttachTrouble, DatabaseFile, DefaultPaths, FolderEntry, Instance, Secret, attach_trouble,
-    attached_files_query, databases_query, default_paths_query, file_exists_query, folder_query,
-    folder_way, instance_query, parse_attached_files, parse_default_paths, parse_file_exists,
-    parse_folder, parse_instance, parse_names, parse_primary_files, parse_primary_name,
-    primary_files_query, primary_name_query, same_path,
+    self, AttachTrouble, DatabaseFile, Instance, Secret, attach_trouble, attached_files_query,
+    databases_query, default_paths_query, file_exists_query, folder_query, instance_query,
+    parse_attached_files, parse_default_paths, parse_file_exists, parse_instance, parse_names,
+    parse_primary_files, parse_primary_name, primary_files_query, primary_name_query, same_path,
 };
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::*;
@@ -19,6 +18,7 @@ use gpui_kit::*;
 use super::super::driver::Message;
 use super::super::store::{self, Detached};
 use super::fields::{suggest, text, typed};
+use super::folders::{Browses, Folders, Says};
 use super::runner::{Page, Runner, explain};
 use crate::shared::i18n::t;
 
@@ -51,11 +51,8 @@ pub(super) struct Attach {
     databases: Option<Vec<String>>,
     /// Each with one of its files.
     attached: Vec<(String, String)>,
-    folders: DefaultPaths,
+    folders: Folders,
     instance: Instance,
-    browse: Option<Browse>,
-    /// This login was shown what a folder has.
-    sees_folders: bool,
     done: Option<Done>,
     _enter: Subscription,
 }
@@ -83,15 +80,6 @@ enum There {
     Missing,
     /// This login can't know.
     Unknown,
-}
-
-/// A folder of the server; empty: its drives.
-struct Browse {
-    folder: String,
-    /// `None` until read.
-    found: Option<Vec<FolderEntry>>,
-    /// This login can't see the server's folders.
-    refused: bool,
 }
 
 /// The database is on the server.
@@ -141,10 +129,8 @@ impl Attach {
             rebuild: false,
             databases: None,
             attached: Vec::new(),
-            folders: DefaultPaths::default(),
+            folders: Folders::default(),
             instance: Instance::default(),
-            browse: None,
-            sees_folders: false,
             done: None,
             _enter,
         }
@@ -219,7 +205,7 @@ impl Attach {
         form.upgrade = None;
         form.named.clear();
         form.rebuild = false;
-        form.browse = None;
+        form.folders.close();
         if path.is_empty() || form.owner(&path).is_some() {
             return runner.changed(window, cx);
         }
@@ -329,47 +315,47 @@ impl Attach {
         input.update(cx, |input, cx| input.set_value(path, window, cx));
         Self::read_file(runner, window, cx);
     }
-
-    fn open_folder(
-        runner: &mut Runner<Self>,
-        folder: String,
-        window: &mut Window,
-        cx: &mut Context<Runner<Self>>,
-    ) {
-        let query = folder_query(&folder);
-        runner.form.browse = Some(Browse {
-            folder: folder.clone(),
-            found: None,
-            refused: false,
-        });
-        runner.ask_either(query, window, cx, move |this, answer, _, _| {
-            let form = &mut this.form;
-            let Some(browse) = &mut form.browse else {
-                return;
-            };
-            if browse.folder != folder {
-                return;
-            }
-            let failed = answer.is_err();
-            let found = answer.map_or_else(|_| Vec::new(), |set| parse_folder(&folder, &set));
-            // Everyone sees the drives.
-            form.sees_folders |= !found.is_empty() && !folder.is_empty();
-            // Nothing is also what the server tells who may not look.
-            let blind = !form.instance.sysadmin && !form.sees_folders;
-            browse.refused = failed || found.is_empty() && blind;
-            browse.found = Some(found);
-        });
-        runner.changed(window, cx);
-    }
-
-    /// The server's own folder for data, where the browsing starts.
-    fn start(&self) -> String {
-        let way = folder_way(&self.folders.data).pop();
-        way.map(|(_, folder)| folder).unwrap_or_default()
-    }
 }
 
 const NOT_FOUND: Option<AttachTrouble> = Some(AttachTrouble::NotFound);
+
+impl Browses for Attach {
+    const SAYS: Says = Says {
+        empty: "There are no folders or .mdf files here.",
+        shown: "Only the server's folders and .mdf files are shown.",
+        blind: "This login can't see the server's folders. Type the file's whole path, ending in .mdf.",
+        home: "This server keeps its data in",
+    };
+    const EXPLAINS: bool = false;
+
+    fn folders(&self) -> &Folders {
+        &self.folders
+    }
+
+    fn folders_mut(&mut self) -> &mut Folders {
+        &mut self.folders
+    }
+
+    fn path(&self) -> &Entity<InputState> {
+        &self.path
+    }
+
+    fn query(folder: &str) -> String {
+        folder_query(folder)
+    }
+
+    fn start(&self, _: &App) -> String {
+        self.folders.home()
+    }
+
+    fn take_file(runner: &mut Runner<Self>, window: &mut Window, cx: &mut Context<Runner<Self>>) {
+        Self::read_file(runner, window, cx);
+    }
+
+    fn owner(&self, path: &str) -> Option<&str> {
+        Self::owner(self, path)
+    }
+}
 
 impl Page for Attach {
     const SHOWS_NO_SCRIPT: bool = false;
@@ -391,9 +377,10 @@ impl Page for Attach {
         });
         runner.ask(instance_query(), window, cx, |this, set, _, _| {
             this.form.instance = parse_instance(&set);
+            this.form.folders.sysadmin = Some(this.form.instance.sysadmin);
         });
         runner.ask(default_paths_query(), window, cx, |this, set, _, _| {
-            this.form.folders = parse_default_paths(&set);
+            this.form.folders.home = parse_default_paths(&set).data;
         });
     }
 
@@ -425,7 +412,7 @@ impl Page for Attach {
         // The form shows why.
         let nothing = Err(String::new());
         let path = typed(&self.path, cx);
-        if self.done.is_some() || self.browse.is_some() || path.is_empty() {
+        if self.done.is_some() || self.folders.is_open() || path.is_empty() {
             return nothing;
         }
         if !self.is_read(cx) {

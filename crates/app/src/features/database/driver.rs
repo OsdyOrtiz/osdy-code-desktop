@@ -1189,6 +1189,7 @@ mod tests {
 
     use gentle_core::i18n::Language;
     use gentle_core::sql::activity::{self, Blocker, Cut, Refused};
+    use gentle_core::sql::anonymize::run;
     use gentle_core::sql::batches::split;
     use gentle_core::sql::functions;
     use gentle_core::sql::plan::Plan;
@@ -1201,10 +1202,10 @@ mod tests {
         parse_needs, parse_oldest,
     };
     use gentle_core::sql::scripts::{
-        Attach, AttachTrouble, Detach, Restore, SetState, attach_trouble, attached_files_query,
-        database_files_query, file_exists_query, folder_query, folder_way, instance_query,
-        parse_attached_files, parse_database_files, parse_file_exists, parse_folder,
-        parse_instance, parse_primary_files, parse_primary_name, primary_files_query,
+        self, Attach, AttachTrouble, Detach, DiskTrouble, Restore, SetState, attach_trouble,
+        attached_files_query, database_files_query, file_exists_query, folder_query, folder_way,
+        instance_query, parse_attached_files, parse_database_files, parse_file_exists,
+        parse_folder, parse_instance, parse_primary_files, parse_primary_name, primary_files_query,
         primary_name_query, same_path,
     };
     use gentle_core::sql::{ident, literal};
@@ -3060,6 +3061,65 @@ USE [master]"
             run(&bring_online);
             assert_eq!(facts().state, properties::State::Online);
         });
+    }
+
+    /// What the forms for backups ask to look through the server's folders. It
+    /// only reads, nothing in any database: `OSDY_SQL_SERVER=… OSDY_SQL_USER=…
+    /// OSDY_SQL_PASSWORD=… cargo test -p gentle-shell-gpui real_folders --
+    /// --ignored --nocapture`, as a `sysadmin`. A server with or without its
+    /// folder for backups is as good.
+    #[test]
+    #[ignore = "needs a SQL Server"]
+    fn real_folders() {
+        let (driver, _events, _) = real("master");
+        let ask = |sql: String| driver.query(sql).recv_blocking().unwrap();
+        let query = |sql: String| ask(sql).unwrap_or_else(|why| panic!("{why:?}"));
+        let list = |folder: &str| {
+            let rows = query(run::backup_files_query(folder));
+            scripts::parse_folder(folder, &rows)
+        };
+        let is_there = |path: &str| {
+            let rows = query(scripts::file_exists_query(path));
+            scripts::parse_file_exists(&rows)
+        };
+        let trouble = |path: &str| {
+            let why = ask(scripts::backup_sets_query(path)).expect_err(path);
+            eprintln!("{}: {}", why.number, why.text);
+            scripts::disk_trouble(why.number, &why.text)
+        };
+
+        assert!(scripts::parse_instance(&query(scripts::instance_query())).sysadmin);
+        let account = query(scripts::service_account_query());
+        let account = scripts::parse_service_account(&account).expect("its account");
+        eprintln!("it runs as {account}");
+
+        let drives = list("");
+        eprintln!("its drives: {drives:?}");
+        let whole = |path: &str| path.ends_with(['\\', '/']);
+        assert!(!drives.is_empty() && drives.iter().all(|drive| whole(&drive.path)));
+        assert_eq!(is_there(&drives[0].path), Some(true));
+        // The ones before SQL Server 2017 say, which are still there.
+        let older = query("EXEC master.dbo.xp_fixeddrives;".into());
+        for drive in scripts::parse_folder("", &older) {
+            assert!(drives.contains(&drive), "{drive:?}");
+        }
+
+        let paths = scripts::parse_default_paths(&query(scripts::default_paths_query()));
+        let there = is_there(&paths.backup);
+        let found = list(&paths.backup);
+        eprintln!("{}: there {there:?}, {found:?}", paths.backup);
+        assert!(there == Some(true) || there == Some(false) && found.is_empty());
+
+        let nowhere = scripts::in_folder(&drives[0].path, "osdy no existe");
+        assert_eq!((list(&nowhere), is_there(&nowhere)), (vec![], Some(false)));
+        let file = scripts::in_folder(&nowhere, "x.bak");
+        assert_eq!(trouble(&file), Some(DiskTrouble::NotFound));
+        if !drives[0].path.starts_with('/') {
+            let share = "\\\\localhost\\osdy no existe";
+            assert_eq!((list(share), is_there(share)), (vec![], Some(false)));
+            let why = trouble(&scripts::in_folder(share, "x.bak"));
+            assert_eq!(why, Some(DiskTrouble::Network));
+        }
     }
 
     /// What is read of a database's functions, and a call as the panel writes it,

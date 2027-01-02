@@ -68,7 +68,7 @@ All are argument-less functions in `crate::shared::ui` that return `Hsla`.
 | --- | --- | --- |
 | `fg()` | `fg` | Main text, titles, values. |
 | `muted()` | `muted` | Secondary text, subtitles, header icons, card bodies, loading states. |
-| `faint()` | `faint` | Metadata, hints, icons inside fields, "N more" counters. `section_label` uses the accent. |
+| `faint()` | `faint` | Metadata, hints, icons inside fields, "N more" counters, a database that isn't online (its icon and name; its state beside it in `muted`; `warning()` wins on a copy with real data). `section_label` uses the accent. |
 | `accent()` | `accent` | Interactive things: links, focus, selection, the current session, running jobs. |
 | `petal()` | `accent` (the same color) | The brand: live dot, pixel paw, focused panel, glows, effects. |
 | `petal_active()` | `accent_active` | Stronger variant of `petal`. |

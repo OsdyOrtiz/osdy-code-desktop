@@ -1,9 +1,7 @@
 //! How the form to attach a database is drawn.
 
 use gentle_core::sessions::relative_time_in;
-use gentle_core::sql::scripts::{
-    AttachTrouble, DatabaseFile, attach_trouble, folder_way, grant_commands,
-};
+use gentle_core::sql::scripts::{AttachTrouble, DatabaseFile, attach_trouble, grant_commands};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputState};
@@ -12,31 +10,13 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use super::super::super::driver::Message;
-use super::super::super::results::heading;
-use super::super::fields::{check, field, labelled, line, typed};
+use super::super::fields::{check, field, labelled, line, said, typed, words};
+use super::super::folders;
 use super::super::runner::Runner;
-use super::{Attach, Browse, NOT_FOUND, Other, There};
+use super::{Attach, NOT_FOUND, Other, There};
 use crate::features::usage::now_ms;
 use crate::shared::i18n::{language, t};
 use crate::shared::ui;
-
-/// The height of what a folder has.
-const LIST: Rems = rems(226. / 16.);
-
-/// A line after its icon.
-fn said(icon: IconName, text: impl Into<SharedString>, tone: Hsla) -> Div {
-    h_flex()
-        .items_start()
-        .gap_2()
-        .child(
-            Icon::new(icon)
-                .xsmall()
-                .flex_none()
-                .mt_0p5()
-                .text_color(tone),
-        )
-        .child(line(text, tone).flex_1().min_w_0())
-}
 
 fn path_field(state: &Entity<InputState>, busy: bool) -> Div {
     ui::field()
@@ -113,15 +93,6 @@ fn trouble_card(trouble: AttachTrouble, commands: String, message: Option<&Messa
         .children(message.map(words))
 }
 
-/// The server's own.
-fn words(message: &Message) -> Div {
-    v_flex()
-        .text_xs()
-        .text_color(ui::muted())
-        .children(heading(message))
-        .child(message.text.clone())
-}
-
 impl Attach {
     pub(super) fn render_fields(runner: &Runner<Self>, cx: &mut Context<Runner<Self>>) -> Div {
         let form = &runner.form;
@@ -138,12 +109,12 @@ impl Attach {
         ))
         .when(!done, |column| column.child(form.render_actions(busy, cx)));
         let owner = form.owner(&typed).filter(|_| form.is_read(cx));
-        let is_read = form.answer.is_some() && form.is_read(cx) && form.browse.is_none();
+        let is_read = form.answer.is_some() && form.is_read(cx) && !form.folders.is_open();
         v_flex()
             .gap_3()
             .child(main)
-            .children(form.browse.as_ref().map(|browse| form.render_browse(browse, cx)))
-            .when(typed.is_empty() && form.browse.is_none(), |fields| {
+            .children(folders::render(runner, cx))
+            .when(typed.is_empty() && !form.folders.is_open(), |fields| {
                 fields.children(form.render_recent(cx))
             })
             .children(owner.map(|name| {
@@ -177,22 +148,8 @@ impl Attach {
             .label(t("Read the file"))
             .disabled(busy || !self.can_read(cx))
             .on_click(cx.listener(|this, _, window, cx| Self::read_file(this, window, cx)));
-        let browse = Button::new("database-form-browse")
-            .debug_selector(|| "database-form-browse".into())
-            .outline()
-            .small()
-            .icon(Icon::new(IconName::Folder))
-            .label(t("Browse the server"))
-            .disabled(busy)
-            .on_click(cx.listener(|this, _, window, cx| {
-                if this.form.browse.take().is_none() {
-                    let start = this.form.start();
-                    return Self::open_folder(this, start, window, cx);
-                }
-                this.changed(window, cx);
-            }));
         let reads = matches!(self.answer, Some(super::Answer::Files));
-        let read_it = (reads && self.is_read(cx) && self.browse.is_none()).then(|| {
+        let read_it = (reads && self.is_read(cx) && !self.folders.is_open()).then(|| {
             let text = t("Read: “{name}”, {files}")
                 .replace("{name}", &self.named)
                 .replace("{files}", &files(self.others.len() + 1));
@@ -204,7 +161,7 @@ impl Attach {
             .gap_2()
             .pt_1()
             .child(read)
-            .child(browse)
+            .child(folders::button(busy, cx))
             .children(read_it)
     }
 
@@ -366,178 +323,6 @@ impl Attach {
                 t("It only works if the database was closed cleanly, as detaching it does. What was only in the lost log doesn't come back, and the database can't be restored to a point in time until a full backup is made."),
                 ui::warning(),
             ))
-    }
-
-    fn render_browse(&self, browse: &Browse, cx: &mut Context<Runner<Self>>) -> Div {
-        if browse.refused {
-            return self.render_no_folders(cx);
-        }
-        let way = folder_way(&browse.folder);
-        // On Linux the server's own step is the root.
-        let root = if self.folders.data.starts_with('/') {
-            "/"
-        } else {
-            ""
-        };
-        let server = (self.connection.server.clone(), root.to_owned());
-        let way = way.into_iter().filter(|(_, folder)| folder != "/");
-        let steps: Vec<_> = std::iter::once(server).chain(way).collect();
-        let last = steps.len() - 1;
-        let steps = steps.into_iter().enumerate().map(|(at, (name, folder))| {
-            h_flex()
-                .when(at > 0, |step| {
-                    step.child(
-                        Icon::new(IconName::ChevronRight)
-                            .xsmall()
-                            .text_color(ui::muted()),
-                    )
-                })
-                .child(
-                    Button::new(("database-form-step", at))
-                        .debug_selector(move || format!("database-form-step-{at}"))
-                        .ghost()
-                        .xsmall()
-                        .label(name)
-                        .when(at == last, |step| step.font_weight(FontWeight::SEMIBOLD))
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            Self::open_folder(this, folder.clone(), window, cx);
-                        })),
-                )
-        });
-        let close = Button::new("database-form-browse-close")
-            .ghost()
-            .xsmall()
-            .icon(Icon::new(IconName::X))
-            .tooltip(t("Close"))
-            .on_click(cx.listener(|this, _, window, cx| {
-                this.form.browse = None;
-                this.changed(window, cx);
-            }));
-        let note = match &browse.found {
-            None => Some("Reading the folder…"),
-            Some(found) if found.is_empty() => Some("There are no folders or .mdf files here."),
-            Some(_) => None,
-        };
-        let entries = browse.found.iter().flatten().enumerate();
-        let rows: Vec<_> = entries
-            .map(|(at, entry)| {
-                let owner = self.owner(&entry.path).filter(|_| entry.is_file);
-                let (path, is_file) = (entry.path.clone(), entry.is_file);
-                let icon = if is_file {
-                    IconName::File
-                } else {
-                    IconName::Folder
-                };
-                h_flex()
-                    .id(("database-form-entry", at))
-                    .debug_selector(move || format!("database-form-entry-{at}"))
-                    .w_full()
-                    .gap_2()
-                    .px_2()
-                    .py_1()
-                    .rounded_lg()
-                    .text_size(rems(13. / 16.))
-                    .child(Icon::new(icon).small().text_color(ui::muted()))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .child(entry.name.clone()),
-                    )
-                    .when(!is_file, |row| {
-                        row.child(
-                            Icon::new(IconName::ChevronRight)
-                                .xsmall()
-                                .text_color(ui::muted()),
-                        )
-                    })
-                    .map(|row| match owner {
-                        Some(name) => {
-                            let text = t("already of “{name}”").replace("{name}", name);
-                            row.opacity(0.6).child(line(text, ui::muted()).flex_none())
-                        }
-                        None => row
-                            .cursor_pointer()
-                            .hover(|row| row.bg(ui::surface_hover()))
-                            .on_click(cx.listener(move |this, _, window, cx| match is_file {
-                                true => Self::choose(this, path.clone(), window, cx),
-                                false => Self::open_folder(this, path.clone(), window, cx),
-                            })),
-                    })
-            })
-            .collect();
-        v_flex()
-            .gap_1p5()
-            .child(
-                v_flex()
-                    .p_1p5()
-                    .gap_1()
-                    .rounded_lg()
-                    .bg(ui::well())
-                    .child(
-                        h_flex()
-                            .items_start()
-                            .child(h_flex().flex_1().min_w_0().flex_wrap().children(steps))
-                            .child(close),
-                    )
-                    .child(
-                        v_flex()
-                            .id("database-form-folder")
-                            .h(LIST)
-                            .overflow_y_scroll()
-                            .children(note.map(|note| line(t(note), ui::muted()).p_2()))
-                            .children(rows),
-                    ),
-            )
-            .child(line(
-                t("Only the server's folders and .mdf files are shown."),
-                ui::muted(),
-            ))
-    }
-
-    /// Whoever can't see the folders types the path.
-    fn render_no_folders(&self, cx: &mut Context<Runner<Self>>) -> Div {
-        let data = self.folders.data.clone();
-        let text = "This login can't see the server's folders. Type the file's whole path, ending in .mdf.";
-        ui::card()
-            .debug_selector(|| "database-form-no-folders".into())
-            .p_3()
-            .gap_2()
-            .border_color(ui::warning().opacity(0.35))
-            .child(said(IconName::TriangleAlert, t(text), ui::warning()))
-            .when(!data.is_empty(), |card| {
-                let start = Button::new("database-form-start-there")
-                    .debug_selector(|| "database-form-start-there".into())
-                    .outline()
-                    .xsmall()
-                    .label(t("Start there"))
-                    .on_click({
-                        let data = data.clone();
-                        cx.listener(move |this, _, window, cx| {
-                            let data = data.clone();
-                            this.form.browse = None;
-                            this.form.path.clone().update(cx, |input, cx| {
-                                input.set_value(data, window, cx);
-                                input.focus(window, cx);
-                            });
-                            this.changed(window, cx);
-                        })
-                    });
-                card.child(
-                    h_flex()
-                        .gap_2()
-                        .child(line(t("This server keeps its data in"), ui::muted()).flex_none())
-                        .child(
-                            line(data, ui::fg())
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .font_family(ui::mono()),
-                        )
-                        .child(start),
-                )
-            })
     }
 
     pub(super) fn render_told(

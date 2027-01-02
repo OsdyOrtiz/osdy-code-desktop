@@ -32,6 +32,7 @@ use super::runner::{Page, Runner, open};
 use super::user::User;
 
 mod attach;
+mod folders;
 mod shrink;
 
 /// Assertions on a script with it don't print what they compare.

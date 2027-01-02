@@ -669,6 +669,43 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
         }
         "This server keeps its data in" => "Este servidor guarda los datos en",
         "Start there" => "Empezar por ahí",
+        // Looking for a backup's file on the server.
+        "There are no folders or .bak files here." => "No hay carpetas ni archivos .bak aquí.",
+        "Only the server's folders and .bak files are shown." => {
+            "Solo se muestran las carpetas y los archivos .bak del servidor."
+        }
+        "This login can't see the server's folders. Type the file's whole path, ending in .bak." => {
+            "Este inicio de sesión no puede ver las carpetas del servidor. Escribe la ruta completa del archivo, terminada en .bak."
+        }
+        "This server keeps its backups in" => "Este servidor guarda las copias en",
+        "It can also be in a network folder that the server can reach: \\\\computer\\folder\\backup.bak" => {
+            "También puede estar en una carpeta de red a la que el servidor llegue: \\\\equipo\\carpeta\\copia.bak"
+        }
+        "The server's folder for backups doesn't exist, or the server can't open it: {folder}. These are its drives." => {
+            "La carpeta de copias del servidor no existe, o el servidor no puede abrirla: {folder}. Estas son sus unidades."
+        }
+        "If it has some, the server may not be allowed to look in it." => {
+            "Si los hay, puede que el servidor no tenga permiso para ver la carpeta."
+        }
+        "Save in this folder" => "Guardar en esta carpeta",
+        "The server isn't allowed to open that path." => {
+            "El servidor no tiene permiso para abrir esa ruta."
+        }
+        "The server can't find that path on its disks, or isn't allowed to see it." => {
+            "El servidor no encuentra esa ruta en sus discos, o no tiene permiso para verla."
+        }
+        "The server can't reach that network folder." => {
+            "El servidor no puede llegar a esa carpeta de red."
+        }
+        "It is the account SQL Server runs as, {account}, that has to have permission there, not yours." => {
+            "Quien necesita permiso ahí es la cuenta con la que funciona SQL Server, {account}, no la tuya."
+        }
+        "It is the account SQL Server runs as that has to have permission there, not yours." => {
+            "Quien necesita permiso ahí es la cuenta con la que funciona SQL Server, no la tuya."
+        }
+        "That account only exists on the server. In a network folder the permission goes to the server's computer: DOMAIN\\COMPUTER$." => {
+            "Esa cuenta solo existe en el servidor. En una carpeta de red, el permiso se le da al equipo del servidor: DOMINIO\\EQUIPO$."
+        }
         "Read the file to know which others it needs." => {
             "Lee el archivo para saber qué otros necesita."
         }

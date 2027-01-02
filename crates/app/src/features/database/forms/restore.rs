@@ -1,7 +1,8 @@
+use gentle_core::sql::anonymize::run;
 use gentle_core::sql::scripts::{
-    self, BackupFile, BackupSet, DefaultPaths, Missing, Secret, backup_files_query,
-    backup_sets_query, databases_query, default_paths_query, move_files, parse_backup_files,
-    parse_backup_sets, parse_default_paths, parse_names,
+    self, BackupFile, BackupSet, DefaultPaths, DiskTrouble, Missing, Secret, backup_files_query,
+    backup_sets_query, databases_query, default_paths_query, disk_trouble, folder_of, move_files,
+    parse_backup_files, parse_backup_sets, parse_default_paths, parse_names,
 };
 use gpui_kit::component::button::Button;
 use gpui_kit::component::input::{Input, InputState};
@@ -9,7 +10,9 @@ use gpui_kit::component::{Disableable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use super::super::driver::Message;
 use super::fields::{check, field, labelled, line, pick, suggest, text, typed};
+use super::folders::{self, Browses, Folders, Says};
 use super::runner::{Page, Runner, explain};
 use crate::shared::i18n::t;
 use crate::shared::ui;
@@ -28,6 +31,8 @@ pub(super) struct Restore {
     /// The path `sets` was read from.
     read: String,
     sets: Option<Vec<BackupSet>>,
+    /// Why the server couldn't open it, and its own words.
+    closed: Option<(DiskTrouble, Message)>,
     position: Option<u32>,
     /// The chosen backup's, once read.
     files: Option<Vec<BackupFile>>,
@@ -35,6 +40,7 @@ pub(super) struct Restore {
     pub(super) target: Entity<InputState>,
     suggested: String,
     folders: Option<DefaultPaths>,
+    browse: Folders,
     /// The server's; `None` until read.
     databases: Option<Vec<String>>,
     pub(super) close_connections: bool,
@@ -57,12 +63,14 @@ impl Restore {
             path: text("", "", window, cx),
             read: String::new(),
             sets: None,
+            closed: None,
             position: None,
             files: None,
             moves: Vec::new(),
             target: text("", "", window, cx),
             suggested: String::new(),
             folders: None,
+            browse: Folders::default(),
             databases: None,
             close_connections: false,
             confirmed: text("", "", window, cx),
@@ -117,10 +125,26 @@ impl Restore {
         runner.unread = None;
         runner.form.read = path.clone();
         runner.form.sets = None;
+        runner.form.closed = None;
+        runner.form.browse.close();
         runner.form.forget_choice();
-        runner.ask(query, window, cx, move |this, set, _, _| {
+        runner.ask_either(query, window, cx, move |this, answer, window, cx| {
+            let why = match answer {
+                Ok(set) => {
+                    if this.form.read == path {
+                        this.form.sets = Some(parse_backup_sets(&set));
+                    }
+                    return;
+                }
+                Err(why) => why,
+            };
+            let Some(trouble) = disk_trouble(why.number, &why.text) else {
+                this.unread = Some(why.text);
+                return;
+            };
             if this.form.read == path {
-                this.form.sets = Some(parse_backup_sets(&set));
+                this.form.closed = Some((trouble, why));
+                folders::ask_account(this, window, cx);
             }
         });
         runner.changed(window, cx);
@@ -218,6 +242,37 @@ impl Restore {
     }
 }
 
+impl Browses for Restore {
+    const SAYS: Says = folders::BACKUPS;
+
+    fn folders(&self) -> &Folders {
+        &self.browse
+    }
+
+    fn folders_mut(&mut self) -> &mut Folders {
+        &mut self.browse
+    }
+
+    fn path(&self) -> &Entity<InputState> {
+        &self.path
+    }
+
+    fn query(folder: &str) -> String {
+        run::backup_files_query(folder)
+    }
+
+    fn start(&self, cx: &App) -> String {
+        match folder_of(&typed(&self.path, cx)) {
+            folder if folder.is_empty() => self.browse.home(),
+            folder => folder,
+        }
+    }
+
+    fn take_file(runner: &mut Runner<Self>, window: &mut Window, cx: &mut Context<Runner<Self>>) {
+        Self::read_file(runner, window, cx);
+    }
+}
+
 impl Page for Restore {
     const MEASURED: bool = true;
 
@@ -234,7 +289,9 @@ impl Page for Restore {
 
     fn load(runner: &mut Runner<Self>, window: &mut Window, cx: &mut Context<Runner<Self>>) {
         runner.ask(default_paths_query(), window, cx, |this, set, _, _| {
-            this.form.folders = Some(parse_default_paths(&set));
+            let folders = parse_default_paths(&set);
+            this.form.browse.home.clone_from(&folders.backup);
+            this.form.folders = Some(folders);
         });
         runner.ask(databases_query(), window, cx, |this, set, _, _| {
             this.form.databases = Some(parse_names(&set));
@@ -262,6 +319,10 @@ impl Page for Restore {
         }
         if !self.is_read(cx) {
             return Err(t("Read the file to choose one of its backups.").into());
+        }
+        if self.closed.is_some() {
+            // The form shows why.
+            return Err(String::new());
         }
         if self.sets.is_none() {
             return Err(t("Reading the file…").into());
@@ -304,6 +365,14 @@ impl Page for Restore {
         });
     }
 
+    fn ran(runner: &mut Runner<Self>, window: &mut Window, cx: &mut Context<Runner<Self>>) {
+        folders::ran(runner, window, cx);
+    }
+
+    fn told(runner: &Runner<Self>, cx: &mut Context<Runner<Self>>) -> Option<Div> {
+        folders::told(runner, &typed(&runner.form.path, cx))
+    }
+
     fn fields(runner: &Runner<Self>, cx: &mut Context<Runner<Self>>) -> Div {
         let (form, busy) = (&runner.form, runner.is_running());
         let read = Button::new("database-form-read")
@@ -313,6 +382,11 @@ impl Page for Restore {
             .label(t("Read the file"))
             .disabled(busy || typed(&form.path, cx).is_empty())
             .on_click(cx.listener(|this, _, window, cx| Self::read_file(this, window, cx)));
+        let closed = form.closed.as_ref();
+        let closed = closed.filter(|_| form.is_read(cx) && !form.browse.is_open());
+        let closed = closed.map(|(trouble, why)| {
+            folders::trouble_card(*trouble, &form.read, &form.browse, Some(why))
+        });
         let replaced = form.replaced(cx).cloned();
         let moves = form.moves.iter().enumerate().map(|(at, file)| {
             h_flex()
@@ -344,8 +418,11 @@ impl Page for Restore {
                         t("The path is on the server's disk, not on this computer."),
                         ui::muted(),
                     ))
-                    .child(h_flex().child(read)),
+                    .child(line(t(folders::SHARED), ui::muted()))
+                    .child(h_flex().gap_2().child(read).child(folders::button(busy, cx))),
             )
+            .children(folders::render(runner, cx))
+            .children(closed)
             .children(form.render_sets(cx))
             .child(field("Restore as", &form.target, busy))
             .when(!form.moves.is_empty(), |fields| {

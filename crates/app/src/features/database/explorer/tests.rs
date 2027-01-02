@@ -203,6 +203,43 @@ fn expanding_asks_the_right_query_once(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn a_database_that_is_not_online_is_dimmed_and_one_with_real_data_warns(cx: &mut TestAppContext) {
+    const REAL: &str = "ventas_datos_reales_7f3a91c2";
+    let temp = Temp::new();
+    let (_view, cx, _server, dialed) = connect(cx, &temp);
+    let rows: &[&[&str]] = &[
+        &["NULL", "ventas", "ONLINE", "1"],
+        &["NULL", "ajena", "ONLINE", "0"],
+        &["NULL", "a", "OFFLINE", "0"],
+        &["NULL", "b", "RESTORING", "NULL"],
+        &["NULL", "c", "RECOVERING", "0"],
+        &["NULL", "d", "RECOVERY_PENDING", "0"],
+        &["NULL", "e", "SUSPECT", "0"],
+        &["NULL", "f", "EMERGENCY", "1"],
+        &["NULL", REAL, "OFFLINE", "0"],
+    ];
+    dialed.answer(cx, "sys.databases", rows);
+    for (looks, name) in [
+        ("plain", "ventas"),
+        ("plain", "ajena"),
+        ("plain", "System Databases"),
+        ("dimmed", "a"),
+        ("dimmed", "b"),
+        ("dimmed", "c"),
+        ("dimmed", "d"),
+        ("dimmed", "e"),
+        ("dimmed", "f"),
+        // What it holds matters more than how it is.
+        ("warned", REAL),
+    ] {
+        for look in ["plain", "dimmed", "warned"] {
+            let selector: &'static str = format!("database-{look}-{name}").leak();
+            assert_eq!(shown(cx, selector), look == looks, "{selector}");
+        }
+    }
+}
+
+#[gpui_kit::test]
 fn an_answer_nobody_waits_for_any_more_is_ignored(cx: &mut TestAppContext) {
     let temp = Temp::new();
     let (view, cx, _server, dialed) = connect(cx, &temp);
