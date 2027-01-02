@@ -101,7 +101,7 @@ Each zone of a window has its own color, so panels are told apart without lines:
 
 **Panel color** (`Glass::color`, key `panelColor`, default 1, up to `Glass::MAX_COLOR` = 1.5) is how far each zone goes from the one neutral tint all had (0 %: panels tinted 4.5 %, cards 9 %, no top bar, head or scene ground; `ui/plain.tsv` holds those bytes for every theme) to its own color (100 %), or past it.
 
-A theme file with `"clearTopBar": true` (`Theme::clear_top_bar`, today only *Mapache Neon Tokyo*) leaves the top bar without its color, so the scene shows behind it.
+A theme file with `"clearTopBar": true` (`Theme::clear_top_bar`, today only *Mapache Neon Tokyo*) leaves the top bar without its color, and the scene there without the panels' ground (`backdrop::layer`), so it shows bare behind it.
 
 While the zones have a color, the panels stand off the top bar by the gap between panels (`ROW_GAP`, 6 px; `workspace::render::bar_gap`); at 0 % they start right below it.
 
