@@ -3,6 +3,7 @@
   "bg": "#0d0a1f",
   "text": "#e6ecff",
   "accent": "#ff6fb5",
+  "clearTopBar": true,
   "background": {
     "scene": "star-voyage",
     "sky": [

@@ -3,6 +3,7 @@
   "bg": "#11332d",
   "text": "#e4f2ea",
   "accent": "#ef8a4a",
+  "clearTopBar": true,
   "background": {
     "scene": "koi-pond",
     "sky": [

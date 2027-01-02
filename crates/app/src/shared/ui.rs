@@ -2103,10 +2103,10 @@ mod tests {
     }
 
     #[test]
-    fn only_a_theme_that_asks_for_it_has_a_clear_top_bar() {
+    fn our_themes_with_a_scene_show_it_behind_the_top_bar() {
         for theme in [themes::example_themes(), themes::builtin_themes()].concat() {
             let p = Palette::new(&theme, Glass::DEFAULT);
-            let clear = theme.name == themes::DEFAULT_THEME;
+            let clear = theme.background.as_ref().is_some_and(|b| b.scene.is_some());
             assert_eq!(p.top_bar.a == 0., clear, "{}", theme.name);
             // The panels stand off it all the same, each with its color.
             assert!(p.is_zoned(), "{}", theme.name);

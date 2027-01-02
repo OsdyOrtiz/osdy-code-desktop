@@ -3,6 +3,7 @@
   "bg": "#0d1530",
   "text": "#dbe2f5",
   "accent": "#d9c98f",
+  "clearTopBar": true,
   "background": {
     "scene": "moonlit",
     "sky": [

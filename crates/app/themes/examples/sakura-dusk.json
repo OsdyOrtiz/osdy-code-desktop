@@ -3,6 +3,7 @@
   "bg": "#231a2e",
   "text": "#f6e9f0",
   "accent": "#f29bb8",
+  "clearTopBar": true,
   "background": {
     "scene": "sakura-dusk",
     "sky": [

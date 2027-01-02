@@ -60,6 +60,7 @@
     "cardBg": "#101524",
     "infoBg": "#0b1020"
   },
+  "clearTopBar": true,
   "background": {
     "scene": "neural-horizon",
     "sky": [

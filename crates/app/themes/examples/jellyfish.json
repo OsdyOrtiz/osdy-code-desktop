@@ -3,6 +3,7 @@
   "bg": "#0a1830",
   "text": "#dfe7fb",
   "accent": "#a58cf0",
+  "clearTopBar": true,
   "background": {
     "scene": "jellyfish",
     "sky": [

@@ -3,6 +3,7 @@
   "bg": "#0e1628",
   "text": "#e6edf8",
   "accent": "#ffb85c",
+  "clearTopBar": true,
   "background": {
     "scene": "snow-cabin",
     "sky": [

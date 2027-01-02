@@ -3,6 +3,7 @@
   "bg": "#0b130e",
   "text": "#e3eedc",
   "accent": "#d8e86a",
+  "clearTopBar": true,
   "background": {
     "scene": "fireflies",
     "sky": [
