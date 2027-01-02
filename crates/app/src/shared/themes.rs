@@ -18,7 +18,7 @@ use crate::shared::backdrop::{self, Backdrop};
 use crate::shared::ui;
 
 /// The theme used when nothing else is chosen (and the fallback for unknown names).
-pub const DEFAULT_THEME: &str = "Mapache Neon Tokyo";
+pub const DEFAULT_THEME: &str = "Mapache Voyager";
 
 /// The Gentle Shell themes offered by the desktop app. Installed copies
 /// override these fallbacks; other themes from the backend are ignored.
@@ -555,7 +555,8 @@ pub(crate) fn test_catalog() -> Vec<Theme> {
 /// Themes with backdrops the app ships as examples (its `theme-examples`):
 /// the user's or the agent's own app themes of the same name replace them.
 const EXAMPLES: &[&str] = &[
-    // The default theme ([`DEFAULT_THEME`]): pixel-art Tokyo at night.
+    // The default theme ([`DEFAULT_THEME`]): the raccoon leaves Tokyo for a space city.
+    include_str!("../../themes/examples/mapache-voyager.json"),
     include_str!("../../themes/examples/mapache-neon-tokyo.json"),
     include_str!("../../themes/examples/neural-horizon.json"),
     include_str!("../../themes/examples/oled-tokyo-night.json"),
@@ -1881,17 +1882,21 @@ mod tests {
         let at = |name: &str| catalog.iter().position(|t| t.name == name).unwrap();
         assert_eq!(pick_default(&catalog, Some("Nord")), at("Nord"));
         assert_eq!(pick_default(&catalog, Some("dracula")), at("Dracula"));
-        assert_eq!(pick_default(&catalog, None), at("Mapache Neon Tokyo"));
+        assert_eq!(pick_default(&catalog, None), at("Mapache Voyager"));
+    }
+
+    #[test]
+    fn a_chosen_former_default_stays_available() {
+        let catalog = load_catalog(Vec::new(), Vec::new());
+        let chosen = pick_default(&catalog, Some("Mapache Neon Tokyo"));
+        assert_eq!(catalog[chosen].name, "Mapache Neon Tokyo");
     }
 
     #[test]
     fn unknown_names_fall_back() {
         let catalog = load_catalog(Vec::new(), Vec::new());
         let at = |name: &str| catalog.iter().position(|t| t.name == name).unwrap();
-        assert_eq!(
-            pick_default(&catalog, Some("Gone")),
-            at("Mapache Neon Tokyo")
-        );
+        assert_eq!(pick_default(&catalog, Some("Gone")), at("Mapache Voyager"));
     }
 
     #[test]
@@ -1946,11 +1951,11 @@ mod tests {
 
     #[test]
     fn the_theme_before_init_is_the_default() {
-        // Mapache Neon Tokyo's background, untouched by contrast (the terminal keeps it).
+        // Mapache Voyager's background, untouched by contrast (the terminal keeps it).
         // Exercise the initializer without reading the global that other tests change.
         let bg = initial_theme().term.bg;
-        assert_eq!(bg, 0x15112b);
-        assert_eq!(DEFAULT_THEME, "Mapache Neon Tokyo");
+        assert_eq!(bg, 0x0d0a1f);
+        assert_eq!(DEFAULT_THEME, "Mapache Voyager");
     }
 
     #[test]

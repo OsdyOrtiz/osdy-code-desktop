@@ -1,0 +1,16 @@
+{
+  "name": "Mapache Voyager",
+  "bg": "#0d0a1f",
+  "text": "#e6ecff",
+  "accent": "#ff6fb5",
+  "clearTopBar": true,
+  "background": {
+    "scene": "mapache-voyager",
+    "sky": [
+      "#08061a",
+      "#120d2e",
+      "#2a1a52"
+    ],
+    "speed": 1
+  }
+}

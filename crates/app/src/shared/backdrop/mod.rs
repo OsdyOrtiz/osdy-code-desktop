@@ -72,6 +72,10 @@ const SCENES: &[(&str, &str)] = &[
         "leasing-atlantida",
         include_str!("../../../themes/scenes/leasing-atlantida.js"),
     ),
+    (
+        "mapache-voyager",
+        include_str!("../../../themes/scenes/mapache-voyager.js"),
+    ),
     ("moonlit", include_str!("../../../themes/scenes/moonlit.js")),
     (
         "neon-rain",
