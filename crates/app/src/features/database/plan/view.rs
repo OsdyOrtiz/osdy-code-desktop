@@ -85,82 +85,6 @@ impl DatabaseView {
         self.width - self.column_width() < NARROW
     }
 
-    /// The button that asks for one kind, or for both in a menu.
-    pub(in super::super) fn render_plan_buttons(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        let ready = self.query().is_ready();
-        let kinds = [
-            (
-                Plans::Estimated,
-                "database-plan-estimate",
-                "Estimated plan",
-                "Work out the steps without running anything ({shortcut})",
-                ui::platform_shortcut("⌘L", "Ctrl+L"),
-                "It runs nothing",
-            ),
-            (
-                Plans::Actual,
-                "database-plan-run",
-                "Run with its plan",
-                "Run the script for real and measure each step ({shortcut})",
-                ui::platform_shortcut("⇧⌘↩", "Ctrl+Shift+Enter"),
-                "It runs the script for real",
-            ),
-        ];
-        if !self.is_plan_menu() {
-            let button = |(plans, id, label, tip, keys, _): (_, &'static str, _, _, &str, _)| {
-                Button::new(id)
-                    .debug_selector(move || id.into())
-                    .outline()
-                    .small()
-                    .icon(Icon::new(IconName::Workflow))
-                    .label(t(label))
-                    .tooltip(t(tip).replace("{shortcut}", keys))
-                    .disabled(!ready)
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.start_script(Some(plans), window, cx);
-                    }))
-                    .into_any_element()
-            };
-            return kinds.map(button).into();
-        }
-        let view = cx.weak_entity();
-        let menu = Button::new("database-plan-menu")
-            .debug_selector(|| "database-plan-menu".into())
-            .outline()
-            .small()
-            .icon(Icon::new(IconName::Workflow))
-            .map(|button| match self.is_toolbar_tight() {
-                true => button.tooltip(t("Execution plan")),
-                false => button.label(t("Plan")).dropdown_caret(true),
-            })
-            .disabled(!ready)
-            .dropdown_menu(move |menu, _, _| {
-                kinds
-                    .into_iter()
-                    .fold(menu, |menu, (plans, id, label, _, keys, what)| {
-                        let view = view.clone();
-                        menu.item(
-                            PopupMenuItem::element(move |_, _| {
-                                h_flex()
-                                    .debug_selector(move || id.into())
-                                    .w_full()
-                                    .gap_4()
-                                    .child(v_flex().flex_1().child(t(label)).child(
-                                        div().text_xs().text_color(ui::muted()).child(t(what)),
-                                    ))
-                                    .child(ui::kbd(keys))
-                            })
-                            .on_click(move |_, window, cx| {
-                                let _ = view.update(cx, |this, cx| {
-                                    this.start_script(Some(plans), window, cx);
-                                });
-                            }),
-                        )
-                    })
-            });
-        vec![menu.into_any_element()]
-    }
-
     /// Beside the tabs: which kind of plan it is.
     pub(in super::super) fn render_plan_kind(&self) -> Option<Div> {
         let shown = self.query().plan.shown()?;
@@ -535,13 +459,13 @@ impl DatabaseView {
                             .child(way(
                                 "database-plan-none-estimate",
                                 Plans::Estimated,
-                                "Estimated plan",
+                                "See the plan without running",
                                 "Works out the steps and their cost. It runs nothing.",
                             ))
                             .child(way(
                                 "database-plan-none-run",
                                 Plans::Actual,
-                                "Run with its plan",
+                                "Run and see the plan",
                                 "Runs the script for real and measures the rows and the time of each step.",
                             )),
                     ),

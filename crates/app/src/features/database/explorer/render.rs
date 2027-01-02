@@ -417,9 +417,18 @@ impl DatabaseView {
         let selected = self.explorer.selected.as_ref() == Some(&entry.key);
         let (icon, tint) = icon(entry.node.kind(), open);
         let real = entry.node.kind() == Kind::Database && has_real_data(&entry.node.name);
-        let (icon, tint, ink) = match real {
-            true => (IconName::TriangleAlert, ui::warning(), ui::warning()),
-            false => (icon, tint, ui::fg()),
+        let is_down = entry.node.is_down();
+        let (icon, tint, ink, look) = if real {
+            (
+                IconName::TriangleAlert,
+                ui::warning(),
+                ui::warning(),
+                "warned",
+            )
+        } else if is_down {
+            (icon, ui::faint(), ui::faint(), "dimmed")
+        } else {
+            (icon, tint, ui::fg(), "plain")
         };
         let (text, detail) = (preview(&entry.text()), preview(detail(&entry.node)));
         let tip = if detail.is_empty() {
@@ -469,6 +478,7 @@ impl DatabaseView {
             .child(Icon::new(icon).small().text_color(tint))
             .child(
                 div()
+                    .debug_selector(selector(look))
                     .min_w_0()
                     .truncate()
                     .text_color(ink)
@@ -477,8 +487,10 @@ impl DatabaseView {
             )
             .child(
                 div()
-                    .flex_1()
-                    .min_w_0()
+                    // A long name leaves a state its place, and no state takes
+                    // the name's.
+                    .when(is_down, |state| state.flex_none().max_w(relative(0.45)))
+                    .when(!is_down, |detail| detail.flex_1().min_w_0())
                     .truncate()
                     .text_xs()
                     .text_color(ui::muted())

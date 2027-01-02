@@ -3,8 +3,9 @@
 
 use gpui_kit::assets::IconName;
 use gpui_kit::base::input::InputEditorStyle;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::button::{Button, ButtonVariants as _, DropdownButton};
 use gpui_kit::component::input::{Editor, EditorState};
+use gpui_kit::component::menu::PopupMenuItem;
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, Selectable as _, Sizable as _, h_flex, v_flex,
@@ -12,6 +13,7 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use super::driver::Plans;
 use super::editing;
 use super::environment;
 use super::query::Query;
@@ -24,9 +26,6 @@ const TIGHT: f32 = 620.;
 /// Under these, the buttons of the toolbar and of the results are only icons.
 const TIGHT_TOOLBAR: f32 = 780.;
 const TIGHT_RESULTS: f32 = 1040.;
-
-/// Under this the two of the plan are one, with a menu.
-const TIGHT_PLANS: f32 = 980.;
 
 /// The kit draws the line numbers on a band of its own color. Placed after
 /// `editor`, this gives the band the surface's color before it is painted: a
@@ -134,17 +133,9 @@ impl DatabaseView {
         self.width - self.column_width() < TIGHT_TOOLBAR
     }
 
-    pub(super) fn is_plan_menu(&self) -> bool {
-        self.width - self.column_width() < TIGHT_PLANS
-    }
-
     /// What the toolbar's buttons leave to the database's name, in px at 100 %.
     pub(super) fn picker_width(&self) -> f32 {
-        let buttons = match (self.is_toolbar_tight(), self.is_plan_menu()) {
-            (true, _) => 464.,
-            (false, true) => 694.,
-            (false, false) => 894.,
-        };
+        let buttons = if self.is_toolbar_tight() { 456. } else { 640. };
         (self.width - self.column_width() - buttons).clamp(48., 200.)
     }
 
@@ -518,12 +509,87 @@ impl DatabaseView {
             )
     }
 
+    /// Run, and beside it the other ways to do it: with its plan, or only the
+    /// plan.
+    fn render_run(&self, connecting: bool, cx: &mut Context<Self>) -> Div {
+        let keys = ui::platform_shortcut("⌘↩", "Ctrl+Enter");
+        let ways = [
+            (
+                None,
+                "database-run-only",
+                "Run",
+                "As always, the selection or everything",
+                keys,
+            ),
+            (
+                Some(Plans::Actual),
+                "database-plan-run",
+                "Run and see the plan",
+                "It runs the script for real and measures each step",
+                ui::platform_shortcut("⇧⌘↩", "Ctrl+Shift+Enter"),
+            ),
+            (
+                Some(Plans::Estimated),
+                "database-plan-estimate",
+                "See the plan without running",
+                "It changes nothing in the database",
+                ui::platform_shortcut("⌘L", "Ctrl+L"),
+            ),
+        ];
+        let run = Button::new("database-run")
+            .debug_selector(|| "database-run".into())
+            .icon(Icon::new(IconName::Play))
+            .label(t("Run"))
+            .tooltip(
+                t("Run the selection, or everything ({shortcut} or F5)")
+                    .replace("{shortcut}", keys),
+            )
+            .loading(connecting)
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.run_script(&RunScript, window, cx);
+            }));
+        let view = cx.weak_entity();
+        let button = DropdownButton::new("database-run-ways")
+            .primary()
+            .small()
+            .disabled(!self.query().is_ready())
+            .menu_accessibility_label(t("Other ways to run"))
+            .button(run)
+            .dropdown_menu(move |menu, _, _| {
+                ways.into_iter()
+                    .fold(menu, |menu, (plans, id, label, what, keys)| {
+                        let view = view.clone();
+                        menu.item(
+                            PopupMenuItem::element(move |_, _| {
+                                h_flex()
+                                    .debug_selector(move || id.into())
+                                    .w_full()
+                                    .gap_4()
+                                    .child(v_flex().flex_1().child(t(label)).child(
+                                        div().text_xs().text_color(ui::muted()).child(t(what)),
+                                    ))
+                                    .child(ui::kbd(keys))
+                            })
+                            .on_click(move |_, window, cx| {
+                                let _ = view.update(cx, |this, cx| match plans {
+                                    None => this.run_script(&RunScript, window, cx),
+                                    plans => this.start_script(plans, window, cx),
+                                });
+                            }),
+                        )
+                    })
+            });
+        div()
+            .flex_none()
+            .debug_selector(|| "database-run-ways".into())
+            .child(button)
+    }
+
     fn render_toolbar(&self, cx: &mut Context<Self>) -> Div {
         let query = self.query();
         let running = query.run.is_some();
         let stopping = query.run.as_ref().is_some_and(|run| run.stopping);
         let connecting = query.link.as_ref().is_some_and(|link| !link.connected);
-        let keys = ui::platform_shortcut("⌘↩", "Ctrl+Enter");
         let shown = self.is_column_shown();
         h_flex()
             .flex_none()
@@ -531,23 +597,7 @@ impl DatabaseView {
             .py_2()
             .gap_1p5()
             .overflow_hidden()
-            .child(
-                Button::new("database-run")
-                    .debug_selector(|| "database-run".into())
-                    .primary()
-                    .small()
-                    .icon(Icon::new(IconName::Play))
-                    .label(t("Run"))
-                    .tooltip(
-                        t("Run the selection, or everything ({shortcut} or F5)")
-                            .replace("{shortcut}", keys),
-                    )
-                    .loading(connecting)
-                    .disabled(!query.is_ready())
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.run_script(&RunScript, window, cx);
-                    })),
-            )
+            .child(self.render_run(connecting, cx))
             .child(
                 Button::new("database-stop")
                     .outline()
@@ -562,7 +612,6 @@ impl DatabaseView {
                     .on_click(cx.listener(|this, _, _, cx| this.stop_script(cx))),
             )
             .child(self.render_database_picker(cx))
-            .children(self.render_plan_buttons(cx))
             .child(self.render_tools(cx))
             .child(div().flex_1())
             .child(
