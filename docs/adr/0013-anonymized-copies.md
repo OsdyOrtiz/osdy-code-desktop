@@ -355,8 +355,8 @@ Reviewable with thousands of columns:
 - Foreign keys aren't decided apart. Columns tied by them make a group (also in chains, cycles, composite keys and to themselves), with one rule, shown on the referenced one. In a group, a rule one member can't take isn't offered, and what is unique in one is in all. If the referenced one has a proposal and the others don't propose another, it is the group's; otherwise any doubt is the group's.
 - A choice is offered to the others with the same name and kind, as drawn.
 - The check of a column is its decision: checked, it changes; unchecked, it stays. A table's and the header's are of all of theirs that the list shows, with the filter on too. Checking an undecided one gives it its suggested way, and one without signs a number with its format, a date shifted, or nothing at all.
-- "Quedan igual" shows texts first, then whole numbers of 7 to 14 digits, then the rest: what could be wrong is on top.
-- **A column that looks personal, or that the app couldn't decide, and stays as it is** is allowed and never silent: it is told with how many as soon as it is unchecked, and the review lists each one (`Trouble::Personal`, `Script::personal`), to be marked as read as any finding. What was proposed to stay isn't asked again: it has its own list, and going on to the review confirms it.
+- "Quedan igual" shows texts first, then whole numbers of 7 to 14 digits, then the rest: what could be wrong is on top, of the tables and inside each. A table is drawn once, with all of its own under its check.
+- **A column that looks personal, or that the app couldn't decide, and stays as it is** is allowed and never silent: it is told with how many as soon as it is unchecked, in every filter, and the review lists each one (`Trouble::Personal`, `Script::personal`), to be marked as read as any finding. What was proposed to stay isn't asked again: it has its own list, and going on to the review confirms it.
 - **Nothing starts** with an undecided column, or with one of those without its mark. `core` refuses to write the script; it isn't only a disabled button.
 
 ---
@@ -454,13 +454,15 @@ The app reads back `database_id` and `create_date` and saves them. Renaming a da
 
 If it can't be written, nothing goes on.
 
-**What was decided, saved** (`saved::Saved`), when the person asks for it: one file per server and database in another folder of the app's. For a backup, the database is the one inside it. The file's name is a digest of the server's own name and the database's, and neither is inside. It has the day, and for each column its schema, table, name, type and way. No sample and no value. A fixed text goes in only when it is saved from the review, or afterwards without another decision: then it was looked for among the real values, and isn't one nor has one inside. Otherwise its column comes back undecided.
+**What was decided, saved** (`saved::Saved`), when the person asks for it: one file per server and database in another folder of the app's. For a backup, the database is the one inside it. The file's name is a digest of the server's own name and the database's, and neither is inside. It has its version, the day, and for each column its schema, table, name, type and way. **No value is ever in it.** Nor is a fixed text: the run only compares it with the values of the columns that change, so it could still be one of a column that stays. Its column comes back undecided, and says why.
 
 It comes back by itself when the columns of that database are read, saying from when, and is only what the page starts with:
 
-- A column it doesn't know, or that has another type or can't take its way any more, comes as it is proposed today, or undecided, and is told apart. The ones that are gone are counted.
+- A column it doesn't know, or that has another type or can't take its way any more, comes as it is proposed today, or undecided, and is told apart. The type is compared whole, with its length, precision and scale. So is told one that had a way of its own and goes with another by a foreign key now. The ones that are gone are counted.
+- What nobody had decided, and a fixed text, come back undecided whatever is proposed today, however many times it is saved.
 - It skips no check: the lists, the searches and the review are made again, and no mark of the review is saved, so the personal columns it leaves as they are have to be marked again.
-- One that can't be read is told and not used. It blocks nothing, and another can be saved over it.
+- One that can't be read is told and not used: with another version, without a date, or over 4 MB, which isn't even read. It blocks nothing, and another can be saved over it.
+- "Usar la guardada" reads it again: another window may have changed it, or forgotten it.
 - Forgetting it takes the file out, and leaves what is decided in the page.
 
 **Proof before every write, change of options and `DROP`**, in the temporary and in the new one. In the same batch, by the server (here, a `DROP`; what has to be alone in its batch goes in an `EXEC`):

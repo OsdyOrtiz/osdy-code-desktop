@@ -5,6 +5,7 @@
 //! columns.
 
 use std::collections::BTreeSet;
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 
@@ -19,6 +20,8 @@ use crate::features::database::library::save_private;
 const FOLDER: &str = "database-anonymize";
 /// The one of what was decided.
 const COLUMNS: &str = "database-anonymize-columns";
+/// Over these bytes it isn't one of ours: it isn't read, nor written.
+const LARGEST: u64 = 4 << 20;
 
 /// The runs that a page of this app has in its hands.
 static HELD: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
@@ -79,15 +82,21 @@ fn columns_path(data: &Path, (server, database): (&str, &str)) -> PathBuf {
 
 /// `None` when there is none; an error when it can't be read.
 pub(super) fn columns(data: &Path, of: (&str, &str)) -> Result<Option<Saved>> {
-    match std::fs::read(columns_path(data, of)) {
-        Ok(json) => Ok(Some(serde_json::from_slice(&json)?)),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error.into()),
-    }
+    let file = match std::fs::File::open(columns_path(data, of)) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    let mut json = Vec::new();
+    file.take(LARGEST + 1).read_to_end(&mut json)?;
+    ensure!(json.len() as u64 <= LARGEST, "too large");
+    Ok(Some(serde_json::from_slice(&json)?))
 }
 
 pub(super) fn save_columns(data: &Path, of: (&str, &str), saved: &Saved) -> Result<()> {
-    save_private(&columns_path(data, of), &serde_json::to_vec(saved)?)
+    let json = serde_json::to_vec(saved)?;
+    ensure!(json.len() as u64 <= LARGEST, "too large");
+    save_private(&columns_path(data, of), &json)
 }
 
 pub(super) fn forget_columns(data: &Path, of: (&str, &str)) -> Result<()> {

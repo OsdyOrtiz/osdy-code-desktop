@@ -56,7 +56,7 @@ pub(super) struct Reviewed {
 }
 
 /// Whether deciding its columns again is what solves it.
-pub(super) fn is_leak(trouble: Trouble) -> bool {
+fn is_leak(trouble: Trouble) -> bool {
     matches!(
         trouble,
         Trouble::Personal

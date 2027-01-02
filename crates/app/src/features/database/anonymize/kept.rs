@@ -15,7 +15,7 @@ use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::*;
 
-use super::choices::{Choices, Tab};
+use super::choices::{Choices, Tab, leader};
 use super::columns::Columns;
 use super::parts::{button, heading, line, noted};
 use super::work::Engine;
@@ -36,7 +36,7 @@ pub(super) struct Kept {
     pub(super) file: File,
     /// How it was to the columns of today, while it is what the page began with.
     pub(super) fit: Option<Fit>,
-    /// How many fixed texts the last save left out.
+    /// How many fixed texts aren't in it, as none ever is.
     without: usize,
     /// Why the last thing done to the file didn't work.
     failed: Option<&'static str>,
@@ -81,7 +81,7 @@ impl Kept {
         if let Some(fit) = &self.fit {
             more(fit.new.len(), "{count} new column", "{count} new columns");
             more(
-                fit.changed.len(),
+                fit.changed.len() + fit.tied.len(),
                 "{count} that changed",
                 "{count} that have changed",
             );
@@ -89,14 +89,10 @@ impl Kept {
         }
         more(
             self.without,
-            "without a fixed text, which is saved from the review, once checked",
-            "without {count} fixed texts, which are saved from the review, once checked",
+            "without its fixed text, which has to be written again",
+            "without its {count} fixed texts, which have to be written again",
         );
-        let (icon, tone) = match self.without {
-            0 => (IconName::Save, ui::muted()),
-            _ => (IconName::TriangleAlert, ui::warning()),
-        };
-        Some((icon, tone, parts.join(" · ")))
+        Some((IconName::Save, ui::muted(), parts.join(" · ")))
     }
 
     pub(super) fn render(&self) -> Option<Div> {
@@ -118,11 +114,20 @@ impl Columns {
         let mut fit = saved.fit(run.tables(), &run.types(), run.findings());
         self.choices.take(run, &fit);
         // Nothing is asked of the others until they are brought in.
-        for ids in [&mut fit.new, &mut fit.changed] {
-            ids.retain(|id| self.choices.asked.contains(id));
+        for ids in [&mut fit.new, &mut fit.changed, &mut fit.tied] {
+            ids.retain(|id| self.choices.asked.contains(&leader(run, *id)));
         }
-        (self.kept.fit, self.kept.without, self.kept.failed) = (Some(fit), 0, None);
+        self.kept.without = self.choices.fixed_texts(run);
+        (self.kept.fit, self.kept.failed) = (Some(fit), None);
         self.show(run, Tab::All);
+    }
+
+    /// The file isn't the one the page knew.
+    fn keep(&mut self, run: &Run, kept: Kept) {
+        self.kept = kept;
+        if self.tab == Tab::New {
+            self.show(run, Tab::All);
+        }
     }
 
     fn use_proposals(&mut self, run: &Run) {
@@ -152,6 +157,18 @@ impl Anonymizer {
         }
     }
 
+    /// Uses the one on the disk now: another window may have changed it.
+    pub(super) fn use_kept(&mut self, cx: &mut Context<Self>) {
+        let mut kept = Kept::new(self.read_kept());
+        if matches!(kept.file, File::Missing) {
+            kept.failed = Some("The saved configuration isn't there any more.");
+        }
+        self.with_columns(cx, |columns, run| {
+            columns.keep(run, kept);
+            columns.use_saved(run);
+        });
+    }
+
     /// What is decided now, over what there was.
     pub(super) fn save_columns(&mut self, cx: &mut Context<Self>) {
         let about = self.about();
@@ -160,7 +177,7 @@ impl Anonymizer {
             return;
         };
         let mut saved = columns.choices.to_save(run);
-        let without = columns.choices.unchecked_texts(run);
+        let without = columns.choices.fixed_texts(run);
         cx.spawn(async move |this, cx| {
             let written = cx.background_spawn(async move {
                 let (data, (server, database)) = about?;
@@ -176,13 +193,14 @@ impl Anonymizer {
                             Some("The configuration couldn't be saved on this computer.");
                         return;
                     };
-                    columns.kept = Kept {
-                        without,
-                        ..Kept::new(File::There(saved))
-                    };
-                    if columns.tab == Tab::New {
-                        columns.show(run, Tab::All);
-                    }
+                    let file = File::There(saved);
+                    columns.keep(
+                        run,
+                        Kept {
+                            without,
+                            ..Kept::new(file)
+                        },
+                    );
                 });
             });
         })
@@ -205,10 +223,7 @@ impl Anonymizer {
                             Some("The saved configuration couldn't be taken out of this computer.");
                         return;
                     }
-                    columns.kept = Kept::new(File::Missing);
-                    if columns.tab == Tab::New {
-                        columns.show(run, Tab::All);
-                    }
+                    columns.keep(run, Kept::new(File::Missing));
                 });
             });
         })
@@ -238,13 +253,10 @@ impl Anonymizer {
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         type Does = fn(&mut Anonymizer, &mut Context<Anonymizer>);
-        let there = matches!(columns.kept.file, File::There(_));
         let missing = matches!(columns.kept.file, File::Missing);
         let all: [(&'static str, bool, Does); 4] = [
             (Self::save_label(&columns.kept), true, Self::save_columns),
-            (t("Use the saved one"), there, |this, cx| {
-                this.with_columns(cx, Columns::use_saved);
-            }),
+            (t("Use the saved one"), !missing, Self::use_kept),
             (t("Use what the app proposes"), true, |this, cx| {
                 this.with_columns(cx, Columns::use_proposals);
             }),
@@ -269,7 +281,7 @@ impl Anonymizer {
             })
     }
 
-    /// In the review, where all of it is decided and its texts are checked.
+    /// In the review, where all of it is decided.
     pub(super) fn render_keep(&self, cx: &mut Context<Self>) -> Option<Div> {
         let kept = &self.columns.as_ref()?.kept;
         let save = button("database-anonymize-keep", "")
@@ -278,7 +290,7 @@ impl Anonymizer {
             .xsmall()
             .on_click(cx.listener(|this, _, _, cx| this.save_columns(cx)));
         let about = t(
-            "For the next time with this database: names, types and what is done with each column. No value is saved.",
+            "For the next time with this database: names, types and what is done with each column. No value is saved, nor a fixed text.",
         );
         Some(
             v_flex()

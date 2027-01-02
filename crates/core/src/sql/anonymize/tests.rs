@@ -1286,7 +1286,7 @@ mod saved {
     use crate::sql::anonymize::saved::{Fit, Saved};
     use crate::sql::anonymize::script::Decision;
 
-    const WHOLE: &str = r#"{"day":"2027-01-01","tables":[{"schema":"dbo","name":"Clientes","columns":[{"name":"Id","type":"int","way":"keep"},{"name":"Nombre","type":"nvarchar(120)","way":"name"},{"name":"Notas","type":"nvarchar(400)","way":"fixed","text":"Reservado"},{"name":"Ciudad","type":"nvarchar(60)","way":"fixed"},{"name":"Codigo","type":"nvarchar(60)"}]},{"schema":"dbo","name":"Facturas","columns":[{"name":"ClienteId","type":"int","way":"keep"}]}]}"#;
+    const WHOLE: &str = r#"{"version":1,"day":"2027-01-01","tables":[{"schema":"dbo","name":"Clientes","columns":[{"name":"Id","type":"int","way":"keep"},{"name":"Nombre","type":"nvarchar(120)","way":"name"},{"name":"Notas","type":"nvarchar(400)","way":"fixed"},{"name":"Ciudad","type":"nvarchar(60)","way":"fixed"},{"name":"Codigo","type":"nvarchar(60)"}]},{"schema":"dbo","name":"Facturas","columns":[{"name":"ClienteId","type":"int","way":"keep"}]}]}"#;
 
     fn tables() -> Vec<Table> {
         let clients = vec![
@@ -1333,7 +1333,6 @@ mod saved {
             &types(),
             &findings(tables),
             |id| decided[id.column],
-            |id| id == at(2),
         );
         serde_json::to_string(&saved).unwrap()
     }
@@ -1345,9 +1344,10 @@ mod saved {
     }
 
     #[test]
-    fn it_has_names_types_and_ways_and_only_the_texts_that_passed() {
+    fn it_has_names_types_and_ways_and_never_a_text() {
         let written = write(&tables());
-        // To the letter: no value, and the text of `Ciudad` isn't there.
+        assert!(!written.contains("Reservado"), "{written}");
+        // To the letter.
         assert_eq!(written, WHOLE);
         for value in PEOPLE.iter().chain(&["Tela"]) {
             assert!(!written.contains(value), "{value}");
@@ -1361,15 +1361,41 @@ mod saved {
             ways: vec![
                 (at(0), rule(Rule::Keep)),
                 (at(1), rule(Rule::Name)),
-                (at(2), Some(Decision::Fixed("Reservado".into()))),
-                // Its text has to be written again.
-                (at(3), None),
+                // Their texts have to be written again.
+                (at(2), Some(Decision::Fixed(String::new()))),
+                (at(3), Some(Decision::Fixed(String::new()))),
+                // Nobody had decided it, whatever is proposed today.
+                (at(4), None),
             ],
             ..Fit::default()
         };
         assert_eq!(fit(&tables, &types()), same);
-        // Nobody sees a fixed text in a log.
-        assert!(!format!("{same:?}").contains("Reservado"));
+    }
+
+    #[test]
+    fn one_without_a_decision_has_none_though_its_type_changed() {
+        let (tables, mut types) = (tables(), types());
+        types[0][3] = "nvarchar(80)".into();
+        types[0][4] = "nvarchar(80)".into();
+        let found = fit(&tables, &types);
+        assert_eq!(found.changed, [at(3), at(4)]);
+        let undecided = [(at(3), Some(Decision::Fixed(String::new()))), (at(4), None)];
+        assert_eq!(found.ways[3..], undecided);
+    }
+
+    #[test]
+    fn a_way_that_a_foreign_key_takes_away_is_told() {
+        let (tables, types) = (tables(), types());
+        let id = |table| ColumnId { table, column: 0 };
+        let keys = [
+            ForeignKey(vec![(id(1), id(0))]),
+            ForeignKey(vec![(at(1), at(3))]),
+        ];
+        let saved: Saved = serde_json::from_str(WHOLE).unwrap();
+        let found = saved.fit(&tables, &types, &classify(&tables, &keys, YEAR));
+        // `ClienteId` already went with `Id`.
+        assert_eq!(found.tied, [at(1)]);
+        assert!(!found.ways.iter().any(|(id, _)| *id == at(1)));
     }
 
     #[test]
@@ -1389,7 +1415,9 @@ mod saved {
         });
         types[0].push("int".into());
         let found = fit(&tables, &types);
-        assert_eq!(found.ways, [(at(0), Some(Decision::Rule(Rule::Keep)))]);
+        let undecided = [(at(2), None), (at(3), None)];
+        assert_eq!(found.ways[0], (at(0), Some(Decision::Rule(Rule::Keep))));
+        assert_eq!(found.ways[1..], undecided);
         assert_eq!(found.changed, [at(1), at(2)]);
         assert_eq!((found.new, found.gone), (vec![at(5)], 1));
     }
@@ -1404,7 +1432,19 @@ mod saved {
 
     #[test]
     fn what_cannot_be_read_is_an_error() {
-        for bad in ["", "{}", "[]", &WHOLE.replace("\"keep\"", "\"otra\"")] {
+        let with = |from, to| WHOLE.replace(from, to);
+        let bad = [
+            String::new(),
+            "{}".into(),
+            "[]".into(),
+            with("\"keep\"", "\"otra\""),
+            with("\"version\":1", "\"version\":2"),
+            with("\"version\":1,", ""),
+            with("2027-01-01", "ayer"),
+            with("2027-01-01", "2027-02-30"),
+            with("2027-01-01", "2027-01-01T10:20"),
+        ];
+        for bad in &bad {
             assert!(serde_json::from_str::<Saved>(bad).is_err(), "{bad}");
         }
     }

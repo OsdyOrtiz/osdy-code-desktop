@@ -412,9 +412,6 @@ impl Anonymizer {
             Wait::Review(review) => {
                 self.place = Place::Review;
                 if let Some(run) = self.engine.as_ref().and_then(Engine::run) {
-                    if let Some(columns) = &mut self.columns {
-                        columns.choices.looked_for(run, &review.found);
-                    }
                     self.review = Some(Reviewed::new(run, review));
                 }
                 false

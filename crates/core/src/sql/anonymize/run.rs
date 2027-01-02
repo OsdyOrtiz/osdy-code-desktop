@@ -312,6 +312,7 @@ pub struct Run {
     structure: Structure,
     included: BTreeSet<String>,
     tables: Vec<Table>,
+    types: Vec<Vec<String>>,
     findings: Vec<Vec<Finding>>,
     decisions: Vec<Vec<Option<Decision>>>,
     prepared: Vec<ResultSet>,
@@ -384,6 +385,7 @@ impl Run {
             structure: Structure::default(),
             included: BTreeSet::new(),
             tables: Vec::new(),
+            types: Vec::new(),
             findings: Vec::new(),
             decisions: Vec::new(),
             prepared: Vec::new(),
@@ -538,20 +540,10 @@ impl Run {
             .collect()
     }
 
-    /// The type of each column of [`tables`](Self::tables), as SQL writes it.
+    /// The type of each column of [`tables`](Self::tables), as SQL writes it;
+    /// one with a name of its own, with what it is.
     pub fn types(&self) -> Vec<Vec<String>> {
-        let types = self.tables.iter().zip(&self.whole.tables);
-        types
-            .map(|(table, made)| {
-                let kind = |column: &super::Column| {
-                    let is = |own: &&structure::Column| own.name == column.name;
-                    let own = made.columns.iter().find(is)?;
-                    Some(type_name(&own.kind, own.max_length, column.data))
-                };
-                let kinds = table.columns.iter().map(kind);
-                kinds.map(Option::unwrap_or_default).collect()
-            })
-            .collect()
+        self.types.clone()
     }
 
     /// What isn't copied as it is, with what is included until now.
@@ -1106,7 +1098,7 @@ impl Run {
                 self.read_part(again)?;
             }
             Stage::Describe => {
-                self.tables = read::tables(&self.whole, first?);
+                (self.tables, self.types) = read::tables(&self.whole, first?);
                 let all = (0..self.tables.len()).collect();
                 let samples = self.samples(all, true);
                 self.go(Stage::Sample, samples);
@@ -1648,17 +1640,6 @@ impl Run {
             (None, Some(leader)) => (decision(leader).unwrap_or(Rule::Keep), By::Key),
             (None, None) => (Rule::Keep, By::Server),
         }
-    }
-}
-
-fn type_name(kind: &str, max_length: i32, data: super::DataType) -> String {
-    use super::DataType::{Binary, Decimal, Text};
-    match data {
-        _ if max_length == -1 && matches!(data, Text(_) | Binary) => format!("{kind}(max)"),
-        Text(Some(length)) => format!("{kind}({length})"),
-        Binary if kind != "image" => format!("{kind}({max_length})"),
-        Decimal { precision, scale } => format!("{kind}({precision},{scale})"),
-        _ => kind.into(),
     }
 }
 

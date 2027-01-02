@@ -4,7 +4,7 @@
 use super::super::{Column, ColumnId, DataType, ForeignKey, Sample, Table};
 use crate::sql::dump::structure::Structure;
 use crate::sql::results::ResultSet;
-use crate::sql::table_script::{cell, flag};
+use crate::sql::table_script::{cell, data_type, flag};
 use crate::sql::{ident, qualified};
 
 /// The rows of each sample, and of all of them together: with thousands of
@@ -36,9 +36,10 @@ ORDER BY t.object_id, c.column_id;"
     )
 }
 
-/// The tables of `structure`, without samples.
-pub(super) fn tables(structure: &Structure, rows: &ResultSet) -> Vec<Table> {
-    let mut tables = Vec::new();
+/// The tables of `structure`, without samples, and the type of each column as
+/// it is declared.
+pub(super) fn tables(structure: &Structure, rows: &ResultSet) -> (Vec<Table>, Vec<Vec<String>>) {
+    let (mut tables, mut types) = (Vec::new(), Vec::new());
     for made in &structure.tables {
         let own = rows
             .rows
@@ -47,22 +48,29 @@ pub(super) fn tables(structure: &Structure, rows: &ResultSet) -> Vec<Table> {
         let own: Vec<_> = own.collect();
         let columns = own.iter().filter_map(|row| {
             let number = |at| cell(row, at)?.parse().ok();
-            Some(Column {
-                name: cell(row, 2)?.into(),
-                data: DataType::new(
-                    cell(row, 3).unwrap_or_default(),
-                    number(4)?,
-                    number(5)?.try_into().ok()?,
-                    number(6)?.try_into().ok()?,
-                ),
+            let name = cell(row, 2)?;
+            let data = DataType::new(
+                cell(row, 3).unwrap_or_default(),
+                number(4)?,
+                number(5)?.try_into().ok()?,
+                number(6)?.try_into().ok()?,
+            );
+            let mut made = made.columns.iter();
+            let made = made.find(|column| column.name == name);
+            let whole = whole_type(row, made.map_or("", |column| &column.kind));
+            let column = Column {
+                name: name.into(),
+                data,
                 nullable: flag(row, 7),
                 computed: flag(row, 8),
                 encrypted: flag(row, 9),
                 empty: false,
                 sample: Sample::default(),
-            })
+            };
+            Some((column, whole))
         });
-        let columns: Vec<_> = columns.collect();
+        let (columns, own_types): (Vec<_>, Vec<_>) = columns.unzip();
+        types.push(own_types);
         let place = |name: &String| columns.iter().position(|column| column.name == *name);
         let unique = made.unique.iter();
         let unique = unique.filter_map(|unique| unique.columns.iter().map(place).collect());
@@ -77,7 +85,18 @@ pub(super) fn tables(structure: &Structure, rows: &ResultSet) -> Vec<Table> {
             columns,
         });
     }
-    tables
+    (tables, types)
+}
+
+/// `kind`: its name where it is declared, which can be an alias.
+fn whole_type(row: &[Option<String>], kind: &str) -> String {
+    let cells = [None, row[3].clone(), None];
+    let cells = cells.into_iter().chain(row[4..7].iter().cloned());
+    match data_type(&cells.collect::<Vec<_>>(), 0) {
+        Some(whole) if cell(row, 3) != Some(kind) => format!("{kind} ({whole})"),
+        Some(whole) => whole,
+        None => kind.into(),
+    }
 }
 
 pub(super) fn keys(structure: &Structure, tables: &[Table]) -> Vec<ForeignKey> {

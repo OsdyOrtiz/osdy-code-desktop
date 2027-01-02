@@ -2476,9 +2476,6 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
             "Parece personal, o la app no puede saberlo, y queda con sus datos reales."
         }
         "Changed type" => "Cambió de tipo",
-        "For the next time with this database: names, types and what is done with each column. No value is saved." => {
-            "Para la próxima vez con esta base: nombres, tipos y qué se hace con cada columna. No se guarda ningún valor."
-        }
         "Forget the saved one" => "Olvidar la guardada",
         "It begins with the configuration saved on {date}" => {
             "Empieza con la configuración guardada el {date}"
@@ -2518,12 +2515,6 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
             "Lo propuesto sale de su nombre y de una muestra de sus filas. Desmarca las que tengan que quedar igual."
         }
         "You have decided all of them." => "Ya las decidiste todas.",
-        "without a fixed text, which is saved from the review, once checked" => {
-            "sin un texto fijo, que se guarda desde Revisar, ya comprobado"
-        }
-        "without {count} fixed texts, which are saved from the review, once checked" => {
-            "sin {count} textos fijos, que se guardan desde Revisar, ya comprobados"
-        }
         "{count} column that looks personal, or that the app can't tell, stays with its real data." => {
             "{count} columna que parece personal, o que la app no puede saber, queda con sus datos reales."
         }
@@ -2542,6 +2533,21 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
         "{count} that is gone" => "{count} que ya no está",
         "{count} that changed" => "{count} que cambió",
         "{count} that have changed" => "{count} que cambiaron",
+        "without its fixed text, which has to be written again" => {
+            "sin su texto fijo, que hay que volver a escribir"
+        }
+        "without its {count} fixed texts, which have to be written again" => {
+            "sin sus {count} textos fijos, que hay que volver a escribir"
+        }
+        "For the next time with this database: names, types and what is done with each column. No value is saved, nor a fixed text." => {
+            "Para la próxima vez con esta base: nombres, tipos y qué se hace con cada columna. No se guarda ningún valor, ni los textos fijos."
+        }
+        "Its fixed text isn't saved: write it again." => {
+            "Su texto fijo no se guarda: escríbelo otra vez."
+        }
+        "Write its text" => "Falta su texto",
+        "It goes with another now" => "Ahora sigue a otra",
+        "The saved configuration isn't there any more." => "La configuración guardada ya no está.",
         _ => return None,
     })
 }

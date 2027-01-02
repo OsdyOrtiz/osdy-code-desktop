@@ -8,7 +8,6 @@ use gentle_core::sql::anonymize::saved::{Fit, Saved};
 use gentle_core::sql::anonymize::script::{Decision, Problem, Trouble};
 use gentle_core::sql::anonymize::{ColumnId, DataType, Finding, Group, Kind, Reason, Rule, alike};
 
-use super::review::is_leak;
 use crate::shared::i18n::t;
 
 const KEEP: Decision = Decision::Rule(Rule::Keep);
@@ -42,9 +41,6 @@ pub(super) struct Choices {
     pub(super) followers: BTreeMap<ColumnId, Vec<ColumnId>>,
     /// What was found in the ones that are asked again.
     pub(super) troubles: BTreeMap<ColumnId, Vec<(Trouble, u64)>>,
-    /// The fixed texts that were looked for among the real values, with all
-    /// that is decided now.
-    passed: BTreeSet<ColumnId>,
 }
 
 /// What the server writes by itself.
@@ -128,7 +124,6 @@ impl Choices {
             asked: Vec::new(),
             followers: BTreeMap::new(),
             troubles: BTreeMap::new(),
-            passed: BTreeSet::new(),
         };
         choices.ask(run);
         choices
@@ -155,7 +150,6 @@ impl Choices {
             }
         }
         (self.asked, self.followers) = (asked.into_iter().collect(), followers);
-        self.passed.clear();
     }
 
     /// `None` also for one that says too little: a fixed text without it.
@@ -242,8 +236,6 @@ impl Choices {
 
     /// The ones of `columns` that can take it do.
     pub(super) fn decide(&mut self, run: &Run, columns: &[ColumnId], decision: &Decision) {
-        // Other values are looked for with other decisions.
-        self.passed.clear();
         for id in columns {
             let found = finding(run, *id);
             let rule = match decision {
@@ -293,7 +285,6 @@ impl Choices {
 
     /// Nobody decided the columns of these any more.
     pub(super) fn ask_again(&mut self, run: &Run, found: &[(Problem, u64)]) {
-        self.passed.clear();
         for (problem, times) in found {
             for id in &problem.columns {
                 let id = leader(run, *id);
@@ -306,27 +297,10 @@ impl Choices {
         }
     }
 
-    /// The run looked for the fixed texts, and this is all that it found.
-    pub(super) fn looked_for(&mut self, run: &Run, found: &[(Problem, u64)]) {
-        let has_value = |id: &ColumnId| {
-            let mut found = found.iter();
-            found.any(|(one, _)| is_leak(one.trouble) && one.columns.contains(id))
-        };
-        let asked = self.asked.iter().copied();
-        let passed = asked.filter(|id| self.has_text(run, *id) && !has_value(id));
-        self.passed = passed.collect();
-    }
-
-    fn has_text(&self, run: &Run, id: ColumnId) -> bool {
-        matches!(self.of(run, id), Some(Decision::Fixed(_)))
-    }
-
-    /// The fixed texts that aren't saved yet.
-    pub(super) fn unchecked_texts(&self, run: &Run) -> usize {
-        let asked = self.asked.iter();
-        asked
-            .filter(|id| self.has_text(run, **id) && !self.passed.contains(id))
-            .count()
+    /// How many have a fixed text, written or not: it isn't saved.
+    pub(super) fn fixed_texts(&self, run: &Run) -> usize {
+        let fixed = |id: &&ColumnId| matches!(self.shown(run, **id), Some(Decision::Fixed(_)));
+        self.asked.iter().filter(fixed).count()
     }
 
     /// To be written on this computer, without its day.
@@ -336,8 +310,7 @@ impl Choices {
             run.tables(),
             &run.types(),
             run.findings(),
-            |id| self.of(run, id),
-            |id| self.passed.contains(&id),
+            |id| self.shown(run, id),
         )
     }
 

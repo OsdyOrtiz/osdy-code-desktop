@@ -1612,6 +1612,41 @@ fn only_what_is_copied_has_to_be_decided() {
 }
 
 #[test]
+fn a_type_has_its_length_precision_and_scale() {
+    let types = |kind: &'static str, [length, precision, scale]: [&str; 3]| {
+        let (mut run, mut server) = (start(false), Server::new());
+        let row = [
+            "dbo", "clientes", "Ciudad", kind, length, precision, scale, "1", "0", "0", "40",
+        ];
+        server.says.insert("The columns", Ok(rows(&[&row])));
+        let describes =
+            |step: &Step| matches!(step, Step::Run(batch) if batch.purpose == "The columns");
+        drive(&mut run, &mut server, Vec::new(), Says::Clean, describes);
+        run.whole.tables[0].columns[2].kind = kind.into();
+        drive(
+            &mut run,
+            &mut server,
+            Vec::new(),
+            Says::Clean,
+            |step| !matches!(step, Step::Run(batch) if batch.purpose == "The columns"),
+        );
+        run.types()[0][0].clone()
+    };
+    for (kind, size, whole) in [
+        ("datetime2", ["8", "27", "7"], "datetime2(7)"),
+        ("datetime2", ["6", "19", "0"], "datetime2(0)"),
+        ("time", ["3", "8", "0"], "time(0)"),
+        ("datetimeoffset", ["10", "34", "7"], "datetimeoffset(7)"),
+        ("decimal", ["9", "18", "2"], "decimal(18,2)"),
+        ("nvarchar", ["-1", "0", "0"], "nvarchar(max)"),
+        ("varbinary", ["16", "0", "0"], "varbinary(16)"),
+        ("date", ["3", "10", "0"], "date"),
+    ] {
+        assert_eq!(types(kind, size), whole);
+    }
+}
+
+#[test]
 fn a_folder_lists_its_backups() {
     let sql = backup_files_query(r"D:\Copias de O'Hara");
     assert!(sql.contains("N'%.bak'") && !sql.contains(".mdf"));
