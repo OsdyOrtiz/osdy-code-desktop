@@ -608,6 +608,35 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
         // Detaching a database.
         "Detach…" => "Separar…",
         "Detach “{name}”" => "Separar “{name}”",
+        "Delete “{name}” and its files" => "Eliminar “{name}” y sus archivos",
+        "Delete it, with its files on the server's disk" => {
+            "Eliminarla, con sus archivos del disco del servidor"
+        }
+        "The database disappears from the server, and its files from the server's disk." => {
+            "La base de datos desaparece del servidor, y sus archivos, del disco del servidor."
+        }
+        "There is no undo: without a backup, what it has is lost." => {
+            "No se puede deshacer: sin una copia de seguridad, lo que tiene se pierde."
+        }
+        "Type “{name}” to confirm that it is deleted." => {
+            "Escribe “{name}” para confirmar que se elimina."
+        }
+        "To delete its files too, bring it online first: offline, the server would take it out and leave them on the disk." => {
+            "Para eliminar también sus archivos, ponla antes en línea: fuera de línea, el servidor la quitaría y los dejaría en el disco."
+        }
+        "This login can't see where its files are. The server deletes them all the same." => {
+            "Este inicio de sesión no puede ver dónde están sus archivos. El servidor los elimina igual."
+        }
+        "Its files, which the server deletes from its disk:" => {
+            "Sus archivos, que el servidor elimina de su disco:"
+        }
+        "The files it had, which the server deleted:" => {
+            "Los archivos que tenía, que el servidor eliminó:"
+        }
+        "While someone is using it the script fails and changes nothing." => {
+            "Mientras alguien la use, el script falla y no cambia nada."
+        }
+        "Bring the database online first." => "Pon antes la base de datos en línea.",
         "The database disappears from the server. Its files aren't deleted: to use it again, it has to be attached with them." => {
             "La base de datos desaparece del servidor. Sus archivos no se borran: para volver a usarla hay que adjuntarla con ellos."
         }

@@ -2568,6 +2568,7 @@ IF EXISTS (SELECT 1 FROM sys.databases WHERE name = {text} AND user_access_desc 
                 database: name.clone(),
                 offline,
                 close_connections,
+                delete: false,
             };
             // Refuses a system database, before anything is sent.
             detach.script().unwrap()
@@ -2621,6 +2622,92 @@ IF EXISTS (SELECT 1 FROM sys.databases WHERE name = {text} AND user_access_desc 
             assert_eq!(state(&driver, &name)[0], "OFFLINE");
             detached("offline", &offline);
         });
+    }
+
+    /// It makes a database of its own, `osdy_e_delete`, and deletes it with its
+    /// files: `… cargo test -p gentle-shell-gpui real_delete -- --ignored`.
+    #[test]
+    #[ignore = "needs a SQL Server to make a database in"]
+    fn real_delete() {
+        const NAME: &str = "osdy_e_delete";
+        let delete = |close_connections| {
+            let delete = Detach {
+                database: NAME.into(),
+                offline: false,
+                close_connections,
+                delete: true,
+            };
+            delete.script().unwrap()
+        };
+        let (driver, events, _) = real("master");
+        let run = |script: &str| {
+            driver.run(split(script), OnError::Stop);
+            let (seen, finished) = until_finished(&events);
+            let told = errors(&seen).into_iter();
+            let told = told.map(|(number, text)| (number, text.to_owned()));
+            (finished.failed, told.collect::<Vec<_>>())
+        };
+        // Fails if there is one already, which isn't this test's.
+        let made = run(&format!("CREATE DATABASE {NAME};"));
+        assert!(!made.0, "{made:?}");
+        let files = ask(
+            &driver,
+            format!(
+                "SELECT physical_name FROM sys.master_files WHERE database_id = DB_ID(N'{NAME}');"
+            ),
+        );
+        assert_eq!(files.len(), 2);
+        let on_disk = || {
+            let there = files.iter().map(|file| {
+                let path = literal(&file[0]);
+                let sql = format!(
+                    "DECLARE @there int; EXEC master.dbo.xp_fileexist {path}, @there OUTPUT; SELECT @there;"
+                );
+                ask(&driver, sql)[0][0] == "1"
+            });
+            there.collect::<Vec<_>>()
+        };
+        let checked = catch_unwind(AssertUnwindSafe(|| {
+            assert_eq!(on_disk(), [true, true]);
+
+            let in_use = real(NAME);
+            let (failed, told) = run(&delete(false));
+            assert!(
+                failed && told.iter().any(|(number, _)| *number == 3702),
+                "{told:?}"
+            );
+            assert_eq!(state(&driver, NAME), OPEN);
+
+            let take_offline = SetState {
+                database: NAME.into(),
+                offline: true,
+                close_connections: true,
+            };
+            assert!(!run(&take_offline.script().unwrap()).0);
+            let (failed, told) = run(&delete(true));
+            assert!(
+                failed && told.iter().any(|(number, _)| *number == 50000),
+                "{told:?}"
+            );
+            assert_eq!(state(&driver, NAME)[0], "OFFLINE");
+            assert_eq!(on_disk(), [true, true]);
+            assert!(!run(&format!("ALTER DATABASE {NAME} SET ONLINE;")).0);
+            drop(in_use);
+
+            let _in_use = real(NAME);
+            let (failed, told) = run(&delete(true));
+            assert!(!failed, "{told:?}");
+            assert_eq!(state(&driver, NAME), ["", ""]);
+            assert_eq!(on_disk(), [false, false], "its files");
+        }));
+        if let Err(failed) = checked {
+            run(&format!(
+                "IF DATABASEPROPERTYEX(N'{NAME}', N'Status') = N'OFFLINE' ALTER DATABASE {NAME} SET ONLINE;
+IF DB_ID(N'{NAME}') IS NOT NULL ALTER DATABASE {NAME} SET SINGLE_USER WITH ROLLBACK IMMEDIATE;
+IF DB_ID(N'{NAME}') IS NOT NULL DROP DATABASE {NAME};"
+            ));
+            resume_unwind(failed);
+        }
     }
 
     /// How the files of a database were, and its recovery model.
@@ -2887,6 +2974,7 @@ USE [master]"
             database: name.clone(),
             offline: false,
             close_connections: true,
+            delete: false,
         };
         // Refuses a system database, before anything is sent.
         let detach = detach.script().unwrap();

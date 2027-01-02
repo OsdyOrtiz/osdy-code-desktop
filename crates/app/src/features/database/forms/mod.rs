@@ -140,8 +140,11 @@ impl DatabaseView {
             }
             Form::Detach { database, offline } => {
                 let file = self.connections.file.clone().ok();
-                let form = |on| Detach::new(database, offline, file.map(|file| (file, on)));
-                self.open_on_master(|_, _, on| form(on), window, cx);
+                self.open_on_master(
+                    |w, cx, on| Detach::new(database, offline, file.map(|file| (file, on)), w, cx),
+                    window,
+                    cx,
+                );
             }
             Form::Shrink { database } => {
                 let form = |on: Connection| Shrink::new(database, on.production);

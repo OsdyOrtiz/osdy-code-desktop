@@ -28,6 +28,8 @@ pub enum Missing {
     File,
     /// One smaller than what the file has in use.
     Size,
+    /// The database is offline.
+    Online,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -191,6 +193,8 @@ pub struct Detach {
     pub offline: bool,
     /// As in [`SetState`].
     pub close_connections: bool,
+    /// Its files too, from the server's disk: for good.
+    pub delete: bool,
 }
 
 /// A database's file, on the server.
@@ -352,6 +356,9 @@ impl Detach {
     /// From `master`, as [`SetState`].
     pub fn script(&self) -> Result<String, Missing> {
         let database = not_system(&self.database)?;
+        if self.delete {
+            return self.delete_script(database);
+        }
         let detach = format!("EXEC sp_detach_db @dbname = {};", literal(database));
         let sql = if self.closes() {
             format!(
@@ -373,6 +380,42 @@ END CATCH;",
         } else {
             format!(
                 "-- While someone is using it, fails after about 20 seconds and changes nothing.\n{detach}"
+            )
+        };
+        Ok(in_database("master", &sql))
+    }
+
+    /// The server deletes the files itself, but not those of one that is
+    /// offline: it would only forget them.
+    fn delete_script(&self, database: &str) -> Result<String, Missing> {
+        if self.offline {
+            return Err(Missing::Online);
+        }
+        let drop = format!("DROP DATABASE {};", ident(database));
+        let online = format!(
+            "IF DATABASEPROPERTYEX({}, N'Status') <> N'ONLINE'
+    THROW 50000, N'The database is not online, so its files would stay on the disk: nothing was deleted.', 1;",
+            literal(database)
+        );
+        let sql = if self.closes() {
+            format!(
+                "-- Deletes the database and its files. There is no undo. Cuts off everyone who is using it.
+{online}
+BEGIN TRY
+    ALTER DATABASE {} SET SINGLE_USER WITH ROLLBACK IMMEDIATE;
+    {drop}
+END TRY
+BEGIN CATCH
+    -- It wasn't deleted, and is closed to everyone else: open it again, and tell why it failed.
+{}
+    THROW;
+END CATCH;",
+                ident(database),
+                reopen_script(database, CLOSED, "    ")
+            )
+        } else {
+            format!(
+                "-- Deletes the database and its files. There is no undo. While someone is using it, fails and changes nothing.\n{online}\n{drop}"
             )
         };
         Ok(in_database("master", &sql))
@@ -2373,6 +2416,7 @@ ALTER DATABASE [a] SET OFFLINE WITH NO_WAIT;"
             database: database.into(),
             offline: false,
             close_connections,
+            delete: false,
         };
         let free = detach("It's]\nGO", false);
         assert_eq!(
@@ -2513,6 +2557,48 @@ FOR ATTACH_REBUILD_LOG;"
         assert_eq!(without(" ", &["D:\\a.mdf"]), Err(Missing::Name));
         assert_eq!(without("a", &[]), Err(Missing::Path));
         assert_eq!(without("a", &["D:\\a.mdf", " "]), Err(Missing::Path));
+    }
+
+    #[test]
+    fn a_database_is_deleted_with_its_files_only_while_it_is_online() {
+        let delete = |database: &str, close_connections| Detach {
+            database: database.into(),
+            offline: false,
+            close_connections,
+            delete: true,
+        };
+        let free = delete("It's]", false);
+        // Offline, the server would take it out and leave its files.
+        assert_eq!(
+            free.script().unwrap(),
+            "USE [master]
+GO
+-- Deletes the database and its files. There is no undo. While someone is using it, fails and changes nothing.
+IF DATABASEPROPERTYEX(N'It''s]', N'Status') <> N'ONLINE'
+    THROW 50000, N'The database is not online, so its files would stay on the disk: nothing was deleted.', 1;
+DROP DATABASE [It's]]];"
+        );
+        assert_eq!(free.after_cancel(), None);
+        let closing = delete("It's]", true);
+        let script = closing.script().unwrap();
+        assert!(script.contains(
+            "SET SINGLE_USER WITH ROLLBACK IMMEDIATE;\n    DROP DATABASE [It's]]];\nEND TRY"
+        ));
+        assert!(script.contains("SET MULTI_USER;\n    THROW;\nEND CATCH;"));
+        assert!(!script.contains("sp_detach_db"));
+        assert!(closing.after_cancel().unwrap().contains("SET MULTI_USER"));
+        for refused in ["", "master", "msdb "] {
+            assert_eq!(delete(refused, true).script(), Err(Missing::Database));
+        }
+        let offline = Detach {
+            offline: true,
+            ..delete("v", false)
+        };
+        assert_eq!(offline.script(), Err(Missing::Online));
+        for script in [free.script().unwrap(), script] {
+            assert_eq!(split(&script).len(), 2);
+            assert!(!crate::sql::guard::findings(&script).is_empty());
+        }
     }
 
     #[test]

@@ -1086,6 +1086,7 @@ pub(super) fn explain(missing: Missing) -> String {
     t(match missing {
         Missing::Name => "Type the name.",
         Missing::Database => "Choose the database.",
+        Missing::Online => "Bring the database online first.",
         Missing::Schema => "Choose the schema.",
         Missing::Path => "Type the file's path on the server.",
         Missing::Position => "Choose which of the file's backups to restore.",

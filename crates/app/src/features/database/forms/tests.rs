@@ -24,7 +24,6 @@ use super::super::view::{DatabaseView, Link};
 use super::Form;
 use super::backup::Backup;
 use super::create_database::CreateDatabase;
-use super::detach::Detach;
 use super::login::{CreateLogin, Login, Part};
 use super::permissions::Permissions;
 use super::restore::Restore;
@@ -628,6 +627,57 @@ fn an_offline_database_is_detached_without_asking_who_uses_it(cx: &mut TestAppCo
 }
 
 #[gpui_kit::test]
+fn a_detach_deletes_the_files_only_with_its_name_typed(cx: &mut TestAppContext) {
+    let temp = Temp::new();
+    let (view, _open, opened, cx) = pane(cx, &temp, false);
+    let mut form = detaching(&view, &opened, cx, false);
+    form.answer(cx, &[PATHS, OTHERS]);
+    let name = "Type the database's name to confirm";
+    assert!(cx.debug_bounds(name).is_none());
+    click(cx, "database-form-delete-box");
+    for typed in ["", "ventas"] {
+        if !typed.is_empty() {
+            click(cx, name);
+            cx.simulate_input(typed);
+        }
+        click(cx, "database-form-run");
+        assert!(form.sent.next().is_none(), "it ran with “{typed}”");
+    }
+    // Unticked it is a detach again, whatever was typed.
+    click(cx, "database-form-delete-box");
+    click(cx, "database-form-run");
+    assert!(form.ran().unwrap().contains("sp_detach_db"));
+    form.say(cx, finished(true));
+
+    // And ticked again, it has to be typed again.
+    click(cx, "database-form-delete-box");
+    click(cx, "database-form-run");
+    assert!(form.sent.next().is_none());
+    click(cx, name);
+    cx.simulate_input("Ventas");
+    click(cx, "database-form-run");
+    let script = form.ran().unwrap();
+    assert!(script.ends_with("\nDROP DATABASE [Ventas];"), "{script}");
+    form.say(cx, finished(false));
+    // Its files aren't there any more: there is nothing to attach.
+    let found = crate::features::database::store::recently_detached(
+        &temp.connections(),
+        &connection(false),
+    );
+    assert!(found.is_empty(), "{found:?}");
+}
+
+#[gpui_kit::test]
+fn an_offline_database_is_not_offered_to_be_deleted(cx: &mut TestAppContext) {
+    let temp = Temp::new();
+    let (view, _open, opened, cx) = pane(cx, &temp, false);
+    let mut form = detaching(&view, &opened, cx, true);
+    form.answer(cx, &[PATHS]);
+    assert!(cx.debug_bounds("database-form-delete-box").is_none());
+    assert!(cx.debug_bounds("database-form-delete-offline").is_some());
+}
+
+#[gpui_kit::test]
 fn a_detach_that_fails_gives_the_database_back_and_a_good_one_does_not(cx: &mut TestAppContext) {
     let temp = Temp::new();
     let (view, _open, opened, cx) = pane(cx, &temp, false);
@@ -651,7 +701,7 @@ fn a_detach_that_fails_gives_the_database_back_and_a_good_one_does_not(cx: &mut 
     reply.try_send(Err(denied)).unwrap();
     cx.run_until_parked();
     assert!(cx.debug_bounds("database-form-closed").is_some());
-    let told = Detach::new("Ventas".into(), false, None).still_closed();
+    let told = super::detach::still_closed("Ventas");
     assert!(told.contains("Ventas") && told.contains("SINGLE_USER"));
     assert!(form.sent.next().is_none() && opened.borrow().is_empty());
 
