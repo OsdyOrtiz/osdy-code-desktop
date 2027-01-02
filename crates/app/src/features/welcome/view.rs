@@ -38,6 +38,18 @@ fn primary_button(ready: bool, enabled: bool, cx: &App) -> Button {
         .disabled(!enabled)
 }
 
+/// A secondary one. The welcome is night in every theme, and the kit's ghost
+/// button takes the theme's text, dark in a light one.
+fn quiet_button(id: &'static str, cx: &App) -> Button {
+    Button::new(id).custom(
+        ButtonCustomVariant::new(cx)
+            .color(transparent_black())
+            .foreground(night::text())
+            .hover(night::text().opacity(0.08))
+            .active(night::text().opacity(0.14)),
+    )
+}
+
 impl WelcomeView {
     fn render_banner(&self, still: bool) -> AnyElement {
         let config = self.banner;
@@ -143,16 +155,14 @@ impl WelcomeView {
             .gap_2()
             .when(!ready, |d| {
                 d.child(
-                    Button::new("welcome-skip")
-                        .ghost()
+                    quiet_button("welcome-skip", cx)
                         .label(t("Skip for now"))
                         .disabled(busy)
                         .on_click(cx.listener(|this, _, _, cx| this.enter(cx))),
                 )
             })
             .child(
-                Button::new("welcome-recheck")
-                    .ghost()
+                quiet_button("welcome-recheck", cx)
                     .icon(Icon::new(IconName::RefreshCw))
                     .label(t("Check again"))
                     .loading(checking)

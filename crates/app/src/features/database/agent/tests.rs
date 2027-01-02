@@ -12,9 +12,12 @@ use gpui_kit::component::WindowExt as _;
 use gpui_kit::{Entity, TestAppContext, VisualTestContext, px, size};
 use serde_json::{Value, json};
 
-use super::{DatabaseAgent, MAILBOX_ENV, POLL, extension, install, own, sessions};
-use crate::features::database::driver::{Driver, Event};
+mod memory;
+
+use super::{DatabaseAgent, EXPLAIN, MAILBOX_ENV, POLL, extension, install, own, sessions};
+use crate::features::database::driver::{Driver, Event, Plans};
 use crate::features::database::names::tests::tell_names;
+use crate::features::database::plan::tests::several;
 use crate::features::database::query::tests::{Dialed, ended};
 use crate::features::database::screen::DatabaseScreen;
 use crate::features::database::tests::{
@@ -272,6 +275,18 @@ fn a_share_has_the_rows_the_grid_shows_and_ends_with_its_filter(cx: &mut TestApp
     // The same filter again is another one.
     filter(cx, "eva", true);
     assert_eq!(sent(cx), nothing);
+
+    // Sorting changes which rows are the first ones.
+    filter(cx, "", true);
+    click(cx, "database-agent-share-result");
+    assert_eq!(said(cx), says("3 rows"));
+    click(cx, "database-header-1");
+    assert_eq!(sent(cx), nothing);
+    click(cx, "database-header-1");
+    click(cx, "database-agent-share-result");
+    let told = desk.screen(cx);
+    let rows = told.find("[\"Luis\"]").unwrap();
+    assert!(told[rows..].starts_with("[\"Luis\"]\n[\"Eva\"]\n[\"Ana\"]"));
 }
 
 #[gpui_kit::test]
@@ -678,6 +693,7 @@ fn its_owner_hears_only_what_concerns_it(cx: &mut TestAppContext) {
             tell.borrow_mut().push(match event {
                 super::AgentEvent::Changed => "changed",
                 super::AgentEvent::OpenProviders => "providers",
+                super::AgentEvent::OpenMemory(_) => "memory",
                 super::AgentEvent::Notice { .. } => "notice",
                 super::AgentEvent::Alert(_) => "alert",
             });
@@ -757,6 +773,122 @@ fn sharing_from_the_results_is_only_offered_while_it_is_open(cx: &mut TestAppCon
     assert!(cx.debug_bounds("database-agent-card").is_none() && !shares(cx));
     click(cx, "database-assistant");
     assert!(cx.debug_bounds("database-agent-card").is_some() && shares(cx));
+}
+
+/// A plan goes as rows do: only after the yes, in the words the question
+/// listed, and until something else shows.
+#[gpui_kit::test]
+fn a_plan_is_shared_only_after_the_question_and_while_it_shows(cx: &mut TestAppContext) {
+    let temp = Temp::new();
+    let (desk, cx) = Desk::open(cx, &temp);
+    write(&desk.view, cx, "SELECT 1");
+    desk.view.update_in(cx, |view, window, cx| {
+        view.start_script(Some(Plans::Estimated), window, cx);
+    });
+    let plan = [Event::Plan(several()), ended("ventas", false)];
+    desk.server.answer(cx, plan);
+    let told = desk.screen(cx);
+    assert!(told.contains("An estimated execution plan is shown, not shared."));
+    assert!(!told.contains("Facturas"), "{told}");
+
+    let value = "database-plan-value: f.Vence < '2026-12-01'";
+    click(cx, "database-plan-explain");
+    assert!(cx.debug_bounds(value).is_some());
+    assert!(cx.debug_bounds("database-plan-actual-values").is_none());
+    assert!(!desk.screen(cx).contains("Facturas"), "not answered yet");
+    click(cx, "database-plan-ask-no");
+    assert!(cx.debug_bounds("database-plan-question").is_none());
+    assert!(!desk.screen(cx).contains("Facturas"));
+    // Another statement isn't the one that was being read.
+    click(cx, "database-plan-explain");
+    desk.view.update_in(cx, |view, window, cx| {
+        view.turn_statement_for_test(1, window, cx);
+        view.turn_statement_for_test(0, window, cx);
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("database-plan-question").is_none());
+
+    let shares = |cx: &mut VisualTestContext| {
+        click(cx, "database-plan-explain");
+        click(cx, "database-plan-ask-yes");
+    };
+    shares(cx);
+    let told = desk.screen(cx);
+    assert!(told.contains("Execution plan, estimated, shared by the person:\n| "));
+    assert!(told.contains("f.Vence < '2026-12-01'") && told.contains("dbo"));
+    // The chat hasn't started: what would be asked waits in it.
+    desk.agent.read_with(cx, |agent, cx| {
+        let chat = agent.chat.as_ref().unwrap();
+        let composer = chat.floating.session.read(cx).composer();
+        assert!(chat.floating.shown && !composer.read(cx).value().is_empty());
+    });
+    click(cx, "database-agent-stop-sharing");
+    assert!(desk.screen(cx).contains("not shared"));
+    assert!(cx.debug_bounds("database-agent-stop-sharing").is_none());
+
+    // It ends with the statement, and doesn't come back with it.
+    shares(cx);
+    for statement in [1, 0] {
+        desk.view.update_in(cx, |view, window, cx| {
+            view.turn_statement_for_test(statement, window, cx);
+        });
+        cx.run_until_parked();
+        assert!(!desk.screen(cx).contains("Facturas"));
+    }
+    // And with a run.
+    shares(cx);
+    run(&desk.view, cx);
+    let told = desk.screen(cx);
+    assert!(!told.contains("Facturas") && !told.contains("execution plan"));
+}
+
+/// What its parameters ran with isn't in the script.
+#[gpui_kit::test]
+fn sharing_an_actual_plan_says_that_it_may_have_data(cx: &mut TestAppContext) {
+    let temp = Temp::new();
+    let (desk, cx) = Desk::open(cx, &temp);
+    write(&desk.view, cx, "SELECT 1");
+    desk.view.update_in(cx, |view, window, cx| {
+        view.start_script(Some(Plans::Actual), window, cx);
+    });
+    let ran = several().replacen(
+        "<QueryPlan>",
+        "<QueryPlan><QueryTimeStats ElapsedTime=\"1200\"/>",
+        1,
+    );
+    let ran = ran.replacen(
+        "EstimateRewinds=\"0\">",
+        "EstimateRewinds=\"0\"><RunTimeInformation><RunTimeCountersPerThread Thread=\"0\" \
+         ActualRows=\"1\" ActualExecutions=\"1\"/></RunTimeInformation>",
+        1,
+    );
+    desk.server
+        .answer(cx, [Event::Plan(ran), ended("ventas", false)]);
+    click(cx, "database-plan-explain");
+    assert!(cx.debug_bounds("database-plan-actual-values").is_some());
+}
+
+#[gpui_kit::test]
+fn explaining_a_plan_opens_the_chat_and_asks_there(cx: &mut TestAppContext) {
+    let temp = Temp::new();
+    let (desk, cx) = Desk::open(cx, &temp);
+    click(cx, "database-agent-close");
+    desk.agent
+        .read_with(cx, |agent, _| assert!(agent.chat.is_none()));
+    write(&desk.view, cx, "SELECT 1");
+    desk.view.update_in(cx, |view, window, cx| {
+        view.start_script(Some(Plans::Estimated), window, cx);
+    });
+    let plan = [Event::Plan(several()), ended("ventas", false)];
+    desk.server.answer(cx, plan);
+    click(cx, "database-plan-explain");
+    click(cx, "database-plan-ask-yes");
+    desk.agent.read_with(cx, |agent, cx| {
+        let session = agent.session_for_test().unwrap();
+        assert_eq!(session.read(cx).startup_prompt(), Some(EXPLAIN));
+    });
+    assert!(cx.debug_bounds("database-agent-stop-sharing").is_some());
+    assert!(desk.screen(cx).contains("shared by the person"));
 }
 
 #[gpui_kit::test]
@@ -885,7 +1017,7 @@ fn the_extension_refuses_the_shell_and_other_tools_and_sets_its_prompt() {
     put(
         "run.mjs",
         r#"
-import { readFileSync } from "node:fs";
+import { readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 process.env.GENTLE_DATABASE_DIR = "mail";
 process.env.PI_OFFLINE = "1";
 const { default: load } = await import("./gentle-database.ts");
@@ -898,12 +1030,27 @@ load({
 	getCommands: () => [{ name: "other", sourceInfo: { path: "/other.ts" } }],
 });
 await on.session_start?.({});
+// The app, answering what the first message asks.
+const asked = [];
+const answering = setInterval(() => {
+	for (const name of readdirSync("mail").filter((name) => name.endsWith(".req.json"))) {
+		const { tool, params } = JSON.parse(readFileSync(`mail/${name}`, "utf8"));
+		asked.push({ tool, params });
+		rmSync(`mail/${name}`);
+		writeFileSync(`mail/${name.replace(".req.", ".res.")}`, JSON.stringify({ ok: true, text: "THE NOTES" }));
+	}
+}, 20);
+const first = await on.before_agent_start?.({ systemPrompt: "another" });
+clearInterval(answering);
 console.log(JSON.stringify({
 	ready: JSON.parse(readFileSync("mail/ready.json", "utf8")),
 	shell: on.user_bash?.({ command: "id" }) ?? null,
 	other: on.tool_call?.({ toolName: "bash" }) ?? null,
 	own: tools.map((toolName) => on.tool_call?.({ toolName }) ?? null),
-	prompt: on.before_agent_start?.({ systemPrompt: "another" })?.systemPrompt ?? null,
+	prompt: first?.systemPrompt ?? null,
+	notes: first?.message ?? null,
+	again: await on.before_agent_start({ systemPrompt: "another" }),
+	asked,
 	umask: process.umask(),
 }));
 "#,
@@ -916,7 +1063,13 @@ console.log(JSON.stringify({
     let said = String::from_utf8_lossy(&ran.stderr);
     assert!(ran.status.success(), "{said}");
     let told: Value = serde_json::from_slice(&ran.stdout).unwrap();
-    let own = ["db_screen", "db_schema", "db_write"];
+    let own = [
+        "db_screen",
+        "db_schema",
+        "db_write",
+        "db_recall",
+        "db_remember",
+    ];
     assert_eq!(
         told["ready"],
         json!({"tools": own, "sources": ["/own.ts", "/other.ts"], "offline": true})
@@ -925,8 +1078,13 @@ console.log(JSON.stringify({
     assert_eq!(shell["exitCode"], 1, "the shell would run: {told}");
     assert!(shell["output"].as_str().unwrap().contains("nothing ran"));
     assert_eq!(told["other"]["block"], true, "{told}");
-    assert_eq!(told["own"], json!([null, null, null]));
+    assert_eq!(told["own"], json!([null, null, null, null, null]));
     assert_eq!(told["prompt"], PROMPT);
+    // Its notes come once, and not in the instructions.
+    let notes = json!({"customType": "database-notes", "content": [{"type": "text", "text": "THE NOTES"}], "display": false});
+    assert_eq!(told["notes"], notes);
+    assert_eq!(told["again"], json!({ "systemPrompt": PROMPT }));
+    assert_eq!(told["asked"], json!([{"tool": "start", "params": {}}]));
     #[cfg(unix)]
     assert_eq!(told["umask"], 0o077, "its transcripts would be readable");
 }
@@ -936,7 +1094,7 @@ fn its_files_are_its_own() {
     let temp = Temp::new();
     let data = folder(&temp);
     let (home, isolated, mailbox) = install(&data).unwrap();
-    assert_eq!(isolated.tools, ["db_screen", "db_schema", "db_write"]);
+    assert_eq!(isolated.tools, gentle_core::sql::agent::TOOLS);
     assert_eq!(isolated.mailbox_env, MAILBOX_ENV);
     #[cfg(unix)]
     {

@@ -18,69 +18,6 @@ const WINK: f32 = 3.5;
 /// The raccoon's feet, in badge-canvas units below its center.
 const FEET: f32 = 92.;
 
-/// The head's outline on the badge canvas: its dark backing without the
-/// disc, traced along the edges of the badge's layers.
-const HEAD: [[f32; 2]; 58] = [
-    [95.2, 150.],
-    [96.4, 154.],
-    [97.9, 158.],
-    [99.7, 162.],
-    [101.9, 166.],
-    [104.6, 170.],
-    [103.6, 174.],
-    [101.1, 178.],
-    [98.8, 182.],
-    [96.7, 186.],
-    [94.6, 190.],
-    [92.8, 194.],
-    [91., 198.],
-    [89.2, 202.],
-    [87.3, 206.],
-    [85.1, 210.],
-    [78.6, 214.],
-    [77.9, 218.],
-    [79., 222.],
-    [80.7, 226.],
-    [83., 230.],
-    [86.2, 234.],
-    [90.8, 238.],
-    [81.1, 242.],
-    [82.9, 246.],
-    [85.6, 250.],
-    [89.1, 254.],
-    [93.4, 258.],
-    [98.5, 262.],
-    [286.4, 262.],
-    [291.4, 258.],
-    [295.4, 254.],
-    [298.8, 250.],
-    [301.3, 246.],
-    [302.8, 242.],
-    [293.4, 238.],
-    [297.9, 234.],
-    [301.1, 230.],
-    [303.3, 226.],
-    [304.9, 222.],
-    [305.9, 218.],
-    [305.8, 214.],
-    [298.9, 210.],
-    [296.2, 206.],
-    [294.4, 202.],
-    [292.6, 198.],
-    [290.8, 194.],
-    [288.9, 190.],
-    [287., 186.],
-    [284.9, 182.],
-    [282.6, 178.],
-    [280.1, 174.],
-    [279.3, 170.],
-    [282., 166.],
-    [284.3, 162.],
-    [286.1, 158.],
-    [287.6, 154.],
-    [288.7, 150.],
-];
-
 /// The terminal around the resting header, in px from the pane's left edge
 /// and the scene's top.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -365,6 +302,7 @@ pub(super) fn paint(pen: &mut Pen, config: BannerConfig, width: f32, now: Moment
     let terminal = Terminal::new(config, width);
     let Terminal { header, u, k, .. } = terminal;
     let Moment { t, idle, .. } = now;
+    let ink = Ink::night();
     let on = seg(t, 0.24, 0.34);
     let back = homing(config, t);
     paint_frame(pen, &terminal, width, t, on);
@@ -377,7 +315,7 @@ pub(super) fn paint(pen: &mut Pen, config: BannerConfig, width: f32, now: Moment
     };
     if x + r + 12. * u < (width - header.width) / 2. {
         let y = header.badge_at[1];
-        let color = cyan().opacity(on);
+        let color = ink.cyan.opacity(on);
         pen.layer(|pen| {
             pen.capsule([x, y - r], [x + r, y], thick, color);
             pen.capsule([x + r, y], [x, y + r], thick, color);
@@ -400,10 +338,10 @@ pub(super) fn paint(pen: &mut Pen, config: BannerConfig, width: f32, now: Moment
         let waiting = t < 0.42 && !((t * 6.) as u32).is_multiple_of(2);
         let blink = if waiting { 0.35 } else { 1. };
         let alpha = shown * blink * now.pulse(SETTLED);
-        let color = amber().opacity(alpha);
+        let color = ink.amber.opacity(alpha);
         pen.layer(|pen| {
             let glow = (8. * header.scale).max(bar[2] * 0.7);
-            pen.halo(middle, glow, amber(), 0.34 * alpha * (1. - back));
+            pen.halo(middle, glow, ink.amber, 0.34 * alpha * (1. - back));
             if t >= SETTLED {
                 pen.rect(bar, px(0.), color);
             } else {
@@ -423,6 +361,7 @@ pub(super) fn paint(pen: &mut Pen, config: BannerConfig, width: f32, now: Moment
         k,
         u: header.scale / 4.,
         hidden: 1.,
+        ink,
     };
     let age = orbiting(config, now);
     paint_ring(pen, &ring, age, false);
@@ -461,8 +400,6 @@ pub(super) fn paint(pen: &mut Pen, config: BannerConfig, width: f32, now: Moment
             .compose(moved([0., -FEET]))
             .rotate(Radians(pose.turn - 0.07 * (PI * wink).sin()))
             .compose(moved([-BADGE_CANVAS / 2., -BADGE_CANVAS / 2.]));
-        let head = HEAD.map(|[x, y]| body.apply(point(px(x), px(y))));
-        pen.layer(|pen| pen.outline(&head, night()));
         pen.face(header.badge, lids, 0., |i| {
             let m = if i == pen::EYES {
                 body.compose(moved(look))
@@ -521,7 +458,10 @@ fn paint_frame(pen: &mut Pen, terminal: &Terminal, width: f32, t: f32, on: f32) 
     };
     let r = 14. * u;
     let radius = px(r * sx.min(sy).min(1.));
-    let (night, osdy, code) = (night(), osdy(), code());
+    let night = night();
+    let Ink {
+        osdy, code, amber, ..
+    } = Ink::night();
     pen.layer(|pen| {
         let glow = (width * 0.62).min(560. * u);
         pen.halo([middle, top + h / 2.], glow, osdy, 0.22 * on);
@@ -545,7 +485,7 @@ fn paint_frame(pen: &mut Pen, terminal: &Terminal, width: f32, t: f32, on: f32) 
             pen.rect(open(line), px(0.), osdy.opacity(0.035));
             y += 5. * u;
         }
-        for (i, color) in [osdy, code, amber()].into_iter().enumerate() {
+        for (i, color) in [osdy, code, amber].into_iter().enumerate() {
             let [x, y, ..] = open([left + (20. + i as f32 * 17.) * u, top + 17. * u, 0., 0.]);
             pen.disc([x, y], 4.8 * u * sx.min(sy), color);
         }
@@ -578,7 +518,7 @@ fn paint_title(pen: &mut Pen, at: [f32; 2], side: f32, alpha: f32) {
     let run = TextRun {
         len: title.len(),
         font: font(ui::mono()),
-        color: brow().opacity(alpha),
+        color: Ink::night().brow.opacity(alpha),
         background_color: None,
         underline: None,
         strikethrough: None,
@@ -605,7 +545,7 @@ fn paint_letters(pen: &mut Pen, terminal: &Terminal, config: BannerConfig, t: f3
     let s = header.glyph;
     let [left, top] = header.word_at;
     let ground = top + BASELINE * s;
-    let brow = brow();
+    let ink = Ink::night();
     for (i, letter) in letters() {
         let Some(stretch) = letter_stretch(config, i, t) else {
             continue;
@@ -619,7 +559,7 @@ fn paint_letters(pen: &mut Pen, terminal: &Terminal, config: BannerConfig, t: f3
             header,
             letter.path,
             place,
-            mix(letter.color, white(), fresh),
+            mix(ink.letter(i), ink.flash, fresh),
         );
         if !config.show_rose || since <= 0. || since >= 0.3 {
             continue;
@@ -634,7 +574,7 @@ fn paint_letters(pen: &mut Pen, terminal: &Terminal, config: BannerConfig, t: f3
                     ground - header.scale - sin.abs() * 3. * header.scale * e,
                 ];
                 let radius = 0.55 * header.scale * (1. - e * 0.6);
-                pen.disc(at, radius, brow.opacity(0.7 * (1. - since / 0.3)));
+                pen.disc(at, radius, ink.brow.opacity(0.7 * (1. - since / 0.3)));
             }
         });
     }

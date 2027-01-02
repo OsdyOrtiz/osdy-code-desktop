@@ -256,7 +256,7 @@ impl Workspace {
                             .text_color(ui::fg())
                     })
                     .when(!active && is_tab_selected, |this| {
-                        this.bg(ui::raised()).text_color(ui::fg())
+                        this.bg(ui::selected()).text_color(ui::fg())
                     })
                     .when(!active && !is_tab_selected, |this| {
                         this.border_color(gpui_kit::transparent_black())

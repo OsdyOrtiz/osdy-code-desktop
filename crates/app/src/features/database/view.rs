@@ -3,31 +3,38 @@
 
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use async_channel::Receiver;
 use gentle_core::sql::connection::{Auth, Connection};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::ButtonVariant;
+use gpui_kit::component::menu::PopupMenu;
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::{Icon, Sizable as _, WindowExt as _, h_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use super::activity::{self, ActivityPage};
 use super::agent::{DatabaseAgent, Shared};
+use super::anonymize::AnonymizerTab;
 use super::connections::{Connections, Secret};
 use super::databases::{self, Databases};
 use super::design::{self, LOST_DESIGN, TableDesign};
 use super::diagram::{self, Diagram};
-use super::driver::{Driver, Event, Problem, ProblemKind, Session};
+use super::driver::{Driver, Event, Plans, Problem, ProblemKind, Session};
 use super::explorer::{self, Explorer};
+use super::functions::{self, Functions};
 use super::library::{self, Library};
 use super::names::AllNames;
+use super::properties::Properties;
 use super::query::{LOST_CHANGES, Query};
 use super::search::{self, CodeSearch};
 use super::servers::ServerPicker;
 use super::{completion, editing, edits, filter};
 use crate::features::workspaces::{SavedQuery, SavedServer};
+use crate::shared::banner::{self, BannerConfig};
 use crate::shared::i18n::t;
 use crate::shared::{floating, ui};
 
@@ -37,6 +44,12 @@ actions!(
         /// Run the selection, or the whole script.
         RunScript,
         SaveScript,
+        /// How the server would do it, without running it.
+        EstimatePlan,
+        /// Run it, and how the server did it.
+        RunWithPlan,
+        /// Give the results' height to the editor, or back.
+        ToggleResults,
         /// Copy the grid's selected cell.
         CopyCell
     ]
@@ -55,11 +68,17 @@ pub fn bind_keys(cx: &mut App) {
         }
     };
     let run = key("cmd-enter", "ctrl-enter");
+    let with_plan = key("cmd-shift-enter", "ctrl-shift-enter");
     cx.bind_keys([
         KeyBinding::new(run, RunScript, Some(CONTEXT)),
         // The editor's own meaning for it, a new line, gives way.
         KeyBinding::new(run, RunScript, Some("GentleDatabase > Input")),
         KeyBinding::new("f5", RunScript, Some(CONTEXT)),
+        KeyBinding::new(key("cmd-l", "ctrl-l"), EstimatePlan, Some(CONTEXT)),
+        KeyBinding::new(with_plan, RunWithPlan, Some(CONTEXT)),
+        KeyBinding::new(with_plan, RunWithPlan, Some("GentleDatabase > Input")),
+        // As in Management Studio.
+        KeyBinding::new(key("cmd-r", "ctrl-r"), ToggleResults, Some(CONTEXT)),
         KeyBinding::new(key("cmd-s", "ctrl-s"), SaveScript, Some(CONTEXT)),
         KeyBinding::new(key("cmd-c", "ctrl-c"), CopyCell, Some(GRID)),
     ]);
@@ -71,8 +90,10 @@ pub fn bind_keys(cx: &mut App) {
     edits::bind_keys(cx);
     diagram::bind_keys(cx);
     design::bind_keys(cx);
+    activity::bind_keys(cx);
     library::bind_keys(cx);
     search::bind_keys(cx);
+    functions::bind_keys(cx);
 }
 
 /// What a server's view asks of the screen.
@@ -87,6 +108,9 @@ pub(super) enum ViewEvent {
     Agent,
     /// Let the assistant read what is shown, or no longer.
     Share(Shared),
+    /// Let it read the plan shown, as the person saw what it takes, and ask it
+    /// to explain it.
+    Explain(Arc<str>),
     /// Move the screen to a window of its own.
     OwnWindow,
 }
@@ -230,7 +254,13 @@ pub struct DatabaseView {
     pub(super) diagrams: Vec<Diagram>,
     /// Tabs after those, one for each table.
     pub(super) designs: Vec<TableDesign>,
-    /// The diagram or the design over the active query.
+    /// Tabs after those, one for each run.
+    pub(super) anonymizers: Vec<AnonymizerTab>,
+    /// Tabs after those, one for each database.
+    pub(super) properties: Vec<Properties>,
+    /// The last tab.
+    pub(super) activity: Option<ActivityPage>,
+    /// The one of those tabs over the active query.
     pub(super) shown_page: Option<usize>,
     pub(super) next_page: usize,
     pub(super) dial: Dial,
@@ -243,6 +273,7 @@ pub struct DatabaseView {
     pub(super) names: AllNames,
     pub(super) library: Library,
     pub(super) search: CodeSearch,
+    pub(super) functions: Functions,
     /// The Copy button says so for a moment, until the task ends.
     pub(super) just_copied: bool,
     pub(super) copied: Option<Task<()>>,
@@ -250,10 +281,16 @@ pub struct DatabaseView {
     pub(super) picker: Option<Entity<ServerPicker>>,
     /// The screen's. To be read only while drawing: it writes here.
     pub(super) agent: Option<Entity<DatabaseAgent>>,
+    /// A menu is open over a row, until one of these says that it closed: no row shows
+    /// its tooltip meanwhile, which would cover it. The pointer may have asked
+    /// for one just before the press, and GPUI shows it all the same.
+    pub(super) open_menu: Option<[Subscription; 2]>,
     /// As last drawn, in px at 100 %.
     pub(super) width: f32,
     /// The screen is in a window of its own.
     pub(super) detached: bool,
+    /// What of the opening over the connections shows.
+    pub(super) banner: BannerConfig,
     _focused: Subscription,
 }
 
@@ -283,6 +320,9 @@ impl DatabaseView {
             next_query: 1,
             diagrams: Vec::new(),
             designs: Vec::new(),
+            anonymizers: Vec::new(),
+            properties: Vec::new(),
+            activity: None,
             shown_page: None,
             next_page: 0,
             dial: Rc::new(Driver::connect),
@@ -293,15 +333,32 @@ impl DatabaseView {
             names: AllNames::default(),
             library,
             search: CodeSearch::new(window, cx),
+            functions: Functions::new(window, cx),
             just_copied: false,
             copied: None,
             picker: None,
             agent: None,
+            open_menu: None,
             width: f32::MAX,
             detached: false,
+            banner: banner::read_config(&pi_rpc::resolve_homes().config),
             _focused: Self::follow_focus(&focus, window, cx),
             focus,
         }
+    }
+
+    /// To call while `menu` is built.
+    pub(super) fn menu_opened(&mut self, menu: &Entity<PopupMenu>, cx: &mut Context<Self>) {
+        let closed = |this: &mut Self, cx: &mut Context<Self>| {
+            this.open_menu = None;
+            cx.notify();
+        };
+        // A press that opens another in its place drops it before it can tell.
+        self.open_menu = Some([
+            cx.subscribe(menu, move |this, _, _: &DismissEvent, cx| closed(this, cx)),
+            cx.observe_release(menu, move |this, _, cx| closed(this, cx)),
+        ]);
+        cx.notify();
     }
 
     fn follow_focus(
@@ -324,6 +381,7 @@ impl DatabaseView {
         self.detached = detached;
         self.databases.open = false;
         self.library.close();
+        self.close_functions(window, cx);
         self._focused = Self::follow_focus(&self.focus.clone(), window, cx);
         cx.notify();
     }
@@ -351,7 +409,8 @@ impl DatabaseView {
     pub(super) fn work(&self, cx: &App) -> Work {
         let count = |which: fn(&Query) -> bool| self.queries.iter().filter(|q| which(q)).count();
         Work {
-            running: count(Query::is_running) + Rc::strong_count(&self.forms_at_work) - 1,
+            running: count(Query::is_running) + Rc::strong_count(&self.forms_at_work) - 1
+                + self.anonymizing(cx),
             transactions: count(|query| query.open_transaction),
             unsaved: count(|query| query.script.unsaved),
             changes: self.changes(cx),
@@ -371,7 +430,7 @@ impl DatabaseView {
     /// and what each is, in words.
     pub(super) fn own_sessions(&self) -> Vec<(i32, String)> {
         let queries = self.queries.iter().filter_map(|query| {
-            let id = query.link.as_ref()?.server_id?;
+            let id = query.link.as_ref()?.on.as_ref()?.id;
             let name = match query.open_transaction {
                 true => t("{query} (open transaction)").replace("{query}", &query.name()),
                 false => query.name(),
@@ -380,7 +439,9 @@ impl DatabaseView {
         });
         let explorer = self.explorer.server_id();
         let explorer = explorer.map(|id| (id, t("the object explorer").to_owned()));
-        queries.chain(explorer).collect()
+        let copies = self.anonymizers.iter().filter_map(AnonymizerTab::session);
+        let copies = copies.map(|id| (id, t("an anonymized copy").to_owned()));
+        queries.chain(explorer).chain(copies).collect()
     }
 
     /// The results with changes to their rows not written.
@@ -399,9 +460,20 @@ impl DatabaseView {
         }
     }
 
+    /// The connection that `link` uses or, without one, the one it would.
+    pub(super) fn shown_connection(&self) -> Option<&Connection> {
+        match &self.link {
+            Link::Connecting { connection, .. } | Link::On { connection, .. } => Some(connection),
+            Link::Off => self.connection.as_ref(),
+        }
+    }
+
     /// Whether dropping it loses nothing.
     pub(super) fn is_spare(&self, cx: &App) -> bool {
-        matches!(self.link, Link::Off) && self.work(cx) == Work::default() && !self.has_script(cx)
+        matches!(self.link, Link::Off)
+            && self.work(cx) == Work::default()
+            && self.anonymizers.is_empty()
+            && !self.has_script(cx)
     }
 
     /// Never a script's text: it may hold passwords. A query without a file
@@ -561,16 +633,22 @@ impl DatabaseView {
         if focused {
             self.focus_content(window, cx);
         }
+        self.look_for_left(window, cx);
     }
 
     pub(super) fn select(&mut self, connection: &Connection, cx: &mut Context<Self>) {
         // What only the app reads of it takes effect at once; the rest, when
-        // it connects again.
+        // it connects again. Sent to another server or login, all of it is
+        // theirs.
         if let Link::On { connection: on, .. } = &mut self.link
-            && on.id == connection.id
+            && (&on.id, &on.server, &on.auth)
+                == (&connection.id, &connection.server, &connection.auth)
         {
             on.name.clone_from(&connection.name);
             on.production = connection.production;
+            on.environment = connection.environment;
+            on.color = connection.color;
+            on.memory_project.clone_from(&connection.memory_project);
         }
         self.selected = Some(connection.id.clone());
         self.connection = Some(connection.clone());
@@ -603,9 +681,17 @@ impl DatabaseView {
     /// Asks first when it would lose something.
     pub(super) fn disconnect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let lines = self.at_stake(cx);
+        let this = cx.weak_entity();
+        let then = move |window: &mut Window, cx: &mut App| {
+            let _ = this.update(cx, |this, cx| this.disconnect_now(window, cx));
+        };
+        if self.ask_to_leave_runs(Rc::new(then), window, cx) {
+            return;
+        }
         if lines.is_empty() {
             return self.disconnect_now(window, cx);
         }
+        self.show_changes(cx);
         let this = cx.weak_entity();
         window.open_alert_dialog(cx, move |alert, _, _| {
             let this = this.clone();
@@ -630,6 +716,9 @@ impl DatabaseView {
         self.search.clear();
         self.diagrams.clear();
         self.designs.clear();
+        self.anonymizers.clear();
+        self.properties.clear();
+        self.activity = None;
         self.shown_page = None;
         for query in &mut self.queries {
             query.disconnect();
@@ -697,10 +786,6 @@ pub(super) fn sign_in(auth: &Auth) -> &str {
         Auth::Sql { user } => user,
         Auth::Windows => t("Windows / Active Directory"),
     }
-}
-
-pub(super) fn production_chip() -> Div {
-    ui::chip(t("Production"), ui::warning()).flex_none()
 }
 
 pub(super) fn connecting_line(server: &str) -> Div {
@@ -774,25 +859,42 @@ impl Render for DatabaseView {
         self.databases.sync_language(window, cx);
         self.library.sync_language(window, cx);
         self.search.sync_language(window, cx);
+        self.sync_functions(window, cx);
+        self.sync_activity(window, cx);
         self.draw_diagrams(window, cx);
+        self.prepare_plan(window, cx);
+        self.prepare_chart(window, cx);
         if let Some(filter) = self.query_mut().results.filter() {
             filter.sync_language(window, cx);
         }
         let page = if self.picking {
-            panel().size_full().child(self.render_connections(cx))
+            panel()
+                .size_full()
+                .child(self.render_connections(window, cx))
         } else {
-            self.beside_explorer(self.render_query(cx), cx)
+            self.beside_explorer(self.render_query(window, cx), cx)
         };
         div()
             .key_context(CONTEXT)
             .track_focus(&self.focus)
             .on_action(cx.listener(Self::run_script))
+            .on_action(cx.listener(|this, _: &EstimatePlan, window, cx| {
+                this.start_script(Some(Plans::Estimated), window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &RunWithPlan, window, cx| {
+                this.start_script(Some(Plans::Actual), window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ToggleResults, window, cx| {
+                this.toggle_results(window, cx);
+            }))
             .on_action(cx.listener(Self::save_script))
             .relative()
             .size_full()
             .min_h_0()
             .child(self.measure(cx))
             .child(page)
+            .children(self.render_functions(window, cx))
+            .children(self.render_filling(window, cx))
     }
 }
 

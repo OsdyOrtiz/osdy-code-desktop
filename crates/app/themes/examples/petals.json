@@ -3,6 +3,7 @@
   "bg": "#160d16",
   "text": "#f7edf2",
   "accent": "#f4a6c6",
+  "clearTopBar": true,
   "background": {
     "scene": "petals",
     "sky": [

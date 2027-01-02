@@ -1,0 +1,49 @@
+{
+  "title": "Osdy SQL Management · las próximas herramientas",
+  "brief": "Una pantalla por herramienta (no son alternativas): plan de ejecución, sesiones y bloqueos, ficha de la base, gráfico de resultados, color por conexión, adjuntar y anonimizar.",
+  "feature": "odd/tasks/database-next-tools.md",
+  "artboards": [
+    {
+      "file": "01-plan-de-ejecucion.html",
+      "title": "Plan de ejecución",
+      "tradeoff": "Muestra dónde se va el costo de un vistazo y con palabras; a cambio, un plan grande no entra entero y hay que desplazarse.",
+      "width": 1440,
+      "height": 900
+    },
+    {
+      "file": "02-sesiones-y-bloqueos.html",
+      "title": "Sesiones y bloqueos",
+      "tradeoff": "Pone primero a quién hay que mirar y qué se pierde al cortar; a cambio, equipo y programa quedan al final de la tabla y se ven enteros en los detalles.",
+      "width": 1440,
+      "height": 900
+    },
+    {
+      "file": "03-ficha-de-la-base.html",
+      "title": "Ficha de la base",
+      "tradeoff": "Responde de un vistazo si la base está a salvo y cuánto espacio queda; a cambio, el detalle de cada archivo y de cada copia queda en una sola línea.",
+      "width": 1440,
+      "height": 900
+    },
+    {
+      "file": "04-grafico-y-color.html",
+      "title": "Gráfico de resultados y color por conexión",
+      "tradeoff": "El color acompaña siempre a la palabra, así que producción no se confunde; a cambio, las pestañas son más anchas y en ventanas chicas ocultan el nombre de la base.",
+      "width": 1440,
+      "height": 900
+    },
+    {
+      "file": "05-adjuntar.html",
+      "title": "Adjuntar una base",
+      "tradeoff": "Un solo formulario que lee el .mdf y dice qué falta antes de ejecutar; a cambio, hay que leer el archivo antes de ver el script.",
+      "width": 1440,
+      "height": 900
+    },
+    {
+      "file": "06-anonimizar.html",
+      "title": "Anonimizar una copia",
+      "tradeoff": "Obliga a decidir o confirmar todas las columnas, en grupo cuando se puede; es más lento que un botón, pero nada queda real sin que alguien lo haya aceptado.",
+      "width": 1440,
+      "height": 900
+    }
+  ]
+}

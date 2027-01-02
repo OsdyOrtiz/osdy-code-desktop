@@ -12,12 +12,22 @@ use sidebar_motion::ROW_GAP;
 /// The title bar's height; overlay screens open below it.
 pub(super) const TITLE_BAR_HEIGHT: f32 = 36.;
 
+/// Between the title bar and the panels, in px at 100 %: as between panels,
+/// once the bar has a color to stand off.
+pub(super) fn bar_gap() -> f32 {
+    if ui::is_zoned() { ROW_GAP } else { 0. }
+}
+
 /// Under this window width, in px at 100 %, "Projects | Database" are only
 /// icons.
 const PLACE_LABELS: f32 = 900.;
 
 /// Paint and clip the content inside the width allocated by the row.
 fn sidebar_surface(side: Side, content: impl IntoElement) -> Div {
+    let surface = match side {
+        Side::Tabs => ui::leading(),
+        Side::Files => ui::trailing(),
+    };
     div()
         .size_full()
         .min_w_0()
@@ -26,7 +36,7 @@ fn sidebar_surface(side: Side, content: impl IntoElement) -> Div {
             Side::Files => "files-slide-surface".into(),
         })
         .rounded_xl()
-        .bg(ui::panel())
+        .bg(surface)
         .border_1()
         .border_color(gpui_kit::transparent_black())
         .overflow_hidden()
@@ -422,7 +432,7 @@ impl Render for Workspace {
             .left(px(shake_x))
             .top(px(shake_y))
             // The theme's backdrop, first so everything draws over it.
-            .children(crate::shared::backdrop::layer(window, cx))
+            .children(crate::shared::backdrop::layer(TITLE_BAR_HEIGHT, window, cx))
             .child(
                 div()
                     .debug_selector(|| "title-bar".into())
@@ -445,7 +455,7 @@ impl Render for Workspace {
                                 cx.listener(|this, _, window, cx| this.request_quit(window, cx)),
                             )
                             .h(rems(TITLE_BAR_HEIGHT / 16.))
-                            .bg(gpui_kit::transparent_black())
+                            .bg(ui::top_bar())
                             .child(
                                 h_flex()
                                     // Fill gpui-component's bar without counting toward
@@ -694,6 +704,7 @@ impl Render for Workspace {
                     .flex_1()
                     .min_h_0()
                     .px(rems(layout.outer_gaps / 2. / 16.))
+                    .pt(rems(bar_gap() / 16.))
                     .pb_1p5()
                     .child(
                         AnyView::from(screen.clone())
@@ -703,6 +714,7 @@ impl Render for Workspace {
                     .flex_1()
                     .min_h_0()
                     .px(rems(layout.outer_gaps / 2. / 16.))
+                    .pt(rems(bar_gap() / 16.))
                     .pb_1p5()
                     .gap(rems(ROW_GAP / 16.))
                     .on_drag_move(cx.listener(

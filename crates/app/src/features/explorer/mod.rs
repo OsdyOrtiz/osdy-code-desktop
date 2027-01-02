@@ -415,7 +415,7 @@ impl ExplorerView {
             .gap_2()
             .rounded_lg()
             .cursor_pointer()
-            .when(selected, |d| d.bg(ui::raised()))
+            .when(selected, |d| d.bg(ui::selected()))
             .when(!selected, |d| d.hover(|s| s.bg(ui::surface_hover())))
             .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                 if this.folder_draft.is_some() {

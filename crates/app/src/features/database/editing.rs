@@ -15,6 +15,7 @@ use gpui_kit::component::notification::Notification;
 use gpui_kit::component::{Icon, Sizable as _, WindowExt as _, h_flex};
 use gpui_kit::*;
 
+use super::functions::ShowFunctions;
 use super::view::{DatabaseView, RunScript};
 use crate::shared::i18n::t;
 use crate::shared::ui;
@@ -246,29 +247,44 @@ impl DatabaseView {
     }
 }
 
-/// The editor's context menu, in place of the kit's, whose definitions and code
-/// actions a SQL script has none of.
-pub(super) fn script_menu(menu: NativeMenu, ready: bool, selected: bool) -> NativeMenu {
+/// What a script's menu begins with: in words, whether it is off, and what it
+/// does.
+pub(super) fn script_rows(
+    ready: bool,
+    selected: bool,
+) -> [(&'static str, bool, Box<dyn Action>); 4] {
     let run = if selected {
         "Run the selection"
     } else {
         "Run everything"
     };
-    menu.menu_with_disabled(t(run), !ready, Box::new(RunScript))
-        .menu(t("Comment / uncomment"), Box::new(ToggleComment))
-        .menu(t("Format"), Box::new(FormatScript))
-        .separator()
-        .menu(t("Undo"), Box::new(Undo))
-        .menu(t("Redo"), Box::new(Redo))
-        .separator()
-        .menu_with_disabled(t("Cut"), !selected, Box::new(Cut))
-        .menu_with_disabled(t("Copy"), !selected, Box::new(Copy))
-        .menu(t("Paste"), Box::new(Paste))
-        .menu(t("Select all"), Box::new(SelectAll))
-        .separator()
-        .menu(t("Indent"), Box::new(Indent))
-        .menu(t("Outdent"), Box::new(Outdent))
-        .separator()
-        .menu(t("Find…"), Box::new(Search))
-        .menu(t("Replace…"), Box::new(Replace))
+    [
+        (run, !ready, Box::new(RunScript)),
+        ("Comment / uncomment", false, Box::new(ToggleComment)),
+        ("Format", false, Box::new(FormatScript)),
+        ("Functions…", false, Box::new(ShowFunctions)),
+    ]
+}
+
+/// The editor's context menu, in place of the kit's, whose definitions and code
+/// actions a SQL script has none of.
+pub(super) fn script_menu(menu: NativeMenu, ready: bool, selected: bool) -> NativeMenu {
+    let rows = script_rows(ready, selected).into_iter();
+    rows.fold(menu, |menu, (label, off, action)| {
+        menu.menu_with_disabled(t(label), off, action)
+    })
+    .separator()
+    .menu(t("Undo"), Box::new(Undo))
+    .menu(t("Redo"), Box::new(Redo))
+    .separator()
+    .menu_with_disabled(t("Cut"), !selected, Box::new(Cut))
+    .menu_with_disabled(t("Copy"), !selected, Box::new(Copy))
+    .menu(t("Paste"), Box::new(Paste))
+    .menu(t("Select all"), Box::new(SelectAll))
+    .separator()
+    .menu(t("Indent"), Box::new(Indent))
+    .menu(t("Outdent"), Box::new(Outdent))
+    .separator()
+    .menu(t("Find…"), Box::new(Search))
+    .menu(t("Replace…"), Box::new(Replace))
 }

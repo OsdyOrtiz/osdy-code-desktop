@@ -193,7 +193,7 @@ impl DatabaseView {
         self.draw_diagrams(window, cx);
     }
 
-    /// Show a diagram or a design.
+    /// Show a diagram, a design or any other page.
     pub(super) fn show_page(&mut self, id: usize, window: &mut Window, cx: &mut Context<Self>) {
         self.close_databases(window, cx);
         self.library.close();
@@ -210,10 +210,17 @@ impl DatabaseView {
         }
     }
 
-    /// The shown diagram or design.
+    /// The shown page.
     pub(super) fn focus_page(&self, window: &mut Window, cx: &mut App) {
+        if self.focus_anonymizer(window, cx) {
+            return;
+        }
         let diagram = self.diagram().map(|diagram| &diagram.focus);
-        if let Some(focus) = diagram.or(self.design().map(|design| &design.focus)) {
+        let focus = diagram
+            .or(self.design().map(|design| &design.focus))
+            .or(self.shown_properties().map(|page| &page.focus))
+            .or(self.shown_activity().map(|page| &page.focus));
+        if let Some(focus) = focus {
             window.focus(focus, cx);
         }
     }
@@ -229,12 +236,18 @@ impl DatabaseView {
     pub(super) fn close_page(&mut self, id: usize, window: &mut Window, cx: &mut Context<Self>) {
         if self.designs.iter().any(|design| design.id == id) {
             self.close_design(id, window, cx);
+        } else if self.anonymizer(id).is_some() {
+            self.close_anonymizer(id, window, cx);
+        } else if self.properties.iter().any(|page| page.id == id) {
+            self.close_properties(id, window, cx);
+        } else if self.activity.as_ref().is_some_and(|page| page.id == id) {
+            self.close_activity(window, cx);
         } else {
             self.close_diagram(id, window, cx);
         }
     }
 
-    /// Close the shown query, diagram or design.
+    /// Close the shown query or page.
     pub(super) fn close_shown(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         match self.shown_page {
             Some(id) => self.close_page(id, window, cx),

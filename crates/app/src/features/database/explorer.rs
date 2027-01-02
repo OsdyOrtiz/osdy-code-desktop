@@ -352,15 +352,19 @@ impl Explorer {
         }
         steps.extend(own().filter(|entry| entry.node.kind() == Kind::Database));
         steps.extend(folder(Folder::Databases));
-        if !own().any(|entry| entry.node.kind() == Kind::Database) {
+        if top.kind != Kind::Database && !own().any(|entry| entry.node.kind() == Kind::Database) {
             steps.extend(folder(Folder::SystemDatabases));
         }
         if let Some(step) = steps.into_iter().find(closed).map(|step| step.key.clone()) {
             self.expanded.insert(step);
             return true;
         }
-        let loading = rows.iter().any(|row| matches!(row.item, Item::Loading));
-        if loading {
+        // What is shown meanwhile may be from before it.
+        if self
+            .branches
+            .values()
+            .any(|branch| branch.reading.is_some())
+        {
             return false;
         }
         // What it is a part of, if there is no such part.
@@ -417,15 +421,118 @@ fn filtered(rows: Vec<Row>, typed: &str) -> Vec<Row> {
     kept.filter_map(|(row, keep)| keep.then_some(row)).collect()
 }
 
-/// The forms a node opens, with their labels.
-fn forms(node: &Node, system: bool) -> Vec<(&'static str, Form)> {
+/// One of the things in a database's menu.
+#[derive(Debug, PartialEq)]
+enum Choice {
+    Open(&'static str, Form),
+    NewQuery,
+    Use,
+    ScriptAs,
+    /// The submenu of [`tasks`].
+    Tasks,
+    Anonymize,
+    Diagram,
+    Search,
+    Copy,
+    Refresh,
+    Properties,
+}
+
+/// A database's menu, by groups. What it doesn't take as it is now isn't
+/// there, which may leave a group empty.
+fn choices(node: &Node, system: bool) -> [Vec<Choice>; 7] {
+    use Choice::*;
+    let open = node.use_script().is_some();
+    let mut first = vec![Open("New database…", Form::CreateDatabase)];
+    if open {
+        first.extend([NewQuery, Use]);
+    }
+    if !node.script_as().is_empty() {
+        first.push(ScriptAs);
+    }
+    let look = if open { vec![Diagram, Search] } else { vec![] };
+    let people = if open && !system {
+        let user = Form::CreateUser {
+            database: node.name.clone(),
+        };
+        let permissions = Form::Permissions {
+            on: Securable::Database(node.name.clone()),
+            principal: None,
+        };
+        vec![Open("New user…", user), Open("Permissions…", permissions)]
+    } else {
+        vec![]
+    };
+    let mut tasks = vec![Tasks];
+    if open && !system {
+        tasks.push(Anonymize);
+    }
+    [
+        first,
+        tasks,
+        look,
+        people,
+        vec![Copy],
+        vec![Refresh],
+        vec![Properties],
+    ]
+}
+
+/// The "Tasks" of a database, by groups, and whether it takes each as it is
+/// now. A system database can only be read.
+fn tasks(node: &Node, system: bool) -> [Vec<(&'static str, Form, bool)>; 4] {
+    let of = || node.name.clone();
+    let open = node.use_script().is_some();
+    let own = open && !system;
+    let offline = !system && node.detail == "OFFLINE";
+    let state = |offline| Form::SetState {
+        database: of(),
+        offline,
+    };
+    let detach = Form::Detach {
+        database: of(),
+        offline,
+    };
+    let restore = Form::Restore {
+        database: Some(of()),
+    };
+    let scripts = Form::Dump {
+        database: of(),
+        objects: Vec::new(),
+    };
+    let import = Form::Import {
+        database: of(),
+        table: None,
+    };
+    [
+        // Another one is attached: whatever this one is.
+        vec![
+            ("Detach…", detach, own || offline),
+            ("Attach…", Form::Attach, true),
+        ],
+        vec![
+            ("Take offline…", state(true), own),
+            ("Bring online…", state(false), offline),
+            ("Shrink…", Form::Shrink { database: of() }, own),
+        ],
+        vec![
+            ("Back up…", Form::Backup { database: of() }, own),
+            ("Restore…", restore, own),
+        ],
+        vec![
+            // Reading one is as good as any other.
+            ("Generate scripts…", scripts, open),
+            ("Import data…", import, own),
+        ],
+    ]
+}
+
+/// The forms a node opens, with their labels; a database's are in its
+/// [`choices`].
+fn forms(node: &Node) -> Vec<(&'static str, Form)> {
     const PROPERTIES: &str = "Properties…";
     let permissions = |on, principal| ("Permissions…", Form::Permissions { on, principal });
     let name = || node.name.clone();
-    let state = |database: &str, offline| Form::SetState {
-        database: database.to_owned(),
-        offline,
-    };
     let scripts = |database: &str, objects| {
         let database = database.to_owned();
         ("Generate scripts…", Form::Dump { database, objects })
@@ -435,39 +542,17 @@ fn forms(node: &Node, system: bool) -> Vec<(&'static str, Form)> {
         ("Import data…", Form::Import { database, table })
     };
     match (node.kind(), node.database.clone()) {
-        // Reading one is as good as any other.
-        (Kind::Database, Some(database)) if system && node.use_script().is_some() => {
-            vec![scripts(&database, Vec::new())]
-        }
-        (Kind::Database, Some(database)) if !system && node.detail == "OFFLINE" => {
-            vec![("Bring online…", state(&database, false))]
-        }
         (Kind::Folder(Folder::Databases), _) => vec![
             ("New database…", Form::CreateDatabase),
+            ("Attach…", Form::Attach),
             ("Restore…", Form::Restore { database: None }),
+            ("Shrink logs…", Form::ShrinkLogs),
         ],
         (Kind::Folder(Folder::Logins), _) => vec![("New login…", Form::CreateLogin)],
         (Kind::Login, _) => vec![
             (PROPERTIES, Form::Login { login: name() }),
             permissions(Securable::Server, Some(name())),
         ],
-        (Kind::Database, Some(database)) if !system && node.use_script().is_some() => {
-            let of = || database.clone();
-            vec![
-                ("Back up…", Form::Backup { database: of() }),
-                (
-                    "Restore…",
-                    Form::Restore {
-                        database: Some(of()),
-                    },
-                ),
-                scripts(&database, Vec::new()),
-                import(&database, None),
-                ("New user…", Form::CreateUser { database: of() }),
-                permissions(Securable::Database(of()), None),
-                ("Take offline…", state(&database, true)),
-            ]
-        }
         (Kind::Folder(Folder::Users), Some(database)) => {
             vec![("New user…", Form::CreateUser { database })]
         }
@@ -569,11 +654,13 @@ impl DatabaseView {
 
     /// A form changed the server: read the open folders again.
     pub(super) fn explorer_changed(&mut self, cx: &mut Context<Self>) {
+        self.properties_changed(cx);
         self.refresh_explorer(None, cx);
     }
 
-    /// Read again the open folders, or only those from `under` down. The
-    /// closed ones are forgotten, so opening them reads them.
+    /// Read again the open folders, or only those from `under` down; of a
+    /// database, also the folder that says how it is. The closed ones are
+    /// forgotten, so opening them reads them.
     fn refresh_explorer(&mut self, under: Option<&str>, cx: &mut Context<Self>) {
         if self.explorer.link.is_none() {
             return;
@@ -589,6 +676,9 @@ impl DatabaseView {
             inside = inside.filter(|depth| row.depth > *depth);
             if under == Some(entry.key.as_str()) {
                 inside = Some(row.depth);
+                if entry.node.kind() == Kind::Database {
+                    again.extend(row.parent.clone());
+                }
             }
             if self.explorer.expanded.contains(&entry.key) {
                 open.insert(entry.key.clone());
@@ -671,12 +761,42 @@ impl DatabaseView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.reveal_object(database, Kind::Table, schema, name, window, cx);
+    }
+
+    /// The same, to a table or a view.
+    pub(super) fn reveal_object(
+        &mut self,
+        database: String,
+        kind: Kind,
+        schema: String,
+        name: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let object = Object {
-            kind: Kind::Table,
+            kind,
             schema,
             name,
             parent: None,
         };
+        self.reveal(Reveal { database, object }, window, cx);
+    }
+
+    /// The same, to a database.
+    pub(super) fn reveal_database(
+        &mut self,
+        name: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let object = Object {
+            kind: Kind::Database,
+            schema: String::new(),
+            name: name.clone(),
+            parent: None,
+        };
+        let database = name;
         self.reveal(Reveal { database, object }, window, cx);
     }
 

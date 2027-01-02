@@ -470,14 +470,7 @@ fn the_shown_result_is_copied_and_exported(cx: &mut TestAppContext) {
         view.show_result(view.query().id, 1, window, cx);
     });
     cx.run_until_parked();
-    let status = view.read_with(cx, |view, cx| {
-        let results = &view.query().results;
-        crate::features::database::results::outcome(results.finished.as_ref().unwrap(), results, cx)
-    });
-    assert!(
-        status.ends_with("0.02 s") && status.starts_with('4'),
-        "{status}"
-    );
+    assert!(cx.debug_bounds("database-bar-rows: 4 rows").is_some());
 
     click(cx, "database-copy");
     let copied = cx.read_from_clipboard().and_then(|item| item.text());
@@ -683,7 +676,7 @@ fn what_is_shared_is_what_the_filter_leaves(cx: &mut TestAppContext) {
         "id\tnombre\n1\tAna\n2\tJosé\n3\tNULL"
     );
     filter(cx, "JOSÉ");
-    assert!(cx.debug_bounds("1 of 3 rows · 0.02 s").is_some());
+    assert!(cx.debug_bounds("database-outcome: 1 of 3 rows").is_some());
     assert_eq!(copied(cx, "database-copy"), "id\tnombre\n2\tJosé");
     let folder = temp.connections().parent().unwrap().to_owned();
     let to = folder.join("r.csv");
@@ -730,6 +723,241 @@ fn what_is_shared_is_what_the_filter_leaves(cx: &mut TestAppContext) {
     filter(cx, "José");
     answered(&view, cx, &server);
     assert!(copied(cx, "database-copy").contains("Ana"));
+}
+
+/// Drag the header of a grid's column over another's, past its middle.
+pub(in crate::features::database) fn drag_header(
+    cx: &mut VisualTestContext,
+    from: &'static str,
+    over: &'static str,
+) {
+    let start = cx.debug_bounds(from).unwrap().center();
+    let to = cx.debug_bounds(over).unwrap();
+    let right = start.x < to.center().x;
+    let past = if right { px(6.) } else { px(-6.) };
+    let end = gpui_kit::point(to.center().x + past, to.center().y);
+    let (left, none) = (gpui_kit::MouseButton::Left, gpui_kit::Modifiers::none());
+    cx.simulate_mouse_down(start, left, none);
+    for at in [start + gpui_kit::point(past, px(0.)), end, end] {
+        cx.simulate_mouse_move(at, left, none);
+    }
+    cx.simulate_mouse_up(end, left, none);
+    cx.run_until_parked();
+}
+
+fn selected(
+    view: &Entity<DatabaseView>,
+    cx: &VisualTestContext,
+) -> Option<(gentle_core::sql::rows::Row, Option<usize>)> {
+    view.read_with(cx, |view, cx| view.selected_cell(cx))
+}
+
+#[gpui_kit::test]
+fn a_header_sorts_up_then_down_then_not_at_all(cx: &mut TestAppContext) {
+    use gentle_core::sql::rows::Row;
+    let temp = Temp::new();
+    let (view, cx, server, _dialed) = start(cx, &temp);
+    answered(&view, cx, &server);
+    let names = |cx: &mut VisualTestContext| {
+        let text = copied(cx, "database-copy");
+        let rows = text.lines().skip(1);
+        rows.map(|row| row.split('\t').next_back().unwrap().to_owned())
+            .collect::<Vec<_>>()
+    };
+    let own = ["Ana", "José", "NULL"];
+    click(cx, "database-cell-0-2");
+    click(cx, "database-header-2");
+    assert_eq!(names(cx), ["NULL", "Ana", "José"]);
+    // Each keeps the number of its place in the result, and nothing stays
+    // selected that could be another's now.
+    view.read_with(cx, |view, cx| {
+        let grid = view.query().results.grid().unwrap().read(cx).delegate();
+        assert_eq!(grid.row(0), Some(Row::Shown(2)));
+        assert_eq!(grid.find(Row::Shown(0)), Some(1));
+    });
+    assert_eq!(selected(&view, cx), None);
+    assert!(cx.debug_bounds("database-outcome: 3 of 3 rows").is_none());
+    click(cx, "database-cell-0-1");
+    cx.simulate_keystrokes(key("cmd-c", "ctrl-c"));
+    let cell = cx.read_from_clipboard().and_then(|item| item.text());
+    assert_eq!(cell.as_deref(), Some("3"));
+    click(cx, "database-header-2");
+    assert_eq!(names(cx), ["José", "Ana", "NULL"]);
+    click(cx, "database-header-2");
+    assert_eq!(names(cx), own);
+
+    // One column at a time: another starts over, and so does the first.
+    click(cx, "database-header-2");
+    click(cx, "database-header-1");
+    assert_eq!(names(cx), own);
+    click(cx, "database-header-1");
+    assert_eq!(names(cx), ["NULL", "José", "Ana"]);
+    // The rows' number sorts nothing.
+    click(cx, "database-header-0");
+    assert_eq!(names(cx), ["NULL", "José", "Ana"]);
+    click(cx, "database-header-2");
+    assert_eq!(names(cx), ["NULL", "Ana", "José"]);
+
+    // Another result has its own, and a new run starts without one.
+    let show = |cx: &mut VisualTestContext, at: usize| {
+        view.update_in(cx, |view, window, cx| {
+            view.show_result(view.query().id, at, window, cx);
+        });
+        cx.run_until_parked();
+    };
+    show(cx, 1);
+    assert_eq!(names(cx), ["Ana", "Eva"]);
+    show(cx, 0);
+    assert_eq!(names(cx), ["NULL", "Ana", "José"]);
+    answered(&view, cx, &server);
+    assert_eq!(names(cx), own);
+}
+
+#[gpui_kit::test]
+fn the_filter_and_the_sort_go_together_in_any_order(cx: &mut TestAppContext) {
+    let temp = Temp::new();
+    let (view, cx, server, _dialed) = start(cx, &temp);
+    answered(&view, cx, &server);
+    click(cx, "database-header-1");
+    click(cx, "database-header-1");
+    filter(cx, "n");
+    assert_eq!(copied(cx, "database-copy"), "id\tnombre\n3\tNULL\n1\tAna");
+    assert!(cx.debug_bounds("database-outcome: 2 of 3 rows").is_some());
+    // Sorted with the filter on.
+    click(cx, "database-header-2");
+    click(cx, "database-header-2");
+    assert_eq!(copied(cx, "database-copy"), "id\tnombre\n1\tAna\n3\tNULL");
+    // Without the filter, the sort stays.
+    click(cx, "database-filter");
+    cx.simulate_keystrokes("escape");
+    settle(cx);
+    assert_eq!(
+        copied(cx, "database-copy"),
+        "id\tnombre\n2\tJosé\n1\tAna\n3\tNULL"
+    );
+}
+
+#[gpui_kit::test]
+fn a_moved_column_takes_its_values_everywhere(cx: &mut TestAppContext) {
+    use gentle_core::sql::rows::Row;
+    let temp = Temp::new();
+    let (view, cx, server, _dialed) = start(cx, &temp);
+    answered(&view, cx, &server);
+    let own = "id\tnombre\n1\tAna\n2\tJosé\n3\tNULL";
+    // The rows' number neither moves nor leaves the first place.
+    drag_header(cx, "database-header-0", "database-header-2");
+    drag_header(cx, "database-header-2", "database-header-0");
+    assert_eq!(copied(cx, "database-copy"), own);
+
+    click(cx, "database-cell-1-1");
+    let was = selected(&view, cx);
+    assert_eq!(was, Some((Row::Shown(1), Some(0))));
+    drag_header(cx, "database-header-1", "database-header-2");
+    // Dragging didn't sort, and the same cell is selected.
+    let moved = "nombre\tid\nAna\t1\nJosé\t2\nNULL\t3";
+    assert_eq!(copied(cx, "database-copy"), moved);
+    assert_eq!(selected(&view, cx), was);
+    cx.update(|window, cx| {
+        let grid = view.read(cx).query().results.grid().unwrap().clone();
+        gpui_kit::Focusable::focus_handle(&grid, cx).focus(window, cx);
+    });
+    cx.simulate_keystrokes(key("cmd-c", "ctrl-c"));
+    let cell = cx.read_from_clipboard().and_then(|item| item.text());
+    assert_eq!(cell.as_deref(), Some("2"));
+
+    // Sorted by the column that is under the click now.
+    click(cx, "database-header-1");
+    let sorted = "nombre\tid\nNULL\t3\nAna\t1\nJosé\t2";
+    assert_eq!(copied(cx, "database-copy"), sorted);
+    let to = temp.connections().with_file_name("r.csv");
+    click(cx, "database-csv");
+    cx.simulate_new_path_selection(|_| Some(to.clone()));
+    cx.run_until_parked();
+    assert_eq!(
+        std::fs::read_to_string(&to).unwrap(),
+        "\u{feff}nombre,id\r\n,3\r\nAna,1\r\nJosé,2\r\n"
+    );
+    // The menu's Copy value and Copy row.
+    for (keys, text) in [("down enter", "Ana"), ("down down enter", "Ana\t1")] {
+        let cell = cx.debug_bounds("database-cell-1-1").unwrap().center();
+        cx.simulate_mouse_down(cell, gpui_kit::MouseButton::Right, Default::default());
+        cx.simulate_mouse_up(cell, gpui_kit::MouseButton::Right, Default::default());
+        cx.run_until_parked();
+        cx.simulate_keystrokes(keys);
+        cx.run_until_parked();
+        let copied = cx.read_from_clipboard().and_then(|item| item.text());
+        assert_eq!(copied.as_deref(), Some(text));
+    }
+
+    // And back, with a new run in the result's own order.
+    drag_header(cx, "database-header-2", "database-header-1");
+    assert!(copied(cx, "database-copy").starts_with("id\tnombre\n3\tNULL"));
+    drag_header(cx, "database-header-2", "database-header-1");
+    answered(&view, cx, &server);
+    assert_eq!(copied(cx, "database-copy"), own);
+}
+
+/// The events of a click, or of the second one of a double click.
+pub(in crate::features::database) fn press(
+    at: gpui_kit::Point<gpui_kit::Pixels>,
+    button: gpui_kit::MouseButton,
+    click_count: usize,
+) -> [gpui_kit::PlatformInput; 2] {
+    use gpui_kit::{MouseDownEvent, MouseUpEvent, PlatformInput};
+    [
+        PlatformInput::MouseDown(MouseDownEvent {
+            button,
+            position: at,
+            click_count,
+            ..Default::default()
+        }),
+        PlatformInput::MouseUp(MouseUpEvent {
+            button,
+            position: at,
+            click_count,
+            ..Default::default()
+        }),
+    ]
+}
+
+#[gpui_kit::test]
+fn a_header_painted_for_another_result_sorts_nothing(cx: &mut TestAppContext) {
+    let temp = Temp::new();
+    let (view, cx, server, _dialed) = start(cx, &temp);
+    answered(&view, cx, &server);
+    let at = cx.debug_bounds("database-header-2").unwrap().center();
+    // The other result only has one column.
+    cx.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            view.show_result(view.query().id, 1, window, cx);
+        });
+        for event in press(at, gpui_kit::MouseButton::Left, 1) {
+            window.dispatch_event(event, cx);
+        }
+    });
+    cx.run_until_parked();
+    assert_eq!(copied(cx, "database-copy"), "name\nAna\nEva");
+}
+
+#[gpui_kit::test]
+fn a_header_is_still_resized_by_its_edge(cx: &mut TestAppContext) {
+    let temp = Temp::new();
+    let (view, cx, server, _dialed) = start(cx, &temp);
+    answered(&view, cx, &server);
+    let own = copied(cx, "database-copy");
+    let header = cx.debug_bounds("database-header-1").unwrap();
+    let edge = cx.debug_bounds("database-header-2").unwrap().left() - px(2.);
+    let edge = gpui_kit::point(edge, header.center().y);
+    let to = edge + gpui_kit::point(px(60.), px(0.));
+    let (left, none) = (gpui_kit::MouseButton::Left, gpui_kit::Modifiers::none());
+    cx.simulate_mouse_down(edge, left, none);
+    cx.simulate_mouse_move(edge + gpui_kit::point(px(5.), px(0.)), left, none);
+    cx.simulate_mouse_move(to, left, none);
+    cx.simulate_mouse_up(to, left, none);
+    cx.run_until_parked();
+    let wide = cx.debug_bounds("database-header-1").unwrap().size.width;
+    assert!(wide > header.size.width + px(50.), "{wide}");
+    assert_eq!(copied(cx, "database-copy"), own);
 }
 
 #[gpui_kit::test]

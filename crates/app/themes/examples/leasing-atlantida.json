@@ -3,6 +3,7 @@
   "bg": "#1a1416",
   "text": "#f3eeee",
   "accent": "#e8333a",
+  "clearTopBar": true,
   "background": {
     "scene": "leasing-atlantida",
     "sky": [

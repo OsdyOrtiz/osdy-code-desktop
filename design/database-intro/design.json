@@ -1,0 +1,28 @@
+{
+  "title": "Inicio de Base de datos · Osdy SQL Management",
+  "brief": "Una intro propia para el gestor de base de datos, como las del agente y la terminal: el mapache y el nombre «Osdy SQL Management» con su animación, sobre la lista de conexiones y sin retrasar su uso.",
+  "feature": "odd/tasks/database-intro.md",
+  "artboards": [
+    {
+      "file": "01-la-consulta.html",
+      "title": "La consulta que lo nombra",
+      "tradeoff": "El mapache ejecuta una consulta y el resultado es el nombre. Explica bien qué es la pantalla y su final es el más sobrio; pide leer una consulta y una tabla en dos segundos, así que puede cansar antes.",
+      "width": 1280,
+      "height": 820
+    },
+    {
+      "file": "02-el-cilindro.html",
+      "title": "El mapache en el cilindro",
+      "tradeoff": "Se entiende que es una base de datos sin leer nada y deja un logo propio del gestor; suma un segundo logo del mapache junto al redondo de siempre.",
+      "width": 1280,
+      "height": 820
+    },
+    {
+      "file": "03-el-join.html",
+      "title": "El JOIN",
+      "tradeoff": "El nombre nace de un JOIN entre tres tablas y queda una relación viva debajo. Es la que más habla de SQL, pero también la más cargada y la que más trabajo da llevar a la app.",
+      "width": 1280,
+      "height": 820
+    }
+  ]
+}

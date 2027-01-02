@@ -3,6 +3,7 @@
   "bg": "#0f3a44",
   "text": "#e3f6f2",
   "accent": "#5fd0b8",
+  "clearTopBar": true,
   "background": {
     "scene": "honu-lagoon",
     "sky": [

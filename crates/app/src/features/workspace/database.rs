@@ -131,6 +131,12 @@ impl Workspace {
                 window.activate_window();
                 self.open_providers(window, cx);
             }
+            AgentEvent::OpenMemory(target) => {
+                // Here too. Its project goes with it: the folder is for Sync.
+                window.activate_window();
+                let folder = self.active_cwd(cx).or_else(std::env::home_dir);
+                self.open_memory(folder.unwrap_or_default(), target.clone(), window, cx);
+            }
             AgentEvent::Notice { level, message } => {
                 let (level, message) = (*level, message.clone());
                 self.notices.update(cx, |store, cx| {
@@ -847,7 +853,11 @@ mod tests {
         cx.run_until_parked();
         let work = |cx: &mut VisualTestContext| cx.update(|_, cx| screen.read(cx).work(cx));
 
+        // Under the title bar in both windows, off it while it has a color.
+        let top = px(super::render::TITLE_BAR_HEIGHT + super::render::bar_gap());
+        assert_eq!(cx.debug_bounds("database-screen").unwrap().top(), top);
         let mut popup = detach(&ws, cx);
+        assert_eq!(popup.debug_bounds("database-screen").unwrap().top(), top);
         // One of them is where `open` made the workspace.
         assert_eq!(cx.update(|_, cx| cx.windows().len()), 3);
         assert!(drawn(&mut popup, "database-screen") && !drawn(cx, "database-screen"));

@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use gentle_core::sql::agent::{self, Sample};
 use gentle_core::sql::batches::split;
@@ -14,13 +14,15 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenuItem};
-use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::table::{Column, DataTable, TableDelegate, TableEvent, TableState};
 use gpui_kit::component::{Disableable as _, Icon, Selectable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+pub(super) use self::sort::Arranged;
+use self::sort::{Sort, follow_column};
 use super::agent::Shared;
+use super::chart::{Charting, Kept};
 use super::driver::{self, Finished};
 use super::edits::{
     Edits, KeepAndDown, KeepAndLeft, KeepAndNext, KeepAndPrevious, KeepAndRight, KeepAndUp, Mode,
@@ -32,13 +34,18 @@ use super::view::{CopyCell, DatabaseView, GRID, ViewEvent};
 use crate::shared::i18n::t;
 use crate::shared::ui;
 
+mod sort;
+#[cfg(test)]
+mod tests;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Tab {
     Results,
     Messages,
+    Plan,
 }
 
-const TABS: [Tab; 2] = [Tab::Results, Tab::Messages];
+const TABS: [Tab; 3] = [Tab::Results, Tab::Messages, Tab::Plan];
 
 /// The script of a run, and the server it ran on.
 #[derive(Clone)]
@@ -97,6 +104,8 @@ pub(super) struct Results {
     batch: Option<Source>,
     /// How each of `sets` that was shown is drawn, by its place.
     drawn: HashMap<usize, Drawn>,
+    /// How the last results in each place were charted.
+    charted: HashMap<usize, Kept>,
     pub(super) messages: Vec<Entry>,
     list: ListState,
     pub(super) finished: Option<Finished>,
@@ -106,6 +115,11 @@ pub(super) struct Results {
 pub(super) struct Drawn {
     pub(super) grid: Entity<TableState<Grid>>,
     pub(super) filter: Filter,
+    pub(super) chart: Charting,
+    /// Its rows are being sorted. Dropping it ignores the answer.
+    sorting: Option<Task<()>>,
+    /// Other rows are about to take the place of its own.
+    pub(super) replacing: Option<Task<()>>,
     pub(super) mode: Mode,
     /// The cell being typed in.
     pub(super) typing: Option<Typing>,
@@ -139,6 +153,7 @@ impl Results {
             ran: None,
             batch: None,
             drawn: HashMap::new(),
+            charted: HashMap::new(),
             messages: Vec::new(),
             list: ListState::new(0, ListAlignment::Top, px(200.)),
             finished: None,
@@ -147,9 +162,14 @@ impl Results {
 
     /// A new run starts; the tab stays until it has something to show.
     pub(super) fn start(&mut self, ran: Ran) {
+        let mut charted = std::mem::take(&mut self.charted);
+        for (at, drawn) in &self.drawn {
+            charted.insert(*at, drawn.chart.keep(&self.sets[*at]));
+        }
         *self = Self {
             tab: self.tab,
             ran: Some(ran),
+            charted,
             ..Self::new()
         };
     }
@@ -168,6 +188,11 @@ impl Results {
     /// What gave the shown result.
     pub(super) fn source(&self) -> Option<&Source> {
         self.sources.get(self.shown)?.as_ref()
+    }
+
+    /// How the shown result is drawn.
+    pub(super) fn drawn_now(&self) -> Option<&Drawn> {
+        self.drawn.get(&self.shown)
     }
 
     pub(super) fn mode(&self) -> Option<&Mode> {
@@ -246,7 +271,8 @@ impl Results {
         Some(self.grid()?.read(cx).delegate().sample())
     }
 
-    /// Tells what the shown result's filter leaves from what it left before.
+    /// Tells what the shown result's filter leaves, and how it is sorted, from
+    /// what was before.
     pub(super) fn filtering(&self) -> Option<usize> {
         Some(self.drawn.get(&self.shown)?.filter.changes)
     }
@@ -280,18 +306,38 @@ pub(super) fn preview(value: &str) -> String {
     text
 }
 
-/// The grid's rows. Its first column is the row's number, so the result's
-/// column `n` is the grid's `n + 1`.
+/// The grid's rows and columns. The kit counts both as they are seen; what is
+/// theirs (values, types, changes) goes by the result's. [`Grid::row`] and
+/// [`Grid::data_column`] go from one to the other, and [`Grid::find`] and
+/// [`Grid::view_column`] back.
 pub(super) struct Grid {
     pub(super) set: Arc<ResultSet>,
+    /// The row number's and then the result's, in its order.
     columns: Vec<Column>,
+    /// The result's columns in the order they are seen, after the row's number.
+    order: Vec<usize>,
     /// Whether the cells being drawn are the header's.
     in_header: bool,
     /// What the filter leaves; `None`: every row.
     left: Option<Left>,
+    sort: Option<Sort>,
+    /// Every row as `sort` has them, once found out.
+    sorted: Option<Arc<Vec<usize>>>,
+    /// What both leave, in the order it is seen; `None`: the result's own.
+    rows: Option<Arc<Vec<usize>>>,
     /// While its rows can be changed.
     pub(super) edits: Option<Edits>,
     view: WeakEntity<DatabaseView>,
+}
+
+/// A row of a result, or a cell of it, as it was painted: what a press there
+/// is for, whatever the grid has in that place by then.
+#[derive(Clone)]
+struct Painted {
+    set: Weak<ResultSet>,
+    row: Row,
+    /// The result's; `None` is the row's number.
+    column: Option<usize>,
 }
 
 /// What a cell shows.
@@ -315,6 +361,7 @@ impl Grid {
         let mut columns = vec![
             column("#".into(), "#".into(), digits.max(2))
                 .fixed_left()
+                .movable(false)
                 .resizable(false)
                 .selectable(false),
         ];
@@ -326,8 +373,8 @@ impl Grid {
                         .as_deref()
                         .map_or(4, |v| v.chars().take(100).count())
                 })
-                // Its header also has the kit's room for a sort icon.
-                .chain([name.chars().count() + 1])
+                // Its header also has an arrow when it is sorted.
+                .chain([name.chars().count() + 3])
                 .max();
             let (least, most) = COLUMN_CHARS;
             let chars = chars.unwrap_or_default().clamp(least, most);
@@ -339,10 +386,14 @@ impl Grid {
             }
         }));
         Self {
+            order: (0..set.columns.len()).collect(),
             set,
             columns,
             in_header: false,
             left: None,
+            sort: None,
+            sorted: None,
+            rows: None,
             edits: None,
             view,
         }
@@ -351,16 +402,51 @@ impl Grid {
     /// What isn't written yet stays, whatever the filter looks for.
     pub(super) fn leave(&mut self, left: Option<Left>) {
         self.left = left;
-        let (Some(left), Some(edits)) = (&mut self.left, &self.edits) else {
-            return;
+        if let (Some(left), Some(edits)) = (&mut self.left, &self.edits) {
+            let all: BTreeSet<usize> = left.rows.iter().copied().chain(edits.changed()).collect();
+            left.rows = Arc::new(all.into_iter().collect());
+        }
+        self.arrange();
+    }
+
+    /// The result's column that the grid has at `column`; `None` for the row's
+    /// number.
+    pub(super) fn data_column(&self, column: usize) -> Option<usize> {
+        self.order.get(column.checked_sub(1)?).copied()
+    }
+
+    /// Where the grid has the result's `column`.
+    pub(super) fn view_column(&self, column: usize) -> Option<usize> {
+        Some(self.order.iter().position(|at| *at == column)? + 1)
+    }
+
+    fn painted(&self, row: Row, column: Option<usize>) -> Painted {
+        Painted {
+            set: Arc::downgrade(&self.set),
+            row,
+            column,
+        }
+    }
+
+    fn is_of(&self, set: &Weak<ResultSet>) -> bool {
+        Arc::as_ptr(&self.set) == set.as_ptr()
+    }
+
+    /// Where the grid has now what was painted, if it still does.
+    fn place(&self, painted: &Painted) -> Option<(usize, usize)> {
+        if !self.is_of(&painted.set) {
+            return None;
+        }
+        let column = match painted.column {
+            Some(column) => self.view_column(column)?,
+            None => 0,
         };
-        let all: BTreeSet<usize> = left.rows.iter().copied().chain(edits.changed()).collect();
-        left.rows = Arc::new(all.into_iter().collect());
+        Some((self.find(painted.row)?, column))
     }
 
     /// The result's rows that are shown.
     fn shown(&self) -> usize {
-        (self.left.as_ref()).map_or(self.set.rows.len(), |left| left.rows.len())
+        (self.rows.as_ref()).map_or(self.set.rows.len(), |rows| rows.len())
     }
 
     fn added(&self) -> impl Iterator<Item = Row> {
@@ -378,16 +464,16 @@ impl Grid {
         if at >= shown {
             return self.added().nth(at - shown);
         }
-        Some(Row::Shown(match &self.left {
-            Some(left) => *left.rows.get(at)?,
+        Some(Row::Shown(match &self.rows {
+            Some(rows) => *rows.get(at)?,
             None => at,
         }))
     }
 
     /// Where the grid has `row`.
     pub(super) fn find(&self, row: Row) -> Option<usize> {
-        match (row, &self.left) {
-            (Row::Shown(at), Some(left)) => left.rows.binary_search(&at).ok(),
+        match (row, &self.rows) {
+            (Row::Shown(at), Some(rows)) => rows.iter().position(|row| *row == at),
             (Row::Shown(at), None) => Some(at),
             (Row::Added(_), _) => {
                 let at = self.added().position(|added| added == row)?;
@@ -419,8 +505,22 @@ impl Grid {
     pub(super) fn part(&self) -> Part {
         Part {
             set: self.set.clone(),
-            rows: self.left.as_ref().map(|left| left.rows.clone()),
+            rows: self.rows.clone(),
+            filtered: self.left.is_some(),
+            columns: self.order.clone(),
             changes: None,
+        }
+    }
+
+    /// What a chart of it is of: what the grid shows, whatever its order.
+    pub(super) fn charted(&self) -> Part {
+        let edits = self.edits.as_ref().map(|edits| &edits.changes);
+        Part {
+            set: self.set.clone(),
+            rows: self.left.as_ref().map(|left| left.rows.clone()),
+            filtered: self.left.is_some(),
+            columns: (0..self.set.columns.len()).collect(),
+            changes: edits.filter(|changes| !changes.is_empty()).cloned(),
         }
     }
 
@@ -431,8 +531,9 @@ impl Grid {
             filtered: self.left.is_some(),
             unwritten: (self.edits.as_ref()).is_some_and(|edits| !edits.changes.is_empty()),
         };
-        agent::share_rows(&self.set.columns, shown, |row, column| {
-            self.current(self.row(row)?, column)
+        let names = self.order.iter().map(|at| self.set.columns[*at].clone());
+        agent::share_rows(&names.collect::<Vec<_>>(), shown, |row, at| {
+            self.current(self.row(row)?, self.order[at])
         })
     }
 
@@ -444,33 +545,32 @@ impl Grid {
         }
     }
 
-    /// A row as text to paste.
-    fn line(&self, row: usize) -> Option<String> {
-        let row = self.row(row)?;
-        let mut line = ResultSet::new(self.set.columns.clone());
-        let columns = 0..self.set.columns.len();
-        line.push(
-            columns
-                .map(|at| self.current(row, at).map(str::to_owned))
-                .collect(),
-        );
+    /// A row as text to paste, while the grid has it.
+    fn line(&self, painted: &Painted) -> Option<String> {
+        self.place(painted)?;
+        let mut line = ResultSet::default();
+        let value = |at: &usize| self.current(painted.row, *at).map(str::to_owned);
+        line.push(self.order.iter().map(value).collect());
         Some(line.tsv(0..1, false))
     }
 
     /// A cell of `column`, whose text ends where its numbers do.
     fn cell(&self, column: usize) -> Div {
-        let numbers = column == 0 || self.set.is_number(column - 1);
+        let numbers = (self.data_column(column)).is_none_or(|at| self.set.is_number(at));
         cell().when(numbers, |cell| cell.justify_end())
     }
 
-    /// The whole value of the grid's cell; `None` for the row's number.
+    /// The whole value of a cell, by the result's column.
+    fn text(&self, row: Row, column: usize) -> Option<&str> {
+        Some(match self.cell_of(row, column)? {
+            Shown::Value(value) => value.unwrap_or("NULL"),
+            Shown::Default => "",
+        })
+    }
+
+    /// The same of the grid's cell; `None` for the row's number.
     pub(super) fn value(&self, row: usize, column: usize) -> Option<&str> {
-        Some(
-            match self.cell_of(self.row(row)?, column.checked_sub(1)?)? {
-                Shown::Value(value) => value.unwrap_or("NULL"),
-                Shown::Default => "",
-            },
-        )
+        self.text(self.row(row)?, self.data_column(column)?)
     }
 
     fn export(&self, format: Format, window: &mut Window, cx: &mut App) {
@@ -478,8 +578,9 @@ impl Grid {
         let _ = (self.view).update(cx, |view, cx| view.export(part, format, window, cx));
     }
 
-    pub(super) fn copy(&self, row: usize, column: usize, cx: &mut App) {
-        if let Some(value) = self.value(row, column) {
+    fn copy(&self, painted: &Painted, cx: &mut App) {
+        let here = self.place(painted).and(painted.column);
+        if let Some(value) = here.and_then(|column| self.text(painted.row, column)) {
             cx.write_to_clipboard(ClipboardItem::new_string(value.to_owned()));
         }
     }
@@ -505,18 +606,33 @@ impl TableDelegate for Grid {
     }
 
     fn column(&self, column: usize, _: &App) -> Column {
-        self.columns[column].clone()
+        let at = self.data_column(column).map_or(0, |at| at + 1);
+        self.columns[at].clone()
+    }
+
+    /// The kit keeps the row's number, which is fixed, out of it.
+    fn move_column(
+        &mut self,
+        from: usize,
+        to: usize,
+        _: &mut Window,
+        _: &mut Context<TableState<Self>>,
+    ) {
+        if let (Some(from), Some(to)) = (from.checked_sub(1), to.checked_sub(1)) {
+            let column = self.order.remove(from);
+            self.order.insert(to, column);
+        }
     }
 
     fn render_th(
         &mut self,
         column: usize,
         _: &mut Window,
-        _: &mut Context<TableState<Self>>,
+        cx: &mut Context<TableState<Self>>,
     ) -> impl IntoElement {
         self.in_header = true;
-        // The kit leaves room after it for a sort icon, in its own color: the
-        // header's goes over it, up to the column's edge, which clips it.
+        // The kit leaves room after it for its own sort icon, in its own color:
+        // the header's goes over it, up to the column's edge, which clips it.
         let ground = div()
             .absolute()
             .top_0()
@@ -524,12 +640,15 @@ impl TableDelegate for Grid {
             .left_0()
             .right(rems(-1.))
             .bg(ui::popover_bg());
+        let from = self.data_column(column);
         let locked = self.edits.as_ref().and_then(|edits| {
-            let to = edits.editable.columns.get(column.checked_sub(1)?)?;
+            let to = edits.editable.columns.get(from?)?;
             (!to.editable).then(|| read_only(to, &edits.editable.table))
         });
+        let name = self.column(column, cx).name;
         self.cell(column)
             .id(("database-column", column))
+            .debug_selector(move || format!("database-header-{column}"))
             .relative()
             .text_color(ui::muted())
             .child(ground)
@@ -537,12 +656,8 @@ impl TableDelegate for Grid {
                 cell.italic()
                     .tooltip(move |window, cx| ui::tooltip(why.clone()).build(window, cx))
             })
-            .child(
-                div()
-                    .relative()
-                    .truncate()
-                    .child(self.columns[column].name.clone()),
-            )
+            .child(div().relative().truncate().child(name.clone()))
+            .when_some(from, |cell, from| self.sortable(cell, from, &name))
     }
 
     fn render_td(
@@ -557,10 +672,18 @@ impl TableDelegate for Grid {
             return div().into_any_element();
         };
         let state = cx.weak_entity();
-        let select = cx.listener(move |table, _: &MouseDownEvent, _, cx| {
-            table.set_selected_cell(row, column, cx);
+        let from = self.data_column(column);
+        let painted = self.painted(at, from);
+        let select = cx.listener({
+            let painted = painted.clone();
+            move |table, _: &MouseDownEvent, _, cx| {
+                if let Some((row, column)) = table.delegate().place(&painted) {
+                    table.set_selected_cell(row, column, cx);
+                }
+            }
         });
-        let Some(from) = column.checked_sub(1) else {
+        let click = clicked(state.clone(), painted.clone());
+        let Some(from) = from else {
             let mark = self.edits.as_ref().and_then(|edits| mark(edits, at));
             let number = match at {
                 Row::Shown(place) => (place + 1).to_string(),
@@ -569,18 +692,19 @@ impl TableDelegate for Grid {
             let cell = self
                 .cell(column)
                 .text_color(ui::muted())
+                .id(("database-row", row))
                 .debug_selector(move || format!("database-row-{row}"))
                 .map(|cell| match mark {
                     Some((icon, tone)) => cell.child(Icon::new(icon).xsmall().text_color(tone)),
                     None => cell.child(number),
-                });
+                })
+                .on_click(click);
             if self.edits.is_none() {
                 return cell.into_any_element();
             }
             return cell
-                .id(("database-row", row))
                 .on_mouse_down(MouseButton::Right, select)
-                .context_menu(move |menu, _, cx| row_menu(menu, &state, row, None, cx))
+                .context_menu(move |menu, _, cx| row_menu(menu, &state, &painted, cx))
                 .into_any_element();
         };
         if let Some((_, _, input)) = (self.edits.as_ref())
@@ -639,10 +763,11 @@ impl TableDelegate for Grid {
             })
             .when(wrong, |cell| cell.border_1().border_color(ui::danger()))
             .child(div().truncate().child(text))
+            .on_click(click)
             .on_mouse_down(MouseButton::Right, select)
             .context_menu(move |menu, _, cx| {
-                let menu = cell_menu(menu, state.clone(), row, column);
-                row_menu(menu, &state, row, Some(from), cx)
+                let menu = cell_menu(menu, state.clone(), &painted);
+                row_menu(menu, &state, &painted, cx)
             })
             .into_any_element()
     }
@@ -696,9 +821,33 @@ impl TableDelegate for Grid {
 
 type Menu = gpui_kit::component::menu::PopupMenu;
 
-fn cell_menu(menu: Menu, state: WeakEntity<TableState<Grid>>, row: usize, column: usize) -> Menu {
-    let item = |label: &'static str, act: fn(&Grid, usize, usize, &mut Window, &mut App)| {
-        let state = state.clone();
+/// A click selects the cell, and another on the same one opens it. In place of
+/// the kit's own, which go by the place.
+fn clicked(
+    state: WeakEntity<TableState<Grid>>,
+    painted: Painted,
+) -> impl Fn(&ClickEvent, &mut Window, &mut App) {
+    move |event, window, cx| {
+        cx.stop_propagation();
+        let opens = state.update(cx, |table, cx| {
+            let place = table.delegate().place(&painted)?;
+            let again = event.click_count() == 2 && table.selected_cell() == Some(place);
+            table.set_selected_cell(place.0, place.1, cx);
+            again.then(|| table.delegate().view.clone())
+        });
+        if let (Ok(Some(view)), Some(column)) = (opens, painted.column) {
+            let _ = view.update(cx, |view, cx| {
+                if view.has(&painted, cx) {
+                    view.open_cell(painted.row, column, None, window, cx);
+                }
+            });
+        }
+    }
+}
+
+fn cell_menu(menu: Menu, state: WeakEntity<TableState<Grid>>, painted: &Painted) -> Menu {
+    let item = |label: &'static str, act: fn(&Grid, &Painted, &mut Window, &mut App)| {
+        let (state, painted) = (state.clone(), painted.clone());
         PopupMenuItem::new(t(label)).on_click(move |_, window, cx| {
             if let Some(state) = state.upgrade() {
                 // The entity can't be read while `act` changes the app.
@@ -706,58 +855,61 @@ fn cell_menu(menu: Menu, state: WeakEntity<TableState<Grid>>, row: usize, column
                 let grid = Grid {
                     set: grid.set.clone(),
                     columns: Vec::new(),
+                    order: grid.order.clone(),
                     in_header: false,
                     left: grid.left.clone(),
+                    sort: grid.sort,
+                    sorted: grid.sorted.clone(),
+                    rows: grid.rows.clone(),
                     edits: grid.edits.clone(),
                     view: grid.view.clone(),
                 };
-                act(&grid, row, column, window, cx);
+                act(&grid, &painted, window, cx);
             }
         })
     };
-    menu.item(item("Copy value", |grid, row, column, _, cx| {
-        grid.copy(row, column, cx)
+    menu.item(item("Copy value", |grid, painted, _, cx| {
+        grid.copy(painted, cx)
     }))
-    .item(item("Copy row", |grid, row, _, _, cx| {
-        if let Some(text) = grid.line(row) {
+    .item(item("Copy row", |grid, painted, _, cx| {
+        if let Some(text) = grid.line(painted) {
             cx.write_to_clipboard(ClipboardItem::new_string(text));
         }
     }))
-    .item(item("Copy all with headers", |grid, _, _, _, cx| {
+    .item(item("Copy all with headers", |grid, _, _, cx| {
         let part = grid.seen();
         let _ = grid.view.update(cx, |view, cx| view.copy_all(part, cx));
     }))
     .separator()
-    .item(item("Export CSV…", |grid, _, _, window, cx| {
+    .item(item("Export CSV…", |grid, _, window, cx| {
         grid.export(Format::Csv, window, cx);
     }))
-    .item(item("Export Excel…", |grid, _, _, window, cx| {
+    .item(item("Export Excel…", |grid, _, window, cx| {
         grid.export(Format::Excel, window, cx);
     }))
 }
 
 /// What a menu adds while the rows can be changed, for a cell or only for its
 /// row.
-fn row_menu(
-    menu: Menu,
-    state: &WeakEntity<TableState<Grid>>,
-    at: usize,
-    column: Option<usize>,
-    cx: &App,
-) -> Menu {
+fn row_menu(menu: Menu, state: &WeakEntity<TableState<Grid>>, painted: &Painted, cx: &App) -> Menu {
     type Act = Box<dyn Fn(&mut DatabaseView, &mut Window, &mut Context<DatabaseView>)>;
     let Some(state) = state.upgrade() else {
         return menu;
     };
     let grid = state.read(cx).delegate();
-    let (Some(edits), Some(row)) = (&grid.edits, grid.row(at)) else {
+    let (Some(edits), Some(_)) = (&grid.edits, grid.place(painted)) else {
         return menu;
     };
+    let (row, column) = (painted.row, painted.column);
     let view = &grid.view;
     let item = |label: &'static str, act: Act| {
-        let view = view.clone();
+        let (view, painted) = (view.clone(), painted.clone());
         PopupMenuItem::new(t(label)).on_click(move |_, window, cx| {
-            let _ = view.update(cx, |view, cx| act(view, window, cx));
+            let _ = view.update(cx, |view, cx| {
+                if view.has(&painted, cx) {
+                    act(view, window, cx);
+                }
+            });
         })
     };
     let deleted = edits.changes.is_deleted(row);
@@ -788,7 +940,7 @@ fn row_menu(
 }
 
 /// A sentence in the middle of an empty area.
-fn hint(text: impl Into<SharedString>) -> Div {
+pub(super) fn hint(text: impl Into<SharedString>) -> Div {
     div()
         .size_full()
         .flex()
@@ -850,7 +1002,10 @@ impl DatabaseView {
         let source = query.results.batch.clone();
         query.results.sources.push(source);
         if query.results.sets.len() == 1 {
-            query.results.tab = Tab::Results;
+            // It is the plan that was asked for.
+            if query.run.as_ref().is_none_or(|run| run.plans.is_none()) {
+                query.results.tab = Tab::Results;
+            }
             self.show_result(id, 0, window, cx);
         }
     }
@@ -870,7 +1025,9 @@ impl DatabaseView {
             return;
         };
         query.results.shown = at;
+        let charted = query.results.charted.remove(&at);
         query.results.drawn.entry(at).or_insert_with(|| {
+            let chart = Charting::new(charted, &set, cx);
             let grid = Grid::new(set, view, window);
             let grid = cx.new(|cx| {
                 TableState::new(grid, window, cx)
@@ -878,21 +1035,19 @@ impl DatabaseView {
                     .row_header(false)
                     .row_selectable(false)
                     .col_selectable(false)
-                    .col_movable(false)
             });
             let filter = Filter::new(id, at, window, cx);
-            let events = cx.subscribe_in(&grid, window, |this, grid, event, window, cx| {
-                let TableEvent::DoubleClickedCell(at, column) = event else {
-                    return;
-                };
-                let row = grid.read(cx).delegate().row(*at);
-                if let (Some(row), Some(column)) = (row, column.checked_sub(1)) {
-                    this.open_cell(row, column, None, window, cx);
+            let events = cx.subscribe(&grid, |_, grid, event, cx| {
+                if let TableEvent::MoveColumn(from, to) = event {
+                    follow_column(&grid, *from, *to, cx);
                 }
             });
             Drawn {
                 grid,
                 filter,
+                chart,
+                sorting: None,
+                replacing: None,
                 mode: Mode::Off,
                 typing: None,
                 _events: events,
@@ -901,24 +1056,37 @@ impl DatabaseView {
         cx.notify();
     }
 
+    /// Whether the shown grid still has what was painted.
+    fn has(&self, painted: &Painted, cx: &App) -> bool {
+        let grid = self.query().results.grid();
+        grid.is_some_and(|grid| grid.read(cx).delegate().place(painted).is_some())
+    }
+
     fn copy_cell(&mut self, _: &CopyCell, _: &mut Window, cx: &mut Context<Self>) {
         let Some(grid) = self.query().results.grid().cloned() else {
             return;
         };
         grid.update(cx, |grid, cx| {
-            if let Some((row, column)) = grid.selected_cell() {
-                grid.delegate().copy(row, column, cx);
+            let Some((row, column)) = grid.selected_cell() else {
+                return;
+            };
+            let grid = grid.delegate();
+            if let Some(row) = grid.row(row) {
+                grid.copy(&grid.painted(row, grid.data_column(column)), cx);
             }
         });
     }
 
-    pub(super) fn render_results(&self, cx: &mut Context<Self>) -> Div {
+    pub(super) fn render_results(&self, window: &Window, cx: &mut Context<Self>) -> Div {
         let query = self.query();
         let results = &query.results;
+        // In the place of the grid.
+        let chart = results.charting();
+        let grid = results.tab == Tab::Results && chart.is_none();
         let view = cx.weak_entity();
         let tabs = ui::segmented(
             "database-results-tabs",
-            &[t("Results"), t("Messages")],
+            &[t("Results"), t("Messages"), t("Plan")],
             TABS.iter().position(|tab| *tab == results.tab),
             move |at, _, cx| {
                 let _ = view.update(cx, |this, cx| {
@@ -928,6 +1096,7 @@ impl DatabaseView {
             },
         );
         let body = match results.tab {
+            Tab::Results if let Some(chart) = chart => self.render_chart(chart, window, cx),
             Tab::Results => match results.grid() {
                 Some(grid) => div()
                     .size_full()
@@ -978,8 +1147,10 @@ impl DatabaseView {
             )
             .size_full()
             .into_any_element(),
+            Tab::Plan => self.render_plan(cx),
         };
         v_flex()
+            .debug_selector(|| "database-results".into())
             .size_full()
             .min_h_0()
             .child(
@@ -995,24 +1166,32 @@ impl DatabaseView {
                     })
                     .child(tabs)
                     .when(results.tab == Tab::Results, |d| {
-                        d.children(self.render_picker(cx))
+                        d.children(self.render_view_switch(cx))
+                            .children(self.render_picker(cx))
+                    })
+                    .when(results.tab == Tab::Plan, |d| {
+                        d.children(self.render_plan_kind())
                     })
                     .child(div().flex_1())
                     .when(results.tab == Tab::Results, |d| {
                         d.children(self.render_filter(cx))
                     })
-                    .child(self.render_status(cx))
+                    .children(self.render_status(cx))
                     .children(self.render_share_with_assistant(cx))
-                    .when(results.tab == Tab::Results, |d| {
+                    .when(results.tab == Tab::Plan, |d| {
+                        d.children(self.render_plan_actions(cx))
+                    })
+                    .children(self.render_picture_buttons(cx))
+                    .when(grid, |d| {
                         d.child(self.render_edit_toggle(cx))
                             .child(self.render_share(cx))
                     }),
             )
-            .when(results.tab == Tab::Results, |d| {
-                d.children(self.render_edit_bar(cx))
-            })
-            .child(
-                div().flex_1().min_h_0().px_3().pb_2().child(
+            .when(grid, |d| d.children(self.render_edit_bar(cx)))
+            .child(match results.tab {
+                // Only its diagram is in a well.
+                Tab::Plan => div().flex_1().min_h_0().child(body),
+                _ => div().flex_1().min_h_0().px_3().pb_2().child(
                     div()
                         .size_full()
                         .rounded_lg()
@@ -1020,7 +1199,7 @@ impl DatabaseView {
                         .bg(ui::well())
                         .child(body),
                 ),
-            )
+            })
     }
 
     /// Which result of several, and what of it is missing.
@@ -1061,7 +1240,8 @@ impl DatabaseView {
                     })
                 })
         });
-        let cut = set.truncated().then(|| {
+        // The chart says it itself.
+        let cut = (set.truncated() && results.charting().is_none()).then(|| {
             let text = t("Showing the first {shown} of {total} rows")
                 .replace("{shown}", &set.rows.len().to_string())
                 .replace("{total}", &set.total.to_string());
@@ -1075,21 +1255,32 @@ impl DatabaseView {
     }
 
     fn render_message(&mut self, at: usize, cx: &mut Context<Self>) -> AnyElement {
+        match self.query().results.messages.get(at) {
+            None => div().into_any_element(),
+            Some(entry) => Self::render_entry("database-message", at, entry, cx),
+        }
+    }
+
+    pub(super) fn render_entry(
+        name: &'static str,
+        at: usize,
+        entry: &Entry,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let row = div()
-            .id(("database-message", at))
+            .id((name, at))
             .w_full()
             .px_2()
             .py_1()
             .rounded_md()
             .font_family(ui::mono())
             .text_size(ui::code_rems(12.));
-        match self.query().results.messages.get(at) {
-            None => row.into_any_element(),
-            Some(Entry::Affected(rows)) => row
+        match entry {
+            Entry::Affected(rows) => row
                 .text_color(ui::muted())
                 .child(affected(*rows))
                 .into_any_element(),
-            Some(Entry::Said(message)) => {
+            Entry::Said(message) => {
                 let line = message.line.filter(|_| message.error);
                 row.text_color(if message.error {
                     ui::danger()
@@ -1099,7 +1290,7 @@ impl DatabaseView {
                 .children(heading(message).filter(|_| message.error))
                 .child(div().child(SharedString::from(message.text.clone())))
                 .when_some(line, |row, line| {
-                    row.debug_selector(move || format!("database-message-{at}"))
+                    row.debug_selector(move || format!("{name}-{at}"))
                         .cursor_pointer()
                         .hover(|row| row.bg(ui::surface_hover()))
                         .on_click(cx.listener(move |this, _, window, cx| {
@@ -1123,6 +1314,8 @@ impl DatabaseView {
         let (what, shared) = match query.results.tab {
             Tab::Results => (Shared::Result, rows?),
             Tab::Messages => (Shared::Messages, said?),
+            // It has its own button, which asks first.
+            Tab::Plan => return None,
         };
         let tip = t(match (what, shared) {
             (_, true) => "The assistant can read this. Click to stop sharing it.",
@@ -1148,52 +1341,41 @@ impl DatabaseView {
         Some(button)
     }
 
-    /// How the last run went, or goes.
-    fn render_status(&self, cx: &mut Context<Self>) -> Div {
+    /// How the last run went, when it isn't just fine, and the ends of an open
+    /// transaction. The bar under the query has the rest.
+    fn render_status(&self, cx: &mut Context<Self>) -> Option<Div> {
         let query = self.query();
         let results = &query.results;
+        let last = results.finished.as_ref().filter(|_| query.run.is_none());
+        let said = last.and_then(|last| Some((last, outcome(last, results, cx)?)));
+        if said.is_none() && !query.open_transaction {
+            return None;
+        }
         let bar = h_flex()
             .debug_selector(|| "database-status".into())
             .flex_none()
             .gap_2()
             .text_xs()
-            .text_color(ui::muted());
-        let bar = if let Some(run) = &query.run {
-            let seconds = run.started.elapsed().as_secs() * 1000;
-            bar.child(Spinner::new().xsmall())
-                .child(t(if run.stopping {
-                    "Stopping…"
+            .text_color(ui::muted())
+            .children(said.map(|(finished, text)| {
+                let (icon, tone) = if finished.cancelled {
+                    (IconName::Ban, ui::warning())
+                } else if finished.failed {
+                    (IconName::CircleAlert, ui::danger())
                 } else {
-                    "Running…"
-                }))
-                .child(ui::format_duration(seconds))
-                .child(ui::each_second())
-        } else if let Some(finished) = &results.finished {
-            let (icon, tone) = if finished.cancelled {
-                (IconName::Ban, ui::warning())
-            } else if finished.failed {
-                (IconName::CircleAlert, ui::danger())
-            } else {
-                (IconName::CircleCheck, ui::success())
-            };
-            bar.child(Icon::new(icon).xsmall().text_color(tone)).child({
-                let text = outcome(finished, results, cx);
-                div().debug_selector(|| text.clone()).child(text)
-            })
-        } else {
-            bar
-        };
-        bar.when(query.open_transaction, |bar| {
-            let what = t("COMMIT to keep the changes or ROLLBACK to undo them");
-            bar.child(
-                ui::chip(t("Open transaction"), ui::warning())
-                    .id("database-open-transaction")
-                    .debug_selector(|| "database-open-transaction".into())
-                    .flex_none()
-                    .tooltip(move |window, cx| ui::tooltip(what).build(window, cx)),
-            )
-            .children(self.render_transaction_ends(cx))
-        })
+                    (IconName::CircleCheck, ui::success())
+                };
+                let selector = format!("database-outcome: {text}");
+                h_flex()
+                    .debug_selector(move || selector)
+                    .gap_2()
+                    .child(Icon::new(icon).xsmall().text_color(tone))
+                    .child(text)
+            }))
+            .when(query.open_transaction, |bar| {
+                bar.children(self.render_transaction_ends(cx))
+            });
+        Some(bar)
     }
 
     /// Keep what the open transaction did, or undo it.
@@ -1243,26 +1425,29 @@ pub(super) fn seconds(ms: u64) -> String {
     }
 }
 
-/// "10 rows · 0.04 s"
-pub(super) fn outcome(finished: &Finished, results: &Results, cx: &App) -> String {
+/// "Finished with errors · 1 of 3 rows"; `None` when all the rows are there
+/// and nothing went wrong.
+fn outcome(finished: &Finished, results: &Results, cx: &App) -> Option<String> {
     let left = results.part(cx).filter(|_| results.tab == Tab::Results);
+    let left = left.filter(|part| part.filtered);
     let left = left.and_then(|part| Some((part.rows?.len(), part.set.rows.len())));
-    let rows = match left {
-        Some((left, all)) => Some(
-            t("{shown} of {count} rows")
-                .replace("{shown}", &left.to_string())
-                .replace("{count}", &all.to_string()),
-        ),
-        None => (!results.sets.is_empty()).then(|| rows_label(results.rows())),
-    };
+    let left = left.map(|(left, all)| {
+        t("{shown} of {count} rows")
+            .replace("{shown}", &left.to_string())
+            .replace("{count}", &all.to_string())
+    });
     let ended = if finished.cancelled {
         Some(t("Cancelled"))
     } else if finished.failed {
         Some(t("Finished with errors"))
     } else {
-        rows.is_none().then(|| t("Finished"))
+        // The plan's own says it.
+        let quiet = results.tab == Tab::Plan || !results.sets.is_empty();
+        (!quiet).then(|| t("Finished"))
     };
-    let elapsed = seconds(finished.elapsed.as_millis() as u64);
-    let parts = [ended.map(str::to_owned), rows, Some(elapsed)];
-    parts.into_iter().flatten().collect::<Vec<_>>().join(" · ")
+    let parts: Vec<_> = [ended.map(str::to_owned), left]
+        .into_iter()
+        .flatten()
+        .collect();
+    (!parts.is_empty()).then(|| parts.join(" · "))
 }

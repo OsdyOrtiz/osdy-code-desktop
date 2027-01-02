@@ -7,6 +7,7 @@ mod database;
 mod database_agent;
 mod database_design;
 mod database_forms;
+mod database_functions;
 mod database_transfer;
 mod files_git;
 mod genui;
@@ -37,6 +38,7 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
         .or_else(|| database_agent::lookup(en))
         .or_else(|| database_transfer::lookup(en))
         .or_else(|| database_design::lookup(en))
+        .or_else(|| database_functions::lookup(en))
 }
 
 fn common(en: &str) -> Option<&'static str> {

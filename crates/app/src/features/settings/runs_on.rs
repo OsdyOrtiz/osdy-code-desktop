@@ -307,7 +307,7 @@ impl SettingsView {
                 .gap_2()
                 .rounded_md()
                 .cursor_pointer()
-                .when(selected, |d| d.bg(ui::raised()))
+                .when(selected, |d| d.bg(ui::selected()))
                 .when(!selected, |d| d.hover(|s| s.bg(ui::surface_hover())))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.choose_runs_on(

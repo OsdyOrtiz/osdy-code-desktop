@@ -8,12 +8,13 @@ mod offers;
 mod place;
 #[cfg(test)]
 mod tests;
-mod words;
+pub(super) mod words;
 
 use super::batches::split;
 use super::schema::Schema;
 use super::tokens::{reserved, tokens};
 use offers::Offers;
+pub(super) use place::written;
 use place::{Place, Typed};
 use std::ops::Range;
 

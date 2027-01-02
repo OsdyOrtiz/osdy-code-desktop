@@ -4,6 +4,7 @@
 use std::ops::Range;
 
 use gentle_core::sql::agent::{self, Answered, Known, Mode, Request, Run, Screen, Write};
+use gentle_core::sql::connection::Connection;
 use gentle_core::sql::edit::Edit;
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::component::notification::Notification;
@@ -47,6 +48,27 @@ impl Seen {
             selection: editor.selected_range(),
         }
     }
+
+    /// The server and the database are still the ones it read.
+    pub(super) fn is_same_place(&self, view: &Entity<DatabaseView>, cx: &App) -> bool {
+        let of = view.read(cx);
+        self.query.0 == view.entity_id()
+            && self.connection == connection_id(of)
+            && self.database == of.query().database
+    }
+}
+
+/// The connection shown, with its database once it has one; `None` on the page
+/// of connections.
+pub(super) fn place(view: &Entity<DatabaseView>, cx: &App) -> Option<(Connection, Option<String>)> {
+    shown(view, cx)?;
+    let view = view.read(cx);
+    // What it is connected to: a form may have sent the saved one elsewhere.
+    let connection = match &view.link {
+        Link::On { connection, .. } => connection,
+        _ => view.connection.as_ref()?,
+    };
+    Some((connection.clone(), view.query().database.clone()))
 }
 
 fn connection_id(view: &DatabaseView) -> Option<String> {
@@ -98,6 +120,10 @@ pub(super) fn answer(
     cx: &mut App,
 ) -> Result<String, String> {
     match request {
+        // `DatabaseAgent` has them, which has the memory.
+        Request::Start | Request::Recall(_) | Request::Remember(_) => {
+            Err("The Database screen didn't take the request.".into())
+        }
         Request::Screen => Ok(read(view, shares, seen, cx).text()),
         Request::Schema(lookup) => {
             let view = view.read(cx);
@@ -151,6 +177,10 @@ fn read(view: &Entity<DatabaseView>, shares: &Shares, seen: &mut Option<Seen>, c
     let now = Seen::new(place, view, cx);
     screen.database = query.database.clone();
     screen.run = last_run(place, query, shares);
+    screen.plan = query.plan.shown().map(|shown| agent::Plan {
+        actual: shown.plan.actual(),
+        shared: (shares.read_plan(place, query)).map(|share| share.text.clone()),
+    });
     screen.others = (view.queries.iter())
         .filter(|other| other.id != query.id)
         .map(Query::name)

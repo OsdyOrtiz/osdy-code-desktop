@@ -20,10 +20,11 @@ use gpui_kit::component::table::TableState;
 use gpui_kit::*;
 
 use super::driver::{Driver, Event, Message};
+use super::filter::rearrange;
 use super::forms::{RowChanges, confirm, open_changes};
 use super::library::Sent;
 use super::query::LOST_CHANGES;
-use super::results::{Drawn, Grid, Source};
+use super::results::{Arranged, Drawn, Grid, Source};
 use super::view::{DatabaseView, Origin};
 use crate::shared::i18n::t;
 
@@ -31,7 +32,7 @@ mod bar;
 mod cell;
 mod compose;
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
 
 pub(super) use bar::{line, mark};
 pub(super) use cell::{
@@ -597,7 +598,8 @@ impl DatabaseView {
                 edits.wrong = Some((row, column));
             }
             if let Some(at) = grid.delegate().find(row) {
-                grid.set_selected_cell(at, column.map_or(0, |column| column + 1), cx);
+                let column = column.and_then(|column| grid.delegate().view_column(column));
+                grid.set_selected_cell(at, column.unwrap_or(0), cx);
             }
             cx.notify();
         });
@@ -704,7 +706,6 @@ impl DatabaseView {
         }) else {
             return;
         };
-        let query_id = query.id;
         let columns = &query.results.sets[at].columns;
         let set = set.and_then(|set| match set.columns == *columns {
             true => Ok(set),
@@ -737,26 +738,74 @@ impl DatabaseView {
                 return cx.notify();
             }
         };
-        query.results.sets[at] = set.clone();
-        let Some(drawn) = query.results.drawn(at) else {
+        self.replace_rows(grid, set, done, window, cx);
+    }
+
+    /// Put `set` in `grid` once it is known how its filter and its sort leave
+    /// it: nobody sees, or copies, one without the other.
+    fn replace_rows(
+        &mut self,
+        grid: &WeakEntity<TableState<Grid>>,
+        set: Arc<ResultSet>,
+        done: &'static str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(drawn) = self.drawn_of(grid) else {
             return;
         };
+        let arrangement = drawn.arrangement(cx);
+        let (wanted, rows) = (arrangement.clone(), set.clone());
+        let arranged = cx.background_spawn(async move { wanted.of(&rows) });
+        let grid = grid.clone();
+        drawn.replacing = Some(cx.spawn_in(window, async move |this, cx| {
+            let arranged = arranged.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                let now = this.drawn_of(&grid).map(|drawn| drawn.arrangement(cx));
+                if now.as_ref() == Some(&arrangement) {
+                    this.put_rows(&grid, set, arranged, done, window, cx);
+                } else {
+                    // Filtered or sorted in some other way meanwhile.
+                    this.replace_rows(&grid, set, done, window, cx);
+                }
+            });
+        }));
+    }
+
+    fn put_rows(
+        &mut self,
+        grid: &WeakEntity<TableState<Grid>>,
+        set: Arc<ResultSet>,
+        arranged: Arranged,
+        done: &'static str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let id = grid.entity_id();
+        let mut results = self.queries.iter_mut().map(|query| &mut query.results);
+        let Some((results, at)) = results.find_map(|results| {
+            let at = results.place_of(id)?;
+            Some((results, at))
+        }) else {
+            return;
+        };
+        results.sets[at] = set.clone();
+        let Some(drawn) = results.drawn(at) else {
+            return;
+        };
+        drawn.stop_arranging();
         let note = Note {
             text: t(done).into(),
             tone: Tone::Good,
         };
         drawn.mode = Mode::on(Some(note), Read::Fresh);
-        drawn.grid.clone().update(cx, |grid, cx| {
-            let grid = grid.delegate_mut();
-            grid.set = set;
-            // Its places are of the rows before.
-            grid.leave(None);
+        rearrange(&drawn.grid.clone(), cx, |grid| {
             if let Some(edits) = &mut grid.edits {
                 *edits = Edits::new(edits.editable.clone());
             }
-            cx.notify();
+            grid.replace(set, arranged);
         });
-        self.look_for_rows(query_id, at, cx);
         self.focus_grid(window, cx);
+        cx.notify();
     }
 }

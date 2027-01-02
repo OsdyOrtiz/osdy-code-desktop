@@ -1844,7 +1844,7 @@ impl Render for FileTreeView {
                     .px_2()
                     .gap_2()
                     .rounded_lg()
-                    .bg(ui::surface())
+                    .bg(ui::status_bar())
                     .child(
                         h_flex()
                             .id("file-tree-branch")
@@ -1911,8 +1911,14 @@ impl Render for FileTreeView {
         v_flex()
             .size_full()
             .min_h_0()
-            .child(header)
-            .child(tabs)
+            .child(
+                v_flex()
+                    .flex_none()
+                    .rounded_t_xl()
+                    .bg(ui::header())
+                    .child(header)
+                    .child(tabs),
+            )
             .children(search)
             .child(match self.tab {
                 Tab::Files => self.render_files(cx),
@@ -1949,7 +1955,7 @@ fn row_shell(id: SharedString, depth: usize, highlighted: bool) -> Stateful<Div>
         .pr_2()
         .gap_1p5()
         .rounded_md()
-        .when(highlighted, |d| d.bg(ui::raised()))
+        .when(highlighted, |d| d.bg(ui::selected()))
         .when(!highlighted, |d| d.hover(|s| s.bg(ui::surface_hover())))
 }
 

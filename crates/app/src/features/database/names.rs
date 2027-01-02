@@ -5,7 +5,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use gentle_core::sql::schema::{self, Schema};
+use gentle_core::sql::schema::{self, Function, Schema};
 use gpui_kit::*;
 
 use super::view::DatabaseView;
@@ -25,6 +25,8 @@ pub(super) enum Names {
 struct Known {
     /// While it is read again, what it was.
     names: Names,
+    /// Read with them.
+    functions: Arc<Vec<Function>>,
     /// They may have changed since, and couldn't be read again.
     old: bool,
     /// Dropping it ignores the answer.
@@ -46,6 +48,11 @@ impl DatabaseView {
     /// had no connection to read it.
     pub(super) fn names(&self, database: &str) -> Option<&Names> {
         Some(&self.names.0.get(database)?.names)
+    }
+
+    /// The functions of `database`. `None` as [`Self::names`].
+    pub(super) fn functions_of(&self, database: &str) -> Option<Arc<Vec<Function>>> {
+        Some(self.names.0.get(database)?.functions.clone())
     }
 
     /// Whether what `database` holds is from before a change, as nobody could
@@ -109,13 +116,16 @@ impl DatabaseView {
                     .ok()??;
                 let links = links.recv().await.ok()?.ok()?;
                 let truncated = objects.truncated() || links.truncated();
-                let parsed = cx
-                    .background_executor()
-                    .spawn(async move { Arc::new(Schema::parse(&objects, &links)) });
-                Some(Names::Ready {
-                    schema: parsed.await,
+                let parsed = cx.background_executor().spawn(async move {
+                    let functions = schema::functions(&objects);
+                    (Schema::parse(&objects, &links), functions)
+                });
+                let (schema, functions) = parsed.await;
+                let names = Names::Ready {
+                    schema: Arc::new(schema),
                     truncated,
-                })
+                };
+                Some((names, Arc::new(functions)))
             }
             .await;
             let _ = this.update(cx, |this, cx| {
@@ -124,7 +134,9 @@ impl DatabaseView {
                 };
                 known.reading = None;
                 match read {
-                    Some(names) => (known.names, known.old) = (names, false),
+                    Some((names, functions)) => {
+                        (known.names, known.functions, known.old) = (names, functions, false);
+                    }
                     None if known.names == Names::Loading => known.names = Names::Failed,
                     // Better than nothing.
                     None => known.old = true,
@@ -134,6 +146,7 @@ impl DatabaseView {
         });
         let known = self.names.0.entry(database).or_insert(Known {
             names: Names::Loading,
+            functions: Arc::default(),
             old: false,
             reading: None,
         });

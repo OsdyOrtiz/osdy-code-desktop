@@ -28,6 +28,7 @@ mod panel;
 #[cfg(test)]
 mod tests;
 
+pub(super) use files::save as save_private;
 pub(super) use panel::bind_keys;
 
 const SEARCH: &str = "Search scripts";

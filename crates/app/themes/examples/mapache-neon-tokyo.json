@@ -3,6 +3,7 @@
   "bg": "#15112b",
   "text": "#c0caf5",
   "accent": "#bb9af7",
+  "clearTopBar": true,
   "background": {
     "veil": 0.3,
     "sky": [

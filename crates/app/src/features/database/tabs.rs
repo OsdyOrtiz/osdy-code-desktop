@@ -3,8 +3,9 @@
 
 use gpui_kit::assets::IconName;
 use gpui_kit::base::input::InputEditorStyle;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::button::{Button, ButtonVariants as _, DropdownButton};
 use gpui_kit::component::input::{Editor, EditorState};
+use gpui_kit::component::menu::PopupMenuItem;
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, Selectable as _, Sizable as _, h_flex, v_flex,
@@ -12,7 +13,9 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use super::driver::Plans;
 use super::editing;
+use super::environment;
 use super::query::Query;
 use super::view::{DatabaseView, Divider, RunScript, SaveScript, ViewEvent, panel, trouble_card};
 use crate::shared::i18n::t;
@@ -21,8 +24,8 @@ use crate::shared::ui;
 /// Under this width, in px at 100 %, the tabs don't name their database.
 const TIGHT: f32 = 620.;
 /// Under these, the buttons of the toolbar and of the results are only icons.
-const TIGHT_TOOLBAR: f32 = 700.;
-const TIGHT_RESULTS: f32 = 780.;
+const TIGHT_TOOLBAR: f32 = 780.;
+const TIGHT_RESULTS: f32 = 1040.;
 
 /// The kit draws the line numbers on a band of its own color. Placed after
 /// `editor`, this gives the band the surface's color before it is painted: a
@@ -51,7 +54,7 @@ pub(super) fn level_gutter(editor: Entity<EditorState>, background: Hsla) -> imp
 }
 
 /// A tab, as the workspace's own.
-fn tab_frame(id: ElementId, active: bool) -> Stateful<Div> {
+pub(super) fn tab_frame(id: ElementId, active: bool) -> Stateful<Div> {
     h_flex()
         .id(id)
         .group("database-query")
@@ -64,7 +67,7 @@ fn tab_frame(id: ElementId, active: bool) -> Stateful<Div> {
         .text_size(rems(12.5 / 16.))
         .cursor_pointer()
         .when(active, |tab| {
-            tab.bg(ui::raised())
+            tab.bg(ui::selected())
                 .text_color(ui::fg())
                 .font_weight(FontWeight::MEDIUM)
         })
@@ -117,7 +120,7 @@ impl DatabaseView {
     }
 
     pub(super) fn is_results_tight(&self) -> bool {
-        // An open transaction has its notice and its buttons there too.
+        // An open transaction has its buttons there too.
         let more = if self.query().open_transaction {
             280.
         } else {
@@ -132,11 +135,11 @@ impl DatabaseView {
 
     /// What the toolbar's buttons leave to the database's name, in px at 100 %.
     pub(super) fn picker_width(&self) -> f32 {
-        let buttons = if self.is_toolbar_tight() { 375. } else { 572. };
+        let buttons = if self.is_toolbar_tight() { 456. } else { 640. };
         (self.width - self.column_width() - buttons).clamp(48., 200.)
     }
 
-    pub(super) fn render_query(&self, cx: &mut Context<Self>) -> Div {
+    pub(super) fn render_query(&self, window: &Window, cx: &mut Context<Self>) -> Div {
         if let Some(diagram) = self.diagram() {
             let page = panel().flex_1().flex().flex_col();
             return page
@@ -148,6 +151,25 @@ impl DatabaseView {
             return page
                 .child(self.render_tabs(cx))
                 .child(self.under_search(self.render_design(design, cx), cx));
+        }
+        if let Some(anonymizer) = self.shown_anonymizer() {
+            let page = panel().flex_1().flex().flex_col();
+            let shown = div().flex_1().min_h_0().child(anonymizer.clone());
+            return page
+                .child(self.render_tabs(cx))
+                .child(self.under_search(shown, cx));
+        }
+        if let Some(properties) = self.shown_properties() {
+            let page = panel().flex_1().flex().flex_col();
+            return page
+                .child(self.render_tabs(cx))
+                .child(self.under_search(self.render_properties(properties, cx), cx));
+        }
+        if let Some(activity) = self.shown_activity() {
+            let page = panel().flex_1().flex().flex_col();
+            return page
+                .child(self.render_tabs(cx))
+                .child(self.under_search(self.render_activity(activity, cx), cx));
         }
         let query = self.query();
         let view = cx.entity_id();
@@ -164,16 +186,25 @@ impl DatabaseView {
         };
         let (selection, ready) = (query.script.editor.clone(), query.is_ready());
         let editor = div()
-            .key_context(editing::CONTEXT)
+            .key_context(self.script_context(editing::CONTEXT, cx))
             .on_action(cx.listener(Self::on_toggle_comment))
             .on_action(cx.listener(Self::on_format_script))
             .on_action(cx.listener(Self::accept_completion))
+            .on_action(cx.listener(Self::show_functions))
+            .on_action(cx.listener(Self::next_gap))
+            .on_action(cx.listener(Self::prev_gap))
+            .on_action(cx.listener(Self::escape_gaps))
+            .on_action(cx.listener(Self::next_word))
+            .on_action(cx.listener(Self::prev_word))
+            .on_action(cx.listener(Self::use_word))
+            .debug_selector(|| "database-editor".into())
             .relative()
             .size_full()
             .mx_3()
             .rounded_lg()
             .overflow_hidden()
             .bg(ui::popover_bg())
+            .map(|editor| environment::edged(editor, self.shown_connection()))
             .child(
                 Editor::new(&query.script.editor)
                     .appearance(false)
@@ -185,7 +216,8 @@ impl DatabaseView {
                     })
                     .size_full(),
             )
-            .child(level_gutter(query.script.editor.clone(), ui::popover_bg()));
+            .child(level_gutter(query.script.editor.clone(), ui::popover_bg()))
+            .children(self.follow_spot(cx));
         let body = v_flex()
             .relative()
             .flex_1()
@@ -202,12 +234,16 @@ impl DatabaseView {
                     }
                 }),
             )
-            .child(part(self.share, editor.into_any_element()))
-            .child(Divider { view, along }.handle("database-divider"))
-            .child(part(
-                1. - self.share,
-                self.render_results(cx).into_any_element(),
-            ))
+            .map(|body| match query.results_hidden {
+                true => body.pb_2().child(part(1., editor.into_any_element())),
+                false => body
+                    .child(part(self.share, editor.into_any_element()))
+                    .child(Divider { view, along }.handle("database-divider"))
+                    .child(part(
+                        1. - self.share,
+                        self.render_results(window, cx).into_any_element(),
+                    )),
+            })
             .children(self.render_library(cx))
             .children(self.render_search_panel(cx));
         panel()
@@ -236,6 +272,7 @@ impl DatabaseView {
             }))
             .child(self.render_toolbar(cx))
             .child(body)
+            .child(self.render_status_bar(cx))
     }
 
     fn under_search(&self, page: Div, cx: &mut Context<Self>) -> Div {
@@ -256,8 +293,10 @@ impl DatabaseView {
         h_flex()
             .flex_none()
             .px_3()
-            .pt_2()
+            .py_1()
             .gap_1()
+            .rounded_t_xl()
+            .bg(ui::header())
             .child(self.render_query_tabs(cx))
             .children(self.render_assistant_button(cx))
             .children(own_window)
@@ -320,6 +359,41 @@ impl DatabaseView {
                     name: t("Design · {table}").replace("{table}", &design.table),
                     icon: IconName::Table,
                     changed: design.is_changed(),
+                };
+                self.render_page_tab(page, cx)
+            }))
+            .children(
+                (self.anonymizer_tabs(cx).into_iter().enumerate()).map(|(at, id)| {
+                    let page = PageTab {
+                        kind: "database-anonymize",
+                        at,
+                        id,
+                        name: t("Anonymize a copy").into(),
+                        icon: IconName::EyeOff,
+                        changed: false,
+                    };
+                    self.render_page_tab(page, cx)
+                }),
+            )
+            .children(self.properties.iter().enumerate().map(|(at, properties)| {
+                let page = PageTab {
+                    kind: "database-properties",
+                    at,
+                    id: properties.id,
+                    name: t("Properties · {database}").replace("{database}", &properties.database),
+                    icon: IconName::Database,
+                    changed: false,
+                };
+                self.render_page_tab(page, cx)
+            }))
+            .children(self.activity.iter().map(|activity| {
+                let page = PageTab {
+                    kind: "database-activity",
+                    at: 0,
+                    id: activity.id,
+                    name: t("Activity").into(),
+                    icon: IconName::Activity,
+                    changed: false,
                 };
                 self.render_page_tab(page, cx)
             }))
@@ -391,7 +465,7 @@ impl DatabaseView {
             )
     }
 
-    /// The tab of a diagram or of a design, which is `at` among its own.
+    /// The tab of one of the other pages, which is `at` among its own.
     fn render_page_tab(&self, page: PageTab, cx: &mut Context<Self>) -> Stateful<Div> {
         let PageTab {
             kind,
@@ -435,12 +509,87 @@ impl DatabaseView {
             )
     }
 
+    /// Run, and beside it the other ways to do it: with its plan, or only the
+    /// plan.
+    fn render_run(&self, connecting: bool, cx: &mut Context<Self>) -> Div {
+        let keys = ui::platform_shortcut("⌘↩", "Ctrl+Enter");
+        let ways = [
+            (
+                None,
+                "database-run-only",
+                "Run",
+                "As always, the selection or everything",
+                keys,
+            ),
+            (
+                Some(Plans::Actual),
+                "database-plan-run",
+                "Run and see the plan",
+                "It runs the script for real and measures each step",
+                ui::platform_shortcut("⇧⌘↩", "Ctrl+Shift+Enter"),
+            ),
+            (
+                Some(Plans::Estimated),
+                "database-plan-estimate",
+                "See the plan without running",
+                "It changes nothing in the database",
+                ui::platform_shortcut("⌘L", "Ctrl+L"),
+            ),
+        ];
+        let run = Button::new("database-run")
+            .debug_selector(|| "database-run".into())
+            .icon(Icon::new(IconName::Play))
+            .label(t("Run"))
+            .tooltip(
+                t("Run the selection, or everything ({shortcut} or F5)")
+                    .replace("{shortcut}", keys),
+            )
+            .loading(connecting)
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.run_script(&RunScript, window, cx);
+            }));
+        let view = cx.weak_entity();
+        let button = DropdownButton::new("database-run-ways")
+            .primary()
+            .small()
+            .disabled(!self.query().is_ready())
+            .menu_accessibility_label(t("Other ways to run"))
+            .button(run)
+            .dropdown_menu(move |menu, _, _| {
+                ways.into_iter()
+                    .fold(menu, |menu, (plans, id, label, what, keys)| {
+                        let view = view.clone();
+                        menu.item(
+                            PopupMenuItem::element(move |_, _| {
+                                h_flex()
+                                    .debug_selector(move || id.into())
+                                    .w_full()
+                                    .gap_4()
+                                    .child(v_flex().flex_1().child(t(label)).child(
+                                        div().text_xs().text_color(ui::muted()).child(t(what)),
+                                    ))
+                                    .child(ui::kbd(keys))
+                            })
+                            .on_click(move |_, window, cx| {
+                                let _ = view.update(cx, |this, cx| match plans {
+                                    None => this.run_script(&RunScript, window, cx),
+                                    plans => this.start_script(plans, window, cx),
+                                });
+                            }),
+                        )
+                    })
+            });
+        div()
+            .flex_none()
+            .debug_selector(|| "database-run-ways".into())
+            .child(button)
+    }
+
     fn render_toolbar(&self, cx: &mut Context<Self>) -> Div {
         let query = self.query();
         let running = query.run.is_some();
         let stopping = query.run.as_ref().is_some_and(|run| run.stopping);
         let connecting = query.link.as_ref().is_some_and(|link| !link.connected);
-        let keys = ui::platform_shortcut("⌘↩", "Ctrl+Enter");
         let shown = self.is_column_shown();
         h_flex()
             .flex_none()
@@ -448,23 +597,7 @@ impl DatabaseView {
             .py_2()
             .gap_1p5()
             .overflow_hidden()
-            .child(
-                Button::new("database-run")
-                    .debug_selector(|| "database-run".into())
-                    .primary()
-                    .small()
-                    .icon(Icon::new(IconName::Play))
-                    .label(t("Run"))
-                    .tooltip(
-                        t("Run the selection, or everything ({shortcut} or F5)")
-                            .replace("{shortcut}", keys),
-                    )
-                    .loading(connecting)
-                    .disabled(!query.is_ready())
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.run_script(&RunScript, window, cx);
-                    })),
-            )
+            .child(self.render_run(connecting, cx))
             .child(
                 Button::new("database-stop")
                     .outline()
@@ -494,6 +627,23 @@ impl DatabaseView {
                         t("Show the object explorer")
                     })
                     .on_click(cx.listener(|this, _, _, cx| this.toggle_column(cx))),
+            )
+            .child(
+                Button::new("database-results-toggle")
+                    .debug_selector(|| "database-results-toggle".into())
+                    .ghost()
+                    .small()
+                    .icon(Icon::new(IconName::PanelBottom))
+                    .selected(!query.results_hidden)
+                    .tooltip(
+                        t(if query.results_hidden {
+                            "Show the results ({shortcut})"
+                        } else {
+                            "Hide the results ({shortcut})"
+                        })
+                        .replace("{shortcut}", &ui::shortcut("R")),
+                    )
+                    .on_click(cx.listener(|this, _, window, cx| this.toggle_results(window, cx))),
             )
             .child(self.render_library_button(cx))
             // Else among the script's tools.

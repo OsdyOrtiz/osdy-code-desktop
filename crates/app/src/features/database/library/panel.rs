@@ -591,7 +591,7 @@ impl DatabaseView {
             .ghost()
             .xsmall()
             .icon(Icon::new(IconName::Ellipsis))
-            .tooltip(t("More"))
+            .when(self.open_menu.is_none(), |more| more.tooltip(t("More")))
             .dropdown_menu(move |popup, _, cx| menu(&view, popup, cx));
         let row = h_flex()
             .id(("database-library-row", at))
@@ -623,7 +623,11 @@ impl DatabaseView {
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .child(more),
             )
-            .context_menu(move |popup, _, cx| menu(&other, popup, cx));
+            .context_menu(move |popup, _, cx| {
+                let opened = cx.entity();
+                let _ = other.update(cx, |this, cx| this.menu_opened(&opened, cx));
+                menu(&other, popup, cx)
+            });
         Some(row.into_any_element())
     }
 }

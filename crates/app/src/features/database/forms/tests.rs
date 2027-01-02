@@ -18,7 +18,7 @@ use super::super::driver::{
     Asked, Driver, Event, Finished, Message, OnError, Problem, ProblemKind, Sent,
 };
 use super::super::tests::{
-    Server, Temp, click, connection, finished, open as open_pane, session, text,
+    Server, Temp, click, connection, finished, open as open_pane, painted, session, text,
 };
 use super::super::view::{DatabaseView, Link};
 use super::Form;
@@ -29,6 +29,10 @@ use super::permissions::Permissions;
 use super::restore::Restore;
 use super::runner::{Page, Runner, open};
 use super::user::User;
+
+mod attach;
+mod folders;
+mod shrink;
 
 /// Assertions on a script with it don't print what they compare.
 const PASSWORD: &str = "S3cret'word";
@@ -249,6 +253,28 @@ fn a_script_runs_only_from_its_button_and_closing_drops_the_connection(cx: &mut 
     cx.simulate_keystrokes("escape");
     cx.run_until_parked();
     assert!(!has_dialog(cx) && form.closed());
+}
+
+#[gpui_kit::test]
+fn the_script_that_will_run_has_the_chosen_colors(cx: &mut TestAppContext) {
+    use crate::shared::{sql_colors, themes};
+    use gentle_core::sql::colors::{Set, SqlColors};
+    use gentle_core::sql::highlight::Part;
+
+    let temp = Temp::new();
+    let (view, _server, opened, cx) = pane(cx, &temp, false);
+    let (runner, _form) = show(&view, &opened, cx, CreateDatabase::new);
+    click(cx, "Name");
+    cx.simulate_input("Ventas");
+    cx.run_until_parked();
+    let text = script(&runner, cx);
+    let colors = SqlColors::default().choose(Set::HighContrast);
+    cx.update(|_, cx| {
+        sql_colors::read_from(None, cx);
+        sql_colors::choose(colors, cx);
+    });
+    let expected = colors.color(Part::Name, themes::palette(|p| p.light));
+    assert_eq!(painted(cx, &text, "[Ventas]"), expected);
 }
 
 #[gpui_kit::test]
@@ -481,6 +507,301 @@ fn going_offline_says_who_is_cut_off_and_what_of_this_window(cx: &mut TestAppCon
     );
 }
 
+/// The form that detaches `Ventas`, connected and with nothing answered.
+fn detaching(
+    view: &Entity<DatabaseView>,
+    opened: &Opened,
+    cx: &mut VisualTestContext,
+    offline: bool,
+) -> Played {
+    view.update_in(cx, |view, window, cx| {
+        let form = Form::Detach {
+            database: "Ventas".into(),
+            offline,
+        };
+        view.open_form(form, window, cx);
+    });
+    cx.run_until_parked();
+    let form = opened.borrow_mut().pop().unwrap();
+    form.say(cx, Event::Connected(session()));
+    form
+}
+
+const PATHS: Answer = (
+    "sys.master_files",
+    &["path", "type"],
+    &[&["D:\\v.mdf", "0"], &["E:\\v.ldf", "1"]],
+);
+const SEEN: Answer = (
+    "CONVERT(nvarchar(30), create_date, 126)",
+    &["database_id", "created"],
+    &[&["7", "2027-01-01T20:10:00.123"]],
+);
+const OTHERS: Answer = (
+    "dm_exec_sessions",
+    USING,
+    &[&["1", "77", "ana", "PC-01", "Reports", "0"]],
+);
+
+/// A detach that closed the connections, running.
+fn detaching_closed(
+    view: &Entity<DatabaseView>,
+    opened: &Opened,
+    cx: &mut VisualTestContext,
+) -> Played {
+    let mut form = detaching(view, opened, cx, false);
+    form.answer(cx, &[PATHS, SEEN, OTHERS]);
+    click(cx, "database-form-close-box");
+    click(cx, "database-form-run");
+    assert!(form.ran().unwrap().contains("SET SINGLE_USER"));
+    form
+}
+
+#[gpui_kit::test]
+fn detaching_waits_for_the_files_and_reopens_the_database_when_it_is_stopped(
+    cx: &mut TestAppContext,
+) {
+    let temp = Temp::new();
+    let (view, _open, opened, cx) = pane(cx, &temp, false);
+    let mut form = detaching(&view, &opened, cx, false);
+    let Some(Asked::Query(sql, files)) = form.sent.next() else {
+        panic!("nobody asked for the files");
+    };
+    assert!(sql.contains(PATHS.0));
+    form.answer(cx, &[SEEN, OTHERS]);
+    click(cx, "database-form-run");
+    assert!(form.sent.next().is_none(), "it ran without its paths");
+    files.try_send(Ok(set(PATHS.1, PATHS.2))).unwrap();
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("database-form-using").is_some());
+    for file in ["database-form-file-0", "database-form-file-1"] {
+        assert!(cx.debug_bounds(file).is_some(), "{file}");
+    }
+    assert!(cx.debug_bounds("database-form-file-2").is_none());
+    assert!(cx.debug_bounds("database-form-no-files").is_none());
+    click(cx, "database-form-copy-files");
+    let copied = cx.read_from_clipboard().and_then(|item| item.text());
+    assert_eq!(copied.as_deref(), Some("D:\\v.mdf\nE:\\v.ldf"));
+
+    click(cx, "database-form-run");
+    let script = form.ran().unwrap();
+    assert!(script.starts_with("USE [master]\nGO\n"), "{script}");
+    assert!(script.ends_with("\nEXEC sp_detach_db @dbname = N'Ventas';"));
+    assert!(!script.contains("SINGLE_USER"));
+    // Someone was using it. Nothing was closed: there is nothing to reopen.
+    form.say(cx, finished(true));
+    assert!(form.sent.next().is_none());
+
+    click(cx, "database-form-close-box");
+    click(cx, "database-form-run");
+    assert!(form.ran().unwrap().contains("SET SINGLE_USER"));
+    click(cx, "database-form-stop");
+    form.say(cx, cancelled());
+    reopens(&mut form);
+}
+
+#[gpui_kit::test]
+fn without_visible_files_a_detach_warns_and_can_run(cx: &mut TestAppContext) {
+    let temp = Temp::new();
+    let (view, _open, opened, cx) = pane(cx, &temp, false);
+    let mut form = detaching(&view, &opened, cx, false);
+    form.answer(cx, &[(PATHS.0, PATHS.1, &[]), SEEN, OTHERS]);
+    assert!(cx.debug_bounds("database-form-no-files").is_some());
+    assert!(cx.debug_bounds("database-form-copy-files").is_none());
+    click(cx, "database-form-run");
+    assert!(form.ran().is_some());
+}
+
+#[gpui_kit::test]
+fn an_offline_database_is_detached_without_asking_who_uses_it(cx: &mut TestAppContext) {
+    let temp = Temp::new();
+    let (view, _open, opened, cx) = pane(cx, &temp, false);
+    let mut form = detaching(&view, &opened, cx, true);
+    // Any other question would be unexpected.
+    form.answer(cx, &[PATHS]);
+    for gone in ["database-form-using", "database-form-close-box"] {
+        assert!(cx.debug_bounds(gone).is_none(), "{gone}");
+    }
+    click(cx, "database-form-run");
+    assert_eq!(
+        form.ran().unwrap(),
+        "USE [master]\nGO\nEXEC sp_detach_db @dbname = N'Ventas';"
+    );
+    form.say(cx, finished(true));
+    assert!(form.sent.next().is_none());
+}
+
+#[gpui_kit::test]
+fn a_detach_deletes_the_files_only_with_its_name_typed(cx: &mut TestAppContext) {
+    let temp = Temp::new();
+    let (view, _open, opened, cx) = pane(cx, &temp, false);
+    let mut form = detaching(&view, &opened, cx, false);
+    form.answer(cx, &[PATHS, SEEN, OTHERS]);
+    let name = "Type the database's name to confirm";
+    assert!(cx.debug_bounds(name).is_none());
+    click(cx, "database-form-delete-box");
+    for typed in ["", "ventas"] {
+        if !typed.is_empty() {
+            click(cx, name);
+            cx.simulate_input(typed);
+        }
+        click(cx, "database-form-run");
+        assert!(form.sent.next().is_none(), "it ran with “{typed}”");
+    }
+    // Unticked it is a detach again, whatever was typed.
+    click(cx, "database-form-delete-box");
+    click(cx, "database-form-run");
+    assert!(form.ran().unwrap().contains("sp_detach_db"));
+    form.say(cx, finished(true));
+
+    // And ticked again, it has to be typed again.
+    click(cx, "database-form-delete-box");
+    click(cx, "database-form-run");
+    assert!(form.sent.next().is_none());
+    click(cx, name);
+    cx.simulate_input("Ventas");
+    click(cx, "database-form-run");
+    let script = form.ran().unwrap();
+    // Only the one that was there when the form asked.
+    assert!(script.contains("name = N'Ventas' AND database_id = 7"));
+    assert!(script.contains("= N'2027-01-01T20:10:00.123')"));
+    assert!(script.ends_with("\nDROP DATABASE [Ventas];"), "{script}");
+    // While it runs the choice stays, also for the keyboard.
+    for _ in 0..7 {
+        cx.simulate_keystrokes("tab");
+    }
+    cx.simulate_keystrokes("space");
+    cx.simulate_event(gpui_kit::KeyUpEvent {
+        keystroke: gpui_kit::Keystroke::parse("space").unwrap(),
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds(name).is_some(), "unticked while it ran");
+    form.say(cx, finished(true));
+    // It failed: another try is another decision.
+    click(cx, "database-form-run");
+    assert!(form.sent.next().is_none(), "it ran again by itself");
+    click(cx, name);
+    cx.simulate_input("Ventas");
+    click(cx, "database-form-run");
+    assert!(form.ran().unwrap().ends_with("\nDROP DATABASE [Ventas];"));
+    form.say(cx, finished(false));
+    // Its files aren't there any more: there is nothing to attach.
+    let found = crate::features::database::store::recently_detached(
+        &temp.connections(),
+        &connection(false),
+    );
+    assert!(found.is_empty(), "{found:?}");
+}
+
+#[gpui_kit::test]
+fn an_offline_database_is_not_offered_to_be_deleted(cx: &mut TestAppContext) {
+    let temp = Temp::new();
+    let (view, _open, opened, cx) = pane(cx, &temp, false);
+    let mut form = detaching(&view, &opened, cx, true);
+    form.answer(cx, &[PATHS]);
+    assert!(cx.debug_bounds("database-form-delete-box").is_none());
+    assert!(cx.debug_bounds("database-form-delete-offline").is_some());
+}
+
+#[gpui_kit::test]
+fn a_detach_that_fails_gives_the_database_back_and_a_good_one_does_not(cx: &mut TestAppContext) {
+    let temp = Temp::new();
+    let (view, _open, opened, cx) = pane(cx, &temp, false);
+    let running = |cx: &mut VisualTestContext| view.read_with(cx, |view, _| view.is_running());
+    let mut form = detaching_closed(&view, &opened, cx);
+    form.say(cx, finished(true));
+    assert!(running(cx));
+    reopens(&mut form);
+    cx.run_until_parked();
+    assert!(!running(cx));
+    assert!(cx.debug_bounds("database-form-closed").is_none());
+
+    // Someone took the only connection there was.
+    click(cx, "database-form-run");
+    assert!(form.ran().is_some());
+    form.say(cx, finished(true));
+    let Some(Asked::Query(_, reply)) = form.sent.next() else {
+        panic!("nobody gave it back");
+    };
+    let denied = super::super::tests::error(0);
+    reply.try_send(Err(denied)).unwrap();
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("database-form-closed").is_some());
+    let told = super::detach::still_closed("Ventas");
+    assert!(told.contains("Ventas") && told.contains("SINGLE_USER"));
+    assert!(form.sent.next().is_none() && opened.borrow().is_empty());
+
+    // Detached at last, nothing is left closed.
+    click(cx, "database-form-run");
+    assert!(form.ran().is_some());
+    form.say(cx, finished(false));
+    assert!(form.sent.next().is_none());
+    assert!(cx.debug_bounds("database-form-closed").is_none());
+    // Nothing is left to detach; where its files are stays in sight.
+    assert!(cx.debug_bounds("database-form-close-box").is_none());
+    assert!(cx.debug_bounds("database-form-file-1").is_some());
+    click(cx, "database-form-run");
+    assert!(form.ran().is_none());
+}
+
+#[gpui_kit::test]
+fn a_database_given_back_later_is_not_told_as_closed(cx: &mut TestAppContext) {
+    let temp = Temp::new();
+    let (view, (_server, mut explorer), opened, cx) = pane(cx, &temp, false);
+    let mut asked = |cx: &mut VisualTestContext| {
+        cx.run_until_parked();
+        std::iter::from_fn(|| explorer.sent.next()).count()
+    };
+    let mut form = detaching_closed(&view, &opened, cx);
+    form.say(cx, finished(true));
+    let Some(Asked::Query(_, reply)) = form.sent.next() else {
+        panic!("nobody gave it back");
+    };
+    let denied = super::super::tests::error(0);
+    reply.try_send(Err(denied)).unwrap();
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("database-form-closed").is_some());
+    asked(cx);
+
+    // Fails again, and now it can be given back.
+    click(cx, "database-form-run");
+    assert!(form.ran().is_some());
+    form.say(cx, finished(true));
+    assert_eq!(asked(cx), 0, "read before the database was given back");
+    assert!(cx.debug_bounds("database-form-closed").is_some());
+    reopens(&mut form);
+    assert!(asked(cx) > 0);
+    assert!(cx.debug_bounds("database-form-closed").is_none());
+}
+
+#[gpui_kit::test]
+fn a_closed_forms_detach_that_fails_gives_the_database_back_too(cx: &mut TestAppContext) {
+    let temp = Temp::new();
+    let (view, _open, opened, cx) = pane(cx, &temp, false);
+    let mut form = detaching_closed(&view, &opened, cx);
+    click(cx, "database-form-close");
+    click(cx, "database-form-yes");
+    // It had failed by itself before the cancel reached it.
+    form.say(cx, finished(true));
+    reopens(&mut form);
+    cx.run_until_parked();
+    assert!(!view.read_with(cx, |view, _| view.is_running()));
+}
+
+#[gpui_kit::test]
+fn a_restore_that_fails_by_itself_sends_nothing_more(cx: &mut TestAppContext) {
+    let temp = Temp::new();
+    let (view, _open, opened, cx) = pane(cx, &temp, false);
+    let mut form = replacing(&view, &opened, cx);
+    form.say(cx, finished(true));
+    while let Some(asked) = form.sent.next() {
+        let Asked::Query(sql, _) = asked else {
+            panic!("a script ran by itself");
+        };
+        assert!(!sql.contains("MULTI_USER"), "{sql}");
+    }
+}
+
 #[gpui_kit::test]
 fn an_edition_that_cannot_compress_says_so(cx: &mut TestAppContext) {
     let temp = Temp::new();
@@ -605,6 +926,12 @@ fn restoring_into_a_new_database_moves_its_files(cx: &mut TestAppContext) {
     fill(&runner, cx, |form| &form.target, "Copia");
     let expected = "USE [master]
 GO
+-- Without REPLACE the server can still overwrite a database that is there: one in SIMPLE recovery that this backup came from.
+IF DB_ID(N'Copia') IS NOT NULL
+BEGIN
+    RAISERROR(N'There is already a database named “%s”: nothing was restored.', 16, 1, N'Copia');
+    RETURN;
+END;
 RESTORE DATABASE [Copia]
 FROM DISK = N'D:\\v.bak'
 WITH FILE = 4,
@@ -864,10 +1191,18 @@ fn every_form_opens_on_its_own_connection(cx: &mut TestAppContext) {
     let database = || "Ventas".to_owned();
     for form in [
         Form::CreateDatabase,
+        Form::Attach,
         Form::Backup {
             database: database(),
         },
+        Form::BackupLog {
+            database: database(),
+        },
         Form::Restore { database: None },
+        Form::Shrink {
+            database: database(),
+        },
+        Form::ShrinkLogs,
         Form::CreateLogin,
         Form::Login {
             login: "ana".into(),

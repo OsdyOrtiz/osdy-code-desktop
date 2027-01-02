@@ -3,8 +3,9 @@
 
 use super::ItemKind;
 use super::offers::{Offer, Offers};
-use super::words::{FUNCTIONS, WORDS};
+use super::words::WORDS;
 use crate::sql::batches::split;
+use crate::sql::functions::KNOWN;
 use crate::sql::ident;
 use crate::sql::schema::{Column, Kind as ObjectKind, Object, Schema};
 use crate::sql::tokens::{
@@ -128,7 +129,7 @@ fn name(token: &Token) -> Option<String> {
 }
 
 /// `name` as it is written in a script.
-pub(super) fn written(name: &str) -> String {
+pub(in crate::sql) fn written(name: &str) -> String {
     let mut chars = name.chars();
     let regular = chars
         .next()
@@ -858,8 +859,16 @@ impl<'a> Place<'a> {
                 }
             }
             self.offer_objects(offers, |kind| kind == ObjectKind::ScalarFunction);
-            for (name, arguments) in FUNCTIONS {
-                offers.text(5, name, (*name).into(), arguments, ItemKind::Function);
+            // `CHAR` is there as the type.
+            for known in KNOWN.iter().filter(|known| !WORDS.contains(&known.name)) {
+                let (name, group) = (known.name, if known.rare { 7 } else { 5 });
+                offers.text(
+                    group,
+                    name,
+                    name.into(),
+                    &known.arguments,
+                    ItemKind::Function,
+                );
             }
             for word in WORDS {
                 offers.text(6, word, (*word).into(), "", ItemKind::Keyword);

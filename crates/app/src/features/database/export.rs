@@ -44,24 +44,33 @@ impl Format {
     }
 }
 
-/// A result, or some of its rows.
+/// A result as its grid has it.
+#[derive(Clone)]
 pub(super) struct Part {
     pub(super) set: Arc<ResultSet>,
-    /// By their place; `None`: all of them.
+    /// By their place, in the grid's order; `None`: all of them, in their own.
     pub(super) rows: Option<Arc<Vec<usize>>>,
+    /// Whether a filter left only those.
+    pub(super) filtered: bool,
+    /// All of them, by their place, in the grid's order.
+    pub(super) columns: Vec<usize>,
     /// Not written yet.
     pub(super) changes: Option<Changes>,
 }
 
 impl Part {
     /// Not on the window's thread: it copies the rows.
-    fn taken(&self) -> Cow<'_, ResultSet> {
+    pub(super) fn taken(&self) -> Cow<'_, ResultSet> {
         if let Some(changes) = &self.changes {
             return Cow::Owned(self.changed(changes));
         }
         match &self.rows {
-            Some(rows) => Cow::Owned(self.set.only(rows)),
-            None => Cow::Borrowed(&self.set),
+            Some(rows) => Cow::Owned(self.set.only(rows, &self.columns)),
+            None if self.columns.is_sorted() => Cow::Borrowed(&self.set),
+            None => {
+                let rows: Vec<_> = (0..self.set.rows.len()).collect();
+                Cow::Owned(self.set.only(&rows, &self.columns))
+            }
         }
     }
 }
@@ -69,8 +78,7 @@ impl Part {
 impl Part {
     /// The rows with their changes, the deleted ones out and the new ones last.
     fn changed(&self, changes: &Changes) -> ResultSet {
-        let mut set = ResultSet::new(self.set.columns.clone());
-        set.numbers.clone_from(&self.set.numbers);
+        let mut set = self.set.only(&[], &self.columns);
         let shown: Vec<_> = match &self.rows {
             Some(rows) => rows.iter().copied().map(Row::Shown).collect(),
             None => (0..self.set.rows.len()).map(Row::Shown).collect(),
@@ -84,7 +92,7 @@ impl Part {
                 (None, Row::Shown(at)) => self.set.rows[at][column].clone(),
                 (None, Row::Added(_)) => None,
             };
-            set.push((0..self.set.columns.len()).map(value).collect());
+            set.push(self.columns.iter().copied().map(value).collect());
         }
         set
     }
@@ -94,10 +102,10 @@ impl Part {
 const COPIED: Duration = Duration::from_millis(1500);
 
 /// What of the result the file doesn't have, in words.
-fn missing(Part { set, rows, .. }: &Part, cut: usize) -> Vec<String> {
+fn missing(Part { set, filtered, .. }: &Part, cut: usize) -> Vec<String> {
     let mut lines = Vec::new();
     if set.truncated() {
-        let text = t(if rows.is_some() {
+        let text = t(if *filtered {
             "The filter only saw the first {shown} of {total} rows."
         } else {
             "Only the first {shown} of {total} rows were exported."
@@ -150,10 +158,26 @@ impl DatabaseView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let made = move || {
+            let (bytes, cut) = format.write(&part.taken()).map_err(|e| e.to_string())?;
+            Ok((bytes, missing(&part, cut)))
+        };
+        self.save_as(format.extension(), made, window, cx);
+    }
+
+    /// Save what `made` gives, off the window's thread, in a file the person
+    /// picks; with it, what the file doesn't have.
+    pub(super) fn save_as(
+        &mut self,
+        extension: &str,
+        made: impl FnOnce() -> Result<(Vec<u8>, Vec<String>), String> + Send + 'static,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let query = self.query();
         let file = query.script.file.as_ref().and_then(|file| file.file_stem());
         let name = file.map_or_else(|| query.name(), |name| name.to_string_lossy().into_owned());
-        let name = format!("{name}.{}", format.extension());
+        let name = format!("{name}.{extension}");
         let picked = cx.prompt_for_new_path(&self.folder(), Some(&name));
         cx.spawn_in(window, async move |this, cx| {
             let Ok(Ok(Some(path))) = picked.await else {
@@ -162,9 +186,9 @@ impl DatabaseView {
             let (path, written) = cx
                 .background_executor()
                 .spawn(async move {
-                    let written = (format.write(&part.taken())).and_then(|(bytes, cut)| {
-                        std::fs::write(&path, bytes)?;
-                        Ok(missing(&part, cut))
+                    let written = made().and_then(|(bytes, missing)| {
+                        std::fs::write(&path, bytes).map_err(|e| e.to_string())?;
+                        Ok(missing)
                     });
                     (path.display().to_string(), written)
                 })
@@ -182,7 +206,7 @@ impl DatabaseView {
                     Err(error) => Notification::warning(
                         Message::with(
                             "Couldn't save {path}: {error}",
-                            [("{path}", path), ("{error}", error.to_string())],
+                            [("{path}", path), ("{error}", error)],
                         )
                         .render(),
                     ),

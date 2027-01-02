@@ -23,6 +23,7 @@ use super::table_script::{self, cell, flag, one_line, part, union};
 use super::{ident, literal, qualified};
 
 mod data;
+pub mod structure;
 
 pub use data::{NoData, TableData, Unreadable, columns_query};
 
@@ -88,6 +89,11 @@ pub enum Step {
 
 /// The last line of a whole script.
 const END: &str = "-- End of the script.";
+
+/// What the session that creates all this needs.
+pub(super) const SETTINGS: &str = "SET ANSI_NULLS, ANSI_PADDING, ANSI_WARNINGS, ARITHABORT, \
+    CONCAT_NULL_YIELDS_NULL, QUOTED_IDENTIFIER ON;\nSET NUMERIC_ROUNDABORT OFF;\n\
+    SET NOCOUNT ON;\nSET XACT_ABORT ON;";
 
 /// In the rows of [`Plan::query`], schema and name of what depends on another
 /// and of that other.
@@ -770,11 +776,8 @@ impl Dump {
                 &plan.database,
             ));
         }
-        text.push_str(
-            "SET ANSI_NULLS, ANSI_PADDING, ANSI_WARNINGS, ARITHABORT, CONCAT_NULL_YIELDS_NULL, \
-             QUOTED_IDENTIFIER ON;\nSET NUMERIC_ROUNDABORT OFF;\n\
-             SET NOCOUNT ON;\nSET XACT_ABORT ON;\nGO\n",
-        );
+        text.push_str(SETTINGS);
+        text.push_str("\nGO\n");
         text
     }
 
@@ -835,6 +838,10 @@ impl Dump {
     }
 
     fn schemas(&self) -> String {
+        batches(self.schema_statements())
+    }
+
+    fn schema_statements(&self) -> Vec<String> {
         let names: BTreeSet<_> = self.objects.iter().map(|node| &*node.schema).collect();
         let names = names
             .into_iter()
@@ -842,7 +849,7 @@ impl Dump {
         names
             .map(|name| {
                 format!(
-                    "IF SCHEMA_ID({}) IS NULL\n    EXEC({});\nGO\n",
+                    "IF SCHEMA_ID({}) IS NULL\n    EXEC({});",
                     literal(name),
                     literal(&format!("CREATE SCHEMA {}", ident(name)))
                 )
@@ -1229,12 +1236,12 @@ impl Dump {
         let node = &self.objects[at];
         let title = node.sql_name();
         if is_table(node) {
-            let Some(parts) = table_script::parts(&node.schema, &node.name, rows) else {
+            let Some(mut parts) = table_script::parts(&node.schema, &node.name, rows) else {
                 self.kept.insert(at);
                 return self.leave_out(&title, LeftOutWhy::Hidden);
             };
             let mut text = String::new();
-            for what in parts.skipped {
+            for what in std::mem::take(&mut parts.skipped) {
                 text.push_str(&self.leave_out(&title, LeftOutWhy::Part(one_line(&what))));
             }
             if self.plan.options.drop_existing {
@@ -1242,11 +1249,11 @@ impl Dump {
                     self.kept.insert(at);
                     return text;
                 }
-                self.own.insert(at, parts.constraints);
+                self.own.insert(at, std::mem::take(&mut parts.constraints));
             } else {
-                self.constraints.extend(parts.constraints);
+                self.constraints.append(&mut parts.constraints);
             }
-            text.push_str(&batches([parts.table].into_iter().chain(parts.indexes)));
+            text.push_str(&batches(parts.whole()));
             return text;
         }
         if self.plan.options.drop_existing
@@ -1263,13 +1270,17 @@ impl Dump {
         };
         let mut text = format!("{own}GO\n");
         if node.detail == "disabled" {
-            let (name, on) = match node.parent.as_deref() {
-                Some(table) => (node.qualified(), table.qualified()),
-                None => (title, "DATABASE".into()),
-            };
-            text.push_str(&format!("DISABLE TRIGGER {name} ON {on};\nGO\n"));
+            text.push_str(&format!("DISABLE TRIGGER {};\nGO\n", trigger_on(node)));
         }
         text
+    }
+}
+
+/// A trigger and where it is, as what turns it off names them.
+fn trigger_on(node: &Node) -> String {
+    match node.parent.as_deref() {
+        Some(table) => format!("{} ON {}", node.qualified(), table.qualified()),
+        None => format!("{} ON DATABASE", node.sql_name()),
     }
 }
 

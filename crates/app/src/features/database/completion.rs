@@ -119,7 +119,11 @@ impl CompletionProvider for Provider {
     }
 
     /// While a word is typed, not when text comes in at once.
-    fn is_completion_trigger(&self, _: usize, new_text: &str, _: &mut App) -> bool {
+    fn is_completion_trigger(&self, _: usize, new_text: &str, cx: &mut App) -> bool {
+        let view = self.view.upgrade();
+        if view.is_some_and(|view| view.read(cx).offers_words(self.id)) {
+            return false;
+        }
         let mut chars = new_text.chars();
         let (Some(c), None) = (chars.next(), chars.next()) else {
             return false;

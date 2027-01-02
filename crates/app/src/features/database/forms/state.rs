@@ -22,7 +22,7 @@ pub(super) struct SetState {
 }
 
 /// Who is in the database.
-struct Using {
+pub(super) struct Using {
     others: Vec<Session>,
     /// This login sees everyone's connections.
     complete: bool,
@@ -103,6 +103,62 @@ impl Using {
     }
 }
 
+/// Ask who is in `database`.
+pub(super) fn ask_who<F: Page>(
+    runner: &mut Runner<F>,
+    database: &str,
+    window: &mut Window,
+    cx: &mut Context<Runner<F>>,
+    keep: fn(&mut F, Using),
+) {
+    runner.ask(
+        sessions_query(database),
+        window,
+        cx,
+        move |this, set, _, cx| {
+            let own = this.own_sessions(cx);
+            keep(&mut this.form, Using::new(parse_sessions(&set), &own));
+        },
+    );
+}
+
+/// Who is in it, and whether to `close` their connections; `unclosed` is what
+/// happens without that.
+pub(super) fn who<F: Page>(
+    using: Option<&Using>,
+    close: bool,
+    unclosed: &'static str,
+    cx: &mut Context<Runner<F>>,
+    set: fn(&mut F, bool),
+) -> [Div; 2] {
+    let using = match using {
+        Some(using) => using.render(),
+        None => line(t("Finding out who is using it…"), ui::muted()),
+    };
+    let (what, tone) = match close {
+        true => (
+            "All of them are cut off, this window's too and the ones that use it from another database, and what they haven't committed is undone.",
+            ui::warning(),
+        ),
+        false => (unclosed, ui::muted()),
+    };
+    let check = check(
+        "database-form-close-connections",
+        t("Close its connections"),
+        close,
+        cx,
+        set,
+    );
+    let check = div()
+        .debug_selector(|| "database-form-close-box".into())
+        .self_start()
+        .child(check);
+    [
+        using,
+        v_flex().gap_1().child(check).child(line(t(what), tone)),
+    ]
+}
+
 impl Page for SetState {
     fn title(&self) -> String {
         t(match self.offline {
@@ -120,10 +176,9 @@ impl Page for SetState {
         if !runner.form.offline {
             return;
         }
-        let sql = sessions_query(&runner.form.database);
-        runner.ask(sql, window, cx, |this, set, _, cx| {
-            let own = this.own_sessions(cx);
-            this.form.using = Some(Using::new(parse_sessions(&set), &own));
+        let database = runner.form.database.clone();
+        ask_who(runner, &database, window, cx, |form, using| {
+            form.using = Some(using);
         });
     }
 
@@ -144,41 +199,18 @@ impl Page for SetState {
             let text = "It opens again to everyone who can use it.";
             return fields.child(line(t(text), ui::fg()));
         }
-        let using = match &form.using {
-            Some(using) => using.render(),
-            None => line(t("Finding out who is using it…"), ui::muted()),
-        };
-        let what = match form.close {
-            true => {
-                "All of them are cut off, this window's too and the ones that use it from another database, and what they haven't committed is undone."
-            }
-            false => "While someone is using it the script fails at once and changes nothing.",
-        };
-        let tone = if form.close {
-            ui::warning()
-        } else {
-            ui::muted()
-        };
         fields
             .child(line(
                 t("Nobody can use it until it is brought online again. Its files stay as they are."),
                 ui::fg(),
             ))
-            .child(using)
-            .child(
-                v_flex()
-                    .gap_1()
-                    .child(
-                        div().debug_selector(|| "database-form-close-box".into()).self_start().child(check(
-                            "database-form-close-connections",
-                            t("Close its connections"),
-                            form.close,
-                            cx,
-                            |form: &mut Self, on| form.close = on,
-                        )),
-                    )
-                    .child(line(t(what), tone)),
-            )
+            .children(who(
+                form.using.as_ref(),
+                form.close,
+                "While someone is using it the script fails at once and changes nothing.",
+                cx,
+                |form, on| form.close = on,
+            ))
     }
 }
 

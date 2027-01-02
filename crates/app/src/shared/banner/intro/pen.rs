@@ -157,7 +157,7 @@ impl Pen<'_> {
     /// A one-color SVG whose `canvas` units `m` takes to scene px. It is
     /// rasterized once, `rest` px wide, and only its transform moves: a new
     /// size per frame would fill GPUI's atlas.
-    fn sprite(
+    pub fn sprite(
         &mut self,
         path: &'static str,
         canvas: [f32; 2],
@@ -205,7 +205,8 @@ impl Pen<'_> {
         self.sprite(path, canvas, WORDMARK * header.scale, m, color);
     }
 
-    /// The raccoon without its disc. `placed` gives each layer's transform
+    /// The raccoon without its disc, on a head of its own night with a contour
+    /// that goes wherever the fur does. `placed` gives each layer's transform
     /// from badge-canvas units and its opacity, or `None` while it's away;
     /// `flash` whitens the eyes.
     pub fn face(
@@ -216,11 +217,15 @@ impl Pen<'_> {
         placed: impl Fn(usize) -> Option<(TransformationMatrix, f32)>,
     ) {
         let canvas = [BADGE_CANVAS; 2];
-        for (i, (path, theme, own)) in BADGE_LAYERS.into_iter().skip(1).enumerate() {
+        if let Some((m, alpha)) = placed(0) {
+            let color = night().opacity(alpha);
+            self.sprite("brand/badge/head.svg", canvas, rest, m, color);
+        }
+        for (i, (path, color)) in BADGE_LAYERS.into_iter().skip(1).enumerate() {
             let Some((m, alpha)) = placed(i) else {
                 continue;
             };
-            let color = ink(theme, own).opacity(alpha);
+            let color = Hsla::from(rgb(color)).opacity(alpha);
             if i != EYES || lids == Lids::Open {
                 self.sprite(path, canvas, rest, m, color);
                 if i == EYES && flash > 0. {

@@ -1,13 +1,15 @@
+use gentle_core::sql::anonymize::run;
 use gentle_core::sql::scripts::{
     self, BackupKind, DefaultPaths, Secret, backup_path, can_compress, default_paths_query,
-    parse_default_paths,
+    folder_of, in_folder, parse_default_paths,
 };
 use gpui_kit::component::input::InputState;
-use gpui_kit::component::{Disableable as _, v_flex};
+use gpui_kit::component::{Disableable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use super::fields::{check, choice, field, labelled, line, suggest, text, typed};
+use super::folders::{self, Browses, Folders, Says};
 use super::runner::{Page, Runner, explain};
 use crate::shared::i18n::t;
 use crate::shared::ui;
@@ -21,6 +23,7 @@ pub(super) struct Backup {
     suggested: String,
     /// `None` until the server says.
     folders: Option<DefaultPaths>,
+    browse: Folders,
     copy_only: bool,
     compression: bool,
     /// The edition of the server can.
@@ -39,10 +42,67 @@ impl Backup {
             path: text("", "", window, cx),
             suggested: String::new(),
             folders: None,
+            browse: Folders::default(),
             copy_only: false,
             compression: false,
             can_compress: true,
         }
+    }
+
+    pub(super) fn of(self, kind: BackupKind) -> Self {
+        Self { kind, ..self }
+    }
+}
+
+impl Browses for Backup {
+    const SAYS: Says = folders::BACKUPS;
+    const TAKES_FOLDERS: bool = true;
+
+    fn folders(&self) -> &Folders {
+        &self.browse
+    }
+
+    fn folders_mut(&mut self) -> &mut Folders {
+        &mut self.browse
+    }
+
+    fn path(&self) -> &Entity<InputState> {
+        &self.path
+    }
+
+    fn query(folder: &str) -> String {
+        run::backup_files_query(folder)
+    }
+
+    fn start(&self, cx: &App) -> String {
+        match folder_of(&typed(&self.path, cx)) {
+            folder if folder.is_empty() => self.browse.home(),
+            folder => folder,
+        }
+    }
+
+    fn take_file(runner: &mut Runner<Self>, window: &mut Window, cx: &mut Context<Runner<Self>>) {
+        runner.changed(window, cx);
+    }
+
+    /// With the name it has, which goes on following the kind unless it was
+    /// typed.
+    fn take_folder(
+        runner: &mut Runner<Self>,
+        folder: String,
+        window: &mut Window,
+        cx: &mut Context<Runner<Self>>,
+    ) {
+        let form = &mut runner.form;
+        let path = typed(&form.path, cx);
+        if let Some(folders) = form.folders.as_mut().filter(|_| path == form.suggested) {
+            folders.backup = folder;
+            return;
+        }
+        let name = path.rsplit(['\\', '/']).next().unwrap_or_default();
+        let path = in_folder(&folder, name);
+        let input = form.path.clone();
+        input.update(cx, |input, cx| input.set_value(path, window, cx));
     }
 }
 
@@ -60,7 +120,9 @@ impl Page for Backup {
     fn load(runner: &mut Runner<Self>, window: &mut Window, cx: &mut Context<Runner<Self>>) {
         runner.form.can_compress = runner.version().is_none_or(can_compress);
         runner.ask(default_paths_query(), window, cx, |this, set, _, _| {
-            this.form.folders = Some(parse_default_paths(&set));
+            let folders = parse_default_paths(&set);
+            this.form.browse.home.clone_from(&folders.backup);
+            this.form.folders = Some(folders);
         });
     }
 
@@ -83,6 +145,14 @@ impl Page for Backup {
         .map_err(explain)
     }
 
+    fn ran(runner: &mut Runner<Self>, window: &mut Window, cx: &mut Context<Runner<Self>>) {
+        folders::ran(runner, window, cx);
+    }
+
+    fn told(runner: &Runner<Self>, cx: &mut Context<Runner<Self>>) -> Option<Div> {
+        folders::told(runner, &typed(&runner.form.path, cx))
+    }
+
     fn fields(runner: &Runner<Self>, cx: &mut Context<Runner<Self>>) -> Div {
         let (form, busy) = (&runner.form, runner.is_running());
         let kind = choice(
@@ -99,8 +169,11 @@ impl Page for Backup {
                 field("File", &form.path, busy).child(line(
                     t("The path is on the server's disk, not on this computer. A file that already exists keeps its backups and gets one more."),
                     ui::muted(),
-                )),
+                ))
+                .child(line(t(folders::SHARED), ui::muted()))
+                .child(h_flex().child(folders::button(busy, cx))),
             )
+            .children(folders::render(runner, cx))
             // The server refuses it on a differential one.
             .when(form.kind != BackupKind::Differential, |fields| {
                 fields.child(check(

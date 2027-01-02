@@ -1,0 +1,5 @@
+# Tests read these files as they are, also on Windows, where git would change
+# the ends of their lines.
+*.rs text eol=lf
+*.sql text eol=lf
+*.tsv text eol=lf

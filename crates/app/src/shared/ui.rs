@@ -33,7 +33,15 @@ use crate::shared::themes::{self, Glass, Theme, mix};
 pub struct Palette {
     pub light: bool,
     pub window_bg: Hsla,
+    /// The ground over a theme's scene or picture, which covers `window_bg`.
+    pub scene_ground: Hsla,
+    pub top_bar: Hsla,
     pub panel: Hsla,
+    pub leading: Hsla,
+    pub trailing: Hsla,
+    pub header: Hsla,
+    pub selected: Hsla,
+    pub status_bar: Hsla,
     pub surface: Hsla,
     pub surface_hover: Hsla,
     pub raised: Hsla,
@@ -46,6 +54,7 @@ pub struct Palette {
     pub fg: Hsla,
     pub muted: Hsla,
     pub faint: Hsla,
+    pub section: Hsla,
     pub accent: Hsla,
     pub accent_active: Hsla,
     pub accent_deep: Hsla,
@@ -83,9 +92,25 @@ fn with_hue(hex: u32, degrees: f32) -> Hsla {
     c
 }
 
+/// The theme's own color beside its accent: `info` or, in the many themes
+/// whose blue is the accent, the terminal's cyan.
+fn second_color(t: &Theme) -> u32 {
+    let hue = |hex: u32| color(hex, 1.).h;
+    let off = (hue(t.info) - hue(t.accent)).abs();
+    if off.min(1. - off) * 360. < 15. {
+        t.ansi[6]
+    } else {
+        t.info
+    }
+}
+
 /// Up to this transparency, every text area keeps WCAG AA over its modeled
 /// backings. Past it, the extreme stretch trades contrast for clearer glass.
 pub const SAFE_TRANSPARENCY: f32 = 0.8;
+
+/// The least the ground stands off a pane (WCAG contrast ratio) at 100 %
+/// Panel color: what tells them apart without lines.
+const APART: f64 = 1.3;
 
 /// Fraction of the unrelaxed alpha kept at maximum transparency, before Opacity.
 const EXTREME_KEEP: f32 = 0.2;
@@ -105,8 +130,14 @@ impl Palette {
     /// the smaller change, by the least amount) wherever the theme's own
     /// pick would fall short on its backings at [`INK_COVERAGE`], so the
     /// floor never has to make a pane opaque.
+    ///
+    /// Panel color takes each zone from one neutral tint for all (0) to its
+    /// own (1): the accent for the top bar and the leading side, the theme's
+    /// second color for the trailing one, a ground that stands off them all.
     pub fn new(t: &Theme, glass: Glass) -> Self {
-        use gentle_core::contrast::{AA_TEXT, AA_UI, Rgb, WORST_BACKDROPS, min_alpha, readable};
+        use gentle_core::contrast::{
+            AA_TEXT, AA_UI, Rgb, WORST_BACKDROPS, min_alpha, ratio, readable,
+        };
 
         let clear = glass.transparency.clamp(0., 1.);
         let opacity = glass.opacity.clamp(0., 1.);
@@ -118,18 +149,62 @@ impl Palette {
         let tint = mix(t.fg, t.accent, 0.6);
         let tinted = |amount: f32| mix(t.bg, tint, amount);
         let accent_deep = mix(t.accent, t.bg, 0.2);
+        let second = second_color(t);
+        // A zone's color, from the neutral one to its own, and how much of
+        // what only a colored zone draws is there.
+        let zones = glass.color_on(t).clamp(0., Glass::MAX_COLOR);
+        let shown = zones.min(1.);
+        let zone = |plain: u32, own: u32| mix(plain, own, zones);
+        let toward = |color: u32, dark: f32, light: f32| {
+            mix(t.bg, color, if t.light { light } else { dark })
+        };
 
         // Each glass role's color, before alpha. OLED: every large surface
         // is true black (blur or a tint would light pixels that should be
         // off); cards and menus sit just above black so they read as layers.
         let black = |other: u32| if t.oled { 0x000000 } else { other };
-        let window_c = black(mix(t.bg, t.fg, 0.03));
-        let panel_c = black(tinted(0.045));
+        let stands = |pane: u32, ground: u32| ratio(Rgb::hex(pane), Rgb::hex(ground)) >= APART;
+        // The first of `steps` that stands off, the last one if none does.
+        let until = |color: &dyn Fn(f32) -> u32, from: f32, stands: &dyn Fn(u32) -> bool| {
+            (0..=30)
+                .map(|step| color(from + step as f32 * 0.01))
+                .find(|&c| stands(c))
+                .unwrap_or_else(|| color(from + 0.3))
+        };
+        // Light themes lift the panes and lower the ground; dark ones the
+        // other way round.
+        // A theme on true black keeps its large areas off.
+        let own = |color: u32| if t.bg == 0x000000 { 0x000000 } else { color };
+        let (own_ground, own_panel) = if t.light {
+            let sides =
+                [(t.accent, 0.1), (second, 0.11)].map(|(color, amount)| mix(t.bg, color, amount));
+            let ground = until(&|a| mix(t.bg, t.accent, a), 0.2, &|c| {
+                sides.iter().all(|&side| stands(side, c))
+            });
+            (ground, mix(t.bg, 0xffffff, 0.6))
+        } else {
+            let ground = mix(mix(t.bg, 0x000000, 0.72), t.accent, 0.06);
+            (ground, until(&tinted, 0.075, &|c| stands(c, ground)))
+        };
+        let side = |color: u32, dark: f32, light: f32| match t.light {
+            true => mix(t.bg, color, light),
+            false => until(&|a| mix(t.bg, color, a), dark, &|c| stands(c, own_ground)),
+        };
+        let (window_plain, panel_plain) = (mix(t.bg, t.fg, 0.03), tinted(0.045));
+        let window_c = black(zone(window_plain, own(own_ground)));
+        let panel_c = black(zone(panel_plain, own(own_panel)));
+        let leading_c = black(zone(panel_plain, own(side(t.accent, 0.16, 0.1))));
+        let trailing_c = black(zone(panel_plain, own(side(second, 0.13, 0.11))));
+        let top_bar_c = toward(t.accent, 0.2 * zones, 0.24 * zones);
+        let header_c = toward(t.accent, 0.13 * zones, 0.14 * zones);
         let surface_c = if t.oled {
             mix(t.bg, t.raised, 0.5)
-        } else {
+        } else if t.light {
             tinted(0.09)
+        } else {
+            zone(tinted(0.09), tinted(0.13))
         };
+        let status_c = zone(surface_c, toward(t.accent, 0.24, 0.2));
         // Dark cards need a bigger step to show a hover: a light background
         // reads a 15 % tint, a dark one barely does.
         let hover_c = if t.oled {
@@ -139,11 +214,12 @@ impl Palette {
         } else {
             tinted(0.22)
         };
+        let hover_c = zone(hover_c, toward(t.accent, 0.24, 0.17));
         let raised_c = t.raised;
         let well_c = black(if t.light {
-            mix(t.bg, t.fg, 0.035)
+            zone(mix(t.bg, t.fg, 0.035), mix(t.bg, t.fg, 0.05))
         } else {
-            tinted(0.02)
+            zone(tinted(0.02), mix(t.bg, 0x000000, 0.25))
         });
         let popover_c = if t.oled {
             mix(t.bg, t.raised, 0.4)
@@ -158,19 +234,56 @@ impl Palette {
         let worst = WORST_BACKDROPS.map(Rgb::hex);
         let coverage = if opaque { 1. } else { INK_COVERAGE };
         let mut backings: Vec<Rgb> = [popover_c, screen_c].map(Rgb::hex).to_vec();
-        for c in [panel_c, surface_c, hover_c, raised_c, well_c] {
+        for c in [
+            panel_c, surface_c, hover_c, raised_c, well_c, leading_c, trailing_c,
+        ] {
             backings.extend(worst.map(|under| Rgb::hex(c).over(coverage, under)));
         }
-        let ink = |hex: u32, target: f64| readable(Rgb::hex(hex), &backings, target).to_hex();
-        let fg = ink(t.fg, AA_TEXT);
-        let muted = ink(t.muted, AA_TEXT);
-        let accent = ink(t.accent, AA_TEXT);
-        let faint = ink(t.faint, AA_UI);
-        let info = ink(t.info, AA_UI);
-        let success = ink(t.success, AA_UI);
-        let danger = ink(t.danger, AA_UI);
-        let warning = ink(t.warning, AA_UI);
-        let input = ink(t.border, AA_UI);
+        // What is small can be solid, so the ink only minds its own color.
+        if zones > 0. {
+            backings.extend([status_c, top_bar_c, header_c].map(Rgb::hex));
+        }
+        let texts = [
+            (t.fg, AA_TEXT),
+            (t.muted, AA_TEXT),
+            (t.accent, AA_TEXT),
+            (t.faint, AA_UI),
+            (t.info, AA_UI),
+            (t.success, AA_UI),
+            (t.danger, AA_UI),
+            (t.warning, AA_UI),
+            (t.border, AA_UI),
+        ];
+        let ink = |hex: u32, target: f64, on: &[Rgb]| readable(Rgb::hex(hex), on, target).to_hex();
+        // The chosen row takes as much of the accent as the theme's text can
+        // be read on; only below the least that marks it does the ink move.
+        let own_selected = {
+            let inks = texts.map(|(hex, target)| (Rgb::hex(ink(hex, target, &backings)), target));
+            let (most, least) = if t.light { (24, 18) } else { (36, 28) };
+            (least..=most)
+                .rev()
+                .map(|percent| mix(t.bg, t.accent, percent as f32 / 100.))
+                .find(|&c| {
+                    inks.iter()
+                        .all(|&(ink, target)| ratio(ink, Rgb::hex(c)) >= target)
+                })
+                .unwrap_or_else(|| mix(t.bg, t.accent, least as f32 / 100.))
+        };
+        let selected_c = zone(raised_c, own_selected);
+        if zones > 0. {
+            backings.push(Rgb::hex(selected_c));
+        }
+        let [
+            fg,
+            muted,
+            accent,
+            faint,
+            info,
+            success,
+            danger,
+            warning,
+            input,
+        ] = texts.map(|(hex, target)| ink(hex, target, &backings));
         let on_accent = readable(
             Rgb::hex(if t.light {
                 0xffffff
@@ -195,10 +308,19 @@ impl Palette {
             (input, AA_UI),
         ]
         .map(|(c, target)| (Rgb::hex(c), target));
+        // Its own color needs to be seen: a colored ground is more solid.
+        let own_window_a = fade(0.95, 0.45) * relax;
         let window_a = if opaque {
             1.
         } else {
-            fade(if t.light { 0.92 } else { 0.9 }, 0.3) * relax
+            let plain = fade(if t.light { 0.92 } else { 0.9 }, 0.3) * relax;
+            plain + (own_window_a - plain) * shown
+        };
+        // On true black the scene is all that lights the gaps.
+        let scene_a = if t.bg == 0x000000 {
+            0.
+        } else {
+            own_window_a * shown
         };
         // Hold the fade at the AA floor, then relax it in the extreme stretch
         // before Opacity lifts it toward opaque.
@@ -213,40 +335,68 @@ impl Palette {
         // A pane sits on the window's ground over the desktop, or directly
         // on the theme backdrop. Only a sky without a picture has a known
         // palette; include the theme bg that the backdrop can fade toward.
-        let mut backings: Vec<Rgb> = match &t.background {
+        let scene = |under: u32| Rgb::hex(window_c).over(f64::from(scene_a), Rgb::hex(under));
+        let grounds: Vec<Rgb> = match &t.background {
             Some(background) if background.image.is_none() && !background.sky.is_empty() => {
-                background
-                    .sky
-                    .iter()
-                    .copied()
-                    .chain([t.bg])
-                    .map(Rgb::hex)
-                    .collect()
+                let sky = background.sky.iter().copied();
+                sky.chain([t.bg]).map(scene).collect()
             }
-            Some(_) => worst.to_vec(),
+            Some(_) => WORST_BACKDROPS.map(scene).to_vec(),
             None => worst
                 .map(|d| Rgb::hex(window_c).over(f64::from(window_a), d))
                 .to_vec(),
         };
-        let panel_a = text_alpha(panel_c, fade(0.93, 0.16), &backings);
-        // Cards, wells and rows sit on a pane.
-        for backing in &mut backings {
-            *backing = Rgb::hex(panel_c).over(f64::from(panel_a), *backing);
-        }
+        let pane_a = |c: u32| text_alpha(c, fade(0.93, 0.16), &grounds);
+        // A zone with its own color keeps more of it than the middle, which
+        // is where a scene shows.
+        let own_a = |c: u32| text_alpha(c, fade(0.97, 0.6), &grounds);
+        let side_a = |c: u32| {
+            let plain = pane_a(c);
+            plain + (own_a(c) - plain) * shown
+        };
+        let (panel_a, leading_a, trailing_a) =
+            (pane_a(panel_c), side_a(leading_c), side_a(trailing_c));
+        let top_bar_a = match t.clear_top_bar {
+            true => 0.,
+            // Its text reads from where a scene starts on, not only at 100 %.
+            false => own_a(top_bar_c) * (zones / Glass::SCENE_COLOR).min(1.),
+        };
+        let header_a = if t.oled { 1. } else { 0.75 } * shown;
+        // Cards, wells and rows sit on a pane, in the middle or at a side.
+        let backings: Vec<Rgb> = [
+            (panel_c, panel_a),
+            (leading_c, leading_a),
+            (trailing_c, trailing_a),
+        ]
+        .into_iter()
+        .flat_map(|(c, a)| {
+            let over = move |&under: &Rgb| Rgb::hex(c).over(f64::from(a), under);
+            grounds.iter().map(over).collect::<Vec<_>>()
+        })
+        .collect();
         let surface_a = text_alpha(surface_c, fade(0.94, 0.4), &backings);
+        let status_a = text_alpha(status_c, fade(0.94, 0.4), &backings);
         let hover_a = text_alpha(
             hover_c,
             fade(0.96, if t.light { 0.55 } else { 0.65 }),
             &backings,
         );
         let raised_a = text_alpha(raised_c, fade(0.96, 0.7), &backings);
+        let selected_a = text_alpha(selected_c, fade(0.96, 0.7), &backings);
         let well_a = text_alpha(well_c, fade(0.92, 0.45), &backings);
 
         let solid = |hex| color(hex, 1.);
         Self {
             light: t.light,
             window_bg: color(window_c, window_a),
+            scene_ground: color(window_c, scene_a),
+            top_bar: color(top_bar_c, top_bar_a),
             panel: color(panel_c, panel_a),
+            leading: color(leading_c, leading_a),
+            trailing: color(trailing_c, trailing_a),
+            header: color(header_c, header_a),
+            selected: color(selected_c, selected_a),
+            status_bar: color(status_c, status_a),
             surface: color(surface_c, surface_a),
             surface_hover: color(hover_c, hover_a),
             raised: color(raised_c, raised_a),
@@ -270,6 +420,7 @@ impl Palette {
             fg: solid(fg),
             muted: solid(muted),
             faint: solid(faint),
+            section: solid(mix(faint, accent, shown)),
             accent: solid(accent),
             accent_active: solid(t.accent_active),
             accent_deep: solid(accent_deep),
@@ -303,6 +454,13 @@ impl Palette {
     }
 }
 
+impl Palette {
+    /// Whether the zones have their own colors (Panel color above 0 %).
+    pub fn is_zoned(&self) -> bool {
+        self.header.a > 0.
+    }
+}
+
 /// How much of a glass text area the ink is made to read over (with the
 /// worst backdrop showing through the rest). A balance: lower keeps more
 /// glass but recolors more of a theme (0.85 turned Solarized's blue and
@@ -310,9 +468,43 @@ impl Palette {
 /// own background but leaves the panes nearly opaque.
 pub const INK_COVERAGE: f64 = 0.92;
 
-/// Panes, sidebars and screens.
+/// The panes in the middle of a window, and any without a side.
 pub fn panel() -> Hsla {
     themes::palette(|p| p.panel)
+}
+/// The panel at a window's leading side: the sidebar, a database's explorer.
+pub fn leading() -> Hsla {
+    themes::palette(|p| p.leading)
+}
+/// The panel at a window's trailing side: the files.
+pub fn trailing() -> Hsla {
+    themes::palette(|p| p.trailing)
+}
+/// Whether each zone has its color, and so the panels stand off the top bar
+/// too, clear or not.
+pub fn is_zoned() -> bool {
+    themes::palette(Palette::is_zoned)
+}
+/// Behind a diff's lines: as code, or the window's ground while no zone has
+/// a color.
+pub fn diff_bg() -> Hsla {
+    themes::palette(|p| if p.is_zoned() { p.well } else { p.window_bg })
+}
+/// The window's top bar, over its ground.
+pub fn top_bar() -> Hsla {
+    themes::palette(|p| p.top_bar)
+}
+/// A panel's head or tab strip, over the panel.
+pub fn header() -> Hsla {
+    themes::palette(|p| p.header)
+}
+/// The row or tab chosen in a list.
+pub fn selected() -> Hsla {
+    themes::palette(|p| p.selected)
+}
+/// The bar at a panel's foot.
+pub fn status_bar() -> Hsla {
+    themes::palette(|p| p.status_bar)
 }
 /// Cards and fields.
 pub fn surface() -> Hsla {
@@ -321,7 +513,7 @@ pub fn surface() -> Hsla {
 pub fn surface_hover() -> Hsla {
     themes::palette(|p| p.surface_hover)
 }
-/// User messages, selected rows.
+/// User messages, the chosen option of a switch.
 pub fn raised() -> Hsla {
     themes::palette(|p| p.raised)
 }
@@ -551,7 +743,7 @@ pub fn apply_theme(cx: &mut App) {
         c.popover_foreground = p.fg;
         c.list = clear;
         c.list_hover = p.surface_hover;
-        c.list_active = p.raised;
+        c.list_active = p.selected;
         c.list_active_border = p.accent;
         c.primary = p.accent;
         c.primary_hover = p.accent_active;
@@ -592,11 +784,11 @@ pub fn apply_theme(cx: &mut App) {
         c.scrollbar_thumb_hover = p.scrollbar_hover;
         c.tab_bar = clear;
         c.tab = clear;
-        c.tab_active = p.raised;
+        c.tab_active = p.selected;
         c.tab_foreground = p.muted;
         c.tab_active_foreground = p.fg;
         c.title_bar = clear;
-        // Tern has no rule under the title bar; panes start right below it.
+        // Tern has no rule under the title bar: the ground is the gap.
         c.title_bar_border = clear;
         c.overlay = color(0x000000, if p.light { 0.3 } else { 0.48 });
         // The data grid (DataTable). Not `table_head*`: Markdown tables use them.
@@ -664,6 +856,26 @@ pub fn chip(text: impl Into<SharedString>, color: Hsla) -> Div {
         .border_1()
         .border_color(color.opacity(0.22))
         .child(text.into())
+}
+
+/// How much of a tone [`wash`] has.
+const WASH: f32 = 0.15;
+
+/// A solid surface in `color`'s tone, for what is marked with it and has text
+/// on it: see [`ink_on`].
+pub fn wash(color: Hsla) -> Hsla {
+    popover_bg().blend(color.opacity(WASH))
+}
+
+/// `color` as text on the solid `surface`: itself or, when it wouldn't read
+/// (4.5:1), nudged by the least toward white or black.
+pub fn ink_on(color: Hsla, surface: Hsla) -> Hsla {
+    use gentle_core::contrast::{AA_TEXT, Rgb, readable};
+    let solid = |color: Hsla| {
+        let color = gpui_kit::Rgba::from(color);
+        Rgb([color.r, color.g, color.b].map(f64::from))
+    };
+    rgb(readable(solid(color), &[solid(surface)], AA_TEXT).to_hex()).into()
 }
 
 /// "Press ⌃C again to close" (`Ctrl+C` off macOS) for a double Ctrl+C's
@@ -818,7 +1030,7 @@ pub fn section_label(text: impl Into<SharedString>) -> Div {
     div()
         .text_size(rems(10. / 16.))
         .font_weight(FontWeight::SEMIBOLD)
-        .text_color(faint())
+        .text_color(themes::palette(|p| p.section))
         .child(text.into().to_uppercase())
 }
 
@@ -987,6 +1199,29 @@ pub fn segmented(
     selected: Option<usize>,
     on_select: impl Fn(&usize, &mut gpui_kit::Window, &mut App) + 'static,
 ) -> Div {
+    let options = labels.iter().map(|label| (None, *label));
+    segments(id, options, selected, false, on_select)
+}
+
+/// [`segmented`] with an icon before each label or, `compact`, in its place.
+pub fn icon_segmented(
+    id: &'static str,
+    options: &[(IconName, &'static str)],
+    selected: Option<usize>,
+    compact: bool,
+    on_select: impl Fn(&usize, &mut Window, &mut App) + 'static,
+) -> Div {
+    let options = options.iter().map(|(icon, label)| (Some(*icon), *label));
+    segments(id, options, selected, compact, on_select)
+}
+
+fn segments(
+    id: &'static str,
+    options: impl Iterator<Item = (Option<IconName>, &'static str)>,
+    selected: Option<usize>,
+    compact: bool,
+    on_select: impl Fn(&usize, &mut Window, &mut App) + 'static,
+) -> Div {
     use gpui_kit::{InteractiveElement as _, StatefulInteractiveElement as _};
     let on_select = std::rc::Rc::new(on_select);
     div()
@@ -999,11 +1234,12 @@ pub fn segmented(
         .bg(well())
         .border_1()
         .border_color(border())
-        .children(labels.iter().enumerate().map(|(i, label)| {
+        .children(options.enumerate().map(|(i, (icon, label))| {
             let active = Some(i) == selected;
             let on_select = on_select.clone();
-            div()
+            let option = div()
                 .id((id, i))
+                .debug_selector(move || format!("{id}-{i}"))
                 .px_2p5()
                 .py_1()
                 .rounded_md()
@@ -1014,8 +1250,19 @@ pub fn segmented(
                 .when(!active, |d| {
                     d.text_color(muted()).hover(|d| d.text_color(fg()))
                 })
-                .on_click(move |_, window, cx| on_select(&i, window, cx))
-                .child(*label)
+                .on_click(move |_, window, cx| on_select(&i, window, cx));
+            let Some(icon) = icon else {
+                return option.child(label);
+            };
+            let option = option
+                .flex()
+                .items_center()
+                .gap_1p5()
+                .child(Icon::new(icon).xsmall());
+            match compact {
+                true => option.tooltip(move |window, cx| tooltip(label).build(window, cx)),
+                false => option.child(label),
+            }
         }))
 }
 
@@ -1755,12 +2002,180 @@ mod tests {
         assert_eq!(tail("a", 5), ("a".to_string(), 0));
     }
 
+    /// The colors a screen got before the zones had their own, as the bytes
+    /// drawn, hashed (FNV-1a): a line per theme, a column per glass of
+    /// [`plain`].
+    const PLAIN: &str = include_str!("ui/plain.tsv");
+
+    fn plain(p: &Palette) -> u64 {
+        [
+            p.window_bg,
+            p.panel,
+            p.surface,
+            p.surface_hover,
+            p.raised,
+            p.well,
+            p.border,
+            p.border_strong,
+            p.input,
+            p.fg,
+            p.muted,
+            p.faint,
+            p.accent,
+            p.accent_active,
+            p.accent_deep,
+            p.on_accent,
+            p.champagne,
+            p.info,
+            p.success,
+            p.danger,
+            p.danger_hover,
+            p.danger_active,
+            p.warning,
+            p.purple,
+            p.teal,
+            p.selection,
+            p.popover,
+            p.screen,
+            p.scrollbar_hover,
+            p.backdrop,
+        ]
+        .into_iter()
+        .flat_map(|color| {
+            let c = gpui_kit::Rgba::from(color);
+            [c.r, c.g, c.b, c.a].map(|channel| (channel * 255.).round() as u8)
+        })
+        .fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
+            (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+        })
+    }
+
+    fn with_color(color: f32) -> Glass {
+        Glass {
+            color: Some(color),
+            ..Glass::DEFAULT
+        }
+    }
+
+    #[test]
+    fn without_panel_color_every_theme_looks_as_it_did() {
+        let catalog = crate::shared::themes::test_catalog();
+        for line in PLAIN.lines() {
+            let (name, hashes) = line.split_once('\t').unwrap();
+            let theme = catalog.iter().find(|t| t.name == name).unwrap();
+            let glasses = [(0.4, 0.25), (0., 0.), (0.8, 0.), (1., 0.25)];
+            for ((transparency, opacity), hash) in glasses.into_iter().zip(hashes.split('\t')) {
+                let p = Palette::new(
+                    theme,
+                    Glass {
+                        opacity,
+                        ..clear_at(transparency)
+                    },
+                );
+                assert_eq!(format!("{:016x}", plain(&p)), hash, "{name}");
+                assert_eq!((p.leading, p.trailing), (p.panel, p.panel), "{name}");
+                assert_eq!((p.selected, p.status_bar), (p.raised, p.surface), "{name}");
+                assert_eq!(p.section, p.faint, "{name}");
+                assert!(!p.is_zoned(), "{name}");
+                let unseen = [p.top_bar.a, p.header.a, p.scene_ground.a];
+                assert_eq!(unseen, [0.; 3], "{name}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_theme_with_a_scene_starts_with_less_panel_color_to_show_it() {
+        for theme in [themes::example_themes(), themes::builtin_themes()].concat() {
+            let scene = theme.background.as_ref();
+            let scene = scene.is_some_and(|b| b.scene.is_some() || b.image.is_some());
+            let start = if scene { Glass::SCENE_COLOR } else { 1. };
+            assert_eq!(Glass::DEFAULT.color_on(&theme), start, "{}", theme.name);
+            let plain = |glass| format!("{:?}", Palette::new(&theme, glass).panel);
+            assert_eq!(
+                plain(Glass::DEFAULT),
+                plain(with_color(start)),
+                "{}",
+                theme.name
+            );
+            // What a person chose goes for every theme.
+            assert_eq!(with_color(0.7).color_on(&theme), 0.7, "{}", theme.name);
+        }
+    }
+
+    #[test]
+    fn our_themes_with_a_scene_show_it_behind_the_top_bar() {
+        for theme in [themes::example_themes(), themes::builtin_themes()].concat() {
+            let p = Palette::new(&theme, Glass::DEFAULT);
+            let clear = theme.background.as_ref().is_some_and(|b| b.scene.is_some());
+            assert_eq!(p.top_bar.a == 0., clear, "{}", theme.name);
+            // The panels stand off it all the same, each with its color.
+            assert!(p.is_zoned(), "{}", theme.name);
+        }
+    }
+
+    #[test]
+    fn the_ground_stands_off_every_pane() {
+        use gentle_core::contrast::{Rgb, ratio};
+        let solid = |c: Hsla| {
+            let c = gpui_kit::Rgba::from(c);
+            Rgb([c.r, c.g, c.b].map(f64::from))
+        };
+        for theme in crate::shared::themes::test_catalog() {
+            // On true black they are told apart by their heads and rows.
+            if theme.bg == 0x000000 {
+                continue;
+            }
+            // At 100 %: a scene starts under it, to be seen.
+            let p = Palette::new(&theme, with_color(1.));
+            let ground = solid(p.window_bg);
+            let off = [p.panel, p.leading, p.trailing].map(|c| ratio(solid(c), ground));
+            assert!(
+                off.iter().all(|&ratio| ratio >= 1.2),
+                "{}: {off:.2?}",
+                theme.name
+            );
+        }
+    }
+
+    #[test]
+    fn the_trailing_side_has_another_color_even_if_info_is_the_accent() {
+        let catalog = crate::shared::themes::test_catalog();
+        let find = |name: &str| catalog.iter().find(|t| t.name == name).unwrap();
+        for (name, second) in [
+            ("Gentleman-Sexy", find("Gentleman-Sexy").info),
+            ("Mapache Neon Tokyo", find("Mapache Neon Tokyo").ansi[6]),
+        ] {
+            assert_eq!(second_color(find(name)), second, "{name}");
+        }
+    }
+
+    #[test]
+    fn oled_themes_take_the_color_only_where_little_is_lit() {
+        for theme in crate::shared::themes::test_catalog() {
+            if theme.bg != 0 {
+                continue;
+            }
+            for color in [1., Glass::MAX_COLOR] {
+                let p = Palette::new(&theme, with_color(color));
+                for large in [p.window_bg, p.panel, p.leading, p.trailing, p.well] {
+                    assert_eq!(large.opacity(1.).l, 0., "{} at {color}", theme.name);
+                }
+                assert_eq!(p.scene_ground.a, 0., "{} at {color}", theme.name);
+            }
+            let p = Palette::new(&theme, Glass::DEFAULT);
+            for small in [p.top_bar, p.header, p.selected, p.status_bar] {
+                assert!(small.l > 0., "{}", theme.name);
+            }
+        }
+    }
+
     /// The glass at `transparency`, Opacity 0 (the clearest it gets).
     fn clear_at(transparency: f32) -> Glass {
         Glass {
             transparency,
             blur: 0.,
             opacity: 0.,
+            color: Some(0.),
         }
     }
 
@@ -1906,15 +2321,33 @@ mod tests {
         };
         // Panes sit on the window's ground, or right on a theme's backdrop;
         // cards, wells and rows on a pane.
-        let ground = if pictured {
-            Rgb::hex(backdrop)
-        } else {
-            over(p.window_bg, Rgb::hex(backdrop))
-        };
-        let pane = over(p.panel, ground);
-        let mut backings = vec![pane, split(p.popover).0, split(p.screen).0];
-        for role in [p.surface, p.surface_hover, p.raised, p.well] {
-            backings.push(over(role, pane));
+        let ground = over(
+            if pictured {
+                p.scene_ground
+            } else {
+                p.window_bg
+            },
+            Rgb::hex(backdrop),
+        );
+        let mut backings = vec![split(p.popover).0, split(p.screen).0];
+        if p.top_bar.a > 0. {
+            backings.push(over(p.top_bar, ground));
+        }
+        for pane in [p.panel, p.leading, p.trailing] {
+            let pane = over(pane, ground);
+            backings.push(pane);
+            for role in [
+                p.surface,
+                p.surface_hover,
+                p.raised,
+                p.well,
+                p.header,
+                p.selected,
+                p.status_bar,
+            ] {
+                backings.push(over(role, pane));
+            }
+            backings.push(over(p.selected, over(p.header, pane)));
         }
         let roles = [
             ("fg", p.fg, AA_TEXT),
@@ -1961,7 +2394,15 @@ mod tests {
                 }
                 _ => WORST_BACKDROPS.to_vec(),
             };
-            for glass in [Glass::DEFAULT, clear_at(SAFE_TRANSPARENCY), clear_at(0.)] {
+            let glasses = [Glass::DEFAULT, clear_at(SAFE_TRANSPARENCY), clear_at(0.)]
+                .into_iter()
+                .flat_map(|glass| {
+                    [0., Glass::SCENE_COLOR, 1., Glass::MAX_COLOR].map(|color| Glass {
+                        color: Some(color),
+                        ..glass
+                    })
+                });
+            for glass in glasses {
                 let p = Palette::new(theme, glass);
                 for &backdrop in &backdrops {
                     for (role, ratio, target) in contrasts(&p, backdrop, theme.background.is_some())
@@ -1977,6 +2418,25 @@ mod tests {
             }
         }
         assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    #[test]
+    fn text_on_a_washed_surface_meets_aa_in_every_theme() {
+        use gentle_core::contrast::{AA_TEXT, Rgb, ratio};
+        let solid = |color: Hsla| {
+            let color = gpui_kit::Rgba::from(color);
+            Rgb([color.r, color.g, color.b].map(f64::from))
+        };
+        for theme in crate::shared::themes::test_catalog() {
+            let p = Palette::new(&theme, Glass::DEFAULT);
+            for tone in [p.danger, p.success, p.teal, p.info, p.purple, p.muted] {
+                let surface = p.popover.blend(tone.opacity(WASH));
+                for text in [p.fg, p.muted, p.warning, tone] {
+                    let found = ratio(solid(ink_on(text, surface)), solid(surface));
+                    assert!(found >= AA_TEXT - 0.01, "{}: {found:.2}", theme.name);
+                }
+            }
+        }
     }
 
     #[test]
@@ -2036,6 +2496,7 @@ mod tests {
             transparency: 1.,
             blur: 1.,
             opacity: 1.,
+            color: Some(0.),
         };
         assert_eq!(
             Palette::new(&theme, clear_at(0.)),

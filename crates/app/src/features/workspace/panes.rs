@@ -213,7 +213,8 @@ impl Workspace {
         let w = rem(layout.chat_width
             + (layout.right_dock.width + layout.right_dock.gap) * (1. - fraction)
             + layout.devices.width * (1. - devices_fraction));
-        let h = f32::from(viewport.height) - rem(super::render::TITLE_BAR_HEIGHT + 6.);
+        let h = f32::from(viewport.height)
+            - rem(super::render::TITLE_BAR_HEIGHT + super::render::bar_gap() + 6.);
         let mut out = Vec::new();
         if let Some(tree) = self.tab().and_then(|t| t.built_tree()) {
             leaf_sizes(tree, w, h, &mut out);

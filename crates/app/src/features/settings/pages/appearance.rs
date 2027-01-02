@@ -35,6 +35,7 @@ pub(super) fn render(
                 }))
                 .child(view.theme_section(cx)),
         )
+        .child(view.sql_colors.clone())
         .child(
             section(IconName::SquareTerminal, t("Terminal appearance"))
                 .child(row(t("Theme (terminal)"), or_dash(&snapshot.theme, t("default"))))

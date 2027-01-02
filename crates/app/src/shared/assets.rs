@@ -366,6 +366,10 @@ const BRAND: &[(&str, &[u8])] = &[
         include_bytes!("../../assets/brand/badge/eyes-wink-line.svg"),
     ),
     (
+        "brand/badge/head.svg",
+        include_bytes!("../../assets/brand/badge/head.svg"),
+    ),
+    (
         "brand/wordmark-osdy.svg",
         include_bytes!("../../assets/brand/wordmark-osdy.svg"),
     ),
@@ -404,6 +408,46 @@ const BRAND: &[(&str, &[u8])] = &[
     (
         "brand/glyphs/code-e.svg",
         include_bytes!("../../assets/brand/glyphs/code-e.svg"),
+    ),
+    (
+        "brand/glyphs/management-a.svg",
+        include_bytes!("../../assets/brand/glyphs/management-a.svg"),
+    ),
+    (
+        "brand/glyphs/management-cap-m.svg",
+        include_bytes!("../../assets/brand/glyphs/management-cap-m.svg"),
+    ),
+    (
+        "brand/glyphs/management-e.svg",
+        include_bytes!("../../assets/brand/glyphs/management-e.svg"),
+    ),
+    (
+        "brand/glyphs/management-g.svg",
+        include_bytes!("../../assets/brand/glyphs/management-g.svg"),
+    ),
+    (
+        "brand/glyphs/management-m.svg",
+        include_bytes!("../../assets/brand/glyphs/management-m.svg"),
+    ),
+    (
+        "brand/glyphs/management-n.svg",
+        include_bytes!("../../assets/brand/glyphs/management-n.svg"),
+    ),
+    (
+        "brand/glyphs/management-t.svg",
+        include_bytes!("../../assets/brand/glyphs/management-t.svg"),
+    ),
+    (
+        "brand/glyphs/sql-l.svg",
+        include_bytes!("../../assets/brand/glyphs/sql-l.svg"),
+    ),
+    (
+        "brand/glyphs/sql-q.svg",
+        include_bytes!("../../assets/brand/glyphs/sql-q.svg"),
+    ),
+    (
+        "brand/glyphs/sql-s.svg",
+        include_bytes!("../../assets/brand/glyphs/sql-s.svg"),
     ),
     (
         "brand/cursor.svg",
@@ -539,6 +583,44 @@ mod tests {
             assert_eq!(alpha(path, x, y), 255, "{path}: left eye");
             assert_eq!(alpha(path, right_x, y), right_alpha, "{path}: right eye");
         }
+    }
+
+    /// The head under the loose raccoon is as wide as all its layers and six
+    /// units more, so that none of them touches the ground.
+    #[test]
+    fn the_head_stands_out_six_units_from_every_layer() {
+        use resvg::tiny_skia::{Pixmap, Transform};
+
+        let ink = |path: &str| {
+            let bytes = AppAssets.load(path).unwrap().unwrap();
+            let tree = Tree::from_data(&bytes, &Options::default()).unwrap();
+            let mut image = Pixmap::new(384, 384).unwrap();
+            resvg::render(&tree, Transform::identity(), &mut image.as_mut());
+            image
+        };
+        let head = ink("brand/badge/head.svg");
+        let covers = |x: i32, y: i32| head.pixel(x as u32, y as u32).unwrap().alpha() == 255;
+        for layer in [
+            "blue-fur",
+            "inner-ears",
+            "amber-tuft",
+            "brows-and-cheeks",
+            "muzzle",
+            "nose",
+            "code-eyes",
+        ] {
+            let image = ink(&format!("brand/badge/{layer}.svg"));
+            for (i, pixel) in image.pixels().iter().enumerate() {
+                let (x, y) = (i as i32 % 384, i as i32 / 384);
+                if pixel.alpha() == 255 {
+                    for (dx, dy) in [(-5, 0), (5, 0), (0, -5), (0, 5)] {
+                        assert!(covers(x + dx, y + dy), "{layer} at {x}, {y}");
+                    }
+                }
+            }
+        }
+        let left = (0..384).find(|&x| (0..384).any(|y| head.pixel(x, y).unwrap().alpha() > 0));
+        assert!(left.is_some_and(|x| x > 60), "no more than the contour");
     }
 
     /// Every icon a workspace badge offers is embedded: the picker draws

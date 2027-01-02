@@ -239,6 +239,11 @@ impl Node {
         }
     }
 
+    /// A database that isn't online, whatever state it is in.
+    pub fn is_down(&self) -> bool {
+        self.kind == Kind::Database && !["", NO_ACCESS].contains(&self.detail.as_str())
+    }
+
     /// Makes an open database the connection's current one.
     pub fn use_script(&self) -> Option<String> {
         let database = self.database.as_deref().filter(|_| self.open)?;
@@ -900,6 +905,9 @@ impl Node {
     }
 }
 
+/// The detail of an online database that this login can't enter.
+const NO_ACCESS: &str = "no access";
+
 fn detail(folder: Folder, row: &[Option<String>]) -> String {
     let text = |at| cell(row, at).unwrap_or_default().to_string();
     let when = |at, word: &str| flag(row, at).then(|| word.to_string());
@@ -910,7 +918,7 @@ fn detail(folder: Folder, row: &[Option<String>]) -> String {
     let parts = match folder {
         Folder::Databases | Folder::SystemDatabases => match cell(row, 2) {
             Some("ONLINE") if flag(row, 3) => vec![],
-            Some("ONLINE") => vec![Some("no access".into())],
+            Some("ONLINE") => vec![Some(NO_ACCESS.into())],
             _ => vec![Some(text(2))],
         },
         Folder::Logins | Folder::DatabaseTriggers | Folder::Triggers => vec![when(2, "disabled")],
@@ -1618,6 +1626,9 @@ mod tests {
         assert_eq!(labels(&databases), ["System Databases", "a", "b", "c"]);
         let details: Vec<_> = databases.iter().map(|node| node.detail.as_str()).collect();
         assert_eq!(details, ["", "", "RESTORING", "no access"]);
+        // The one without access is online.
+        let down: Vec<_> = databases.iter().map(Node::is_down).collect();
+        assert_eq!(down, [false, false, true, false]);
         assert!(matches!(databases[1].children(), Children::Nodes(_)));
         assert_eq!(databases[2].children(), Children::None);
         assert_eq!(databases[3].children(), Children::None);

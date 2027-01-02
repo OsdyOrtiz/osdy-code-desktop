@@ -55,6 +55,9 @@ pub struct Theme {
     /// the theme file sets `"solid": true` (`ui::Palette::new` keeps every
     /// glass role alpha 1.0, like OLED's layers but not black).
     pub solid: bool,
+    /// No color of its own on the window's top bar, so the scene shows behind
+    /// it: the theme file sets `"clearTopBar": true`.
+    pub clear_top_bar: bool,
     pub bg: u32,
     pub fg: u32,
     pub muted: u32,
@@ -244,6 +247,7 @@ pub fn parse_pi_theme(text: &str, source: Source, file: Option<&Path>) -> Option
         light,
         oled: false,
         solid: value.get("solid").and_then(Value::as_bool).unwrap_or(false),
+        clear_top_bar: (value.get("clearTopBar").and_then(Value::as_bool)).unwrap_or(false),
         bg,
         fg,
         muted,
@@ -450,6 +454,7 @@ fn from_scheme(s: &Scheme) -> Theme {
         light: s.light,
         oled: false,
         solid: false,
+        clear_top_bar: false,
         bg: s.bg,
         fg: s.fg,
         muted: mix(s.fg, s.bg, 0.35),
@@ -488,6 +493,7 @@ fn oled_black() -> Theme {
         light: false,
         oled: true,
         solid: false,
+        clear_top_bar: false,
         bg: 0x000000,
         fg: 0xdcd4d9,
         muted: 0x958590,
@@ -715,22 +721,23 @@ pub fn read_persisted(path: &Path) -> Option<String> {
 }
 
 /// The persisted Appearance sliders. Each key is read on its own and
-/// clamped to 0–1; a missing or unreadable one (a settings file from
+/// kept in its range; a missing or unreadable one (a settings file from
 /// before the slider existed) takes its default.
 pub fn read_glass(path: &Path) -> Glass {
     let settings = read_settings(path);
-    let key = |name: &str, default: f32| {
-        settings
-            .as_ref()
-            .and_then(|s| s.get(name)?.as_f64())
-            .map_or(default, |v| (v as f32).clamp(0., 1.))
+    let chosen = |name: &str| {
+        let value = settings.as_ref()?.get(name)?.as_f64()?;
+        Some(value as f32)
     };
+    let key = |name: &str, default: f32| chosen(name).unwrap_or(default);
     let d = Glass::DEFAULT;
     Glass {
         transparency: key(Glass::TRANSPARENCY, d.transparency),
         blur: key(Glass::BLUR, d.blur),
         opacity: key(Glass::OPACITY, d.opacity),
+        color: chosen(Glass::COLOR),
     }
+    .in_range()
 }
 
 /// The persisted interface size in percent (`interfaceScale` holds the
@@ -814,19 +821,19 @@ pub fn write_persisted(path: &Path, name: &str) -> std::io::Result<()> {
     write_key(path, "theme", Value::String(name.to_string()))
 }
 
-/// Set the three Appearance sliders in the app's settings file, keeping
-/// every other key.
+/// Set the Appearance sliders in the app's settings file, keeping every other
+/// key. A Panel color nobody chose isn't written.
 pub fn write_glass(path: &Path, glass: Glass) -> std::io::Result<()> {
     // Two decimals: the sliders' step, and no float noise in the file.
-    let rounded = |v: f32| Value::from((f64::from(v.clamp(0., 1.)) * 100.).round() / 100.);
-    write_keys(
-        path,
-        [
-            (Glass::TRANSPARENCY, rounded(glass.transparency)),
-            (Glass::BLUR, rounded(glass.blur)),
-            (Glass::OPACITY, rounded(glass.opacity)),
-        ],
-    )
+    let rounded = |v: f32| Value::from((f64::from(v) * 100.).round() / 100.);
+    let glass = glass.in_range();
+    let always = [
+        (Glass::TRANSPARENCY, rounded(glass.transparency)),
+        (Glass::BLUR, rounded(glass.blur)),
+        (Glass::OPACITY, rounded(glass.opacity)),
+    ];
+    let color = glass.color.map(|color| (Glass::COLOR, rounded(color)));
+    write_keys(path, always.into_iter().chain(color))
 }
 
 /// Set `interfaceScale` (the factor) in the app's settings file, keeping
@@ -964,8 +971,6 @@ impl TermColors {
 struct Resolved {
     palette: ui::Palette,
     term: TermColors,
-    /// The active theme is [`DEFAULT_THEME`]: the brand keeps its own colors.
-    is_default: bool,
 }
 
 impl Resolved {
@@ -973,8 +978,6 @@ impl Resolved {
         Self {
             palette: ui::Palette::new(theme, glass),
             term: TermColors::new(theme),
-            // The bundled copy only: an imported theme of the same name tints the brand.
-            is_default: theme.name == DEFAULT_THEME && theme.file.is_none(),
         }
     }
 }
@@ -986,7 +989,8 @@ impl Resolved {
 /// glass starts nearly solid.
 pub const DEFAULT_TRANSPARENCY: f32 = if cfg!(target_os = "linux") { 0.15 } else { 0.4 };
 
-/// The Appearance sliders, each 0–1 (shown as 0–100 %).
+/// The Appearance sliders, each from 0 to 1 (shown as 0–100 %) unless it says
+/// otherwise.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Glass {
     /// How much shows through the glass: the chrome (title bar, the gaps
@@ -1000,12 +1004,20 @@ pub struct Glass {
     /// How opaque the areas that always hold text are, from the clearest
     /// the transparency allows (0) to opaque (1).
     pub opacity: f32,
+    /// How much of the theme's color tells the panels apart: 0 tints them
+    /// all alike, 1 gives each zone its own, up to [`Glass::MAX_COLOR`].
+    /// `None` until a person chooses it: the theme's ([`Glass::color_on`]).
+    pub color: Option<f32>,
 }
 
 impl Glass {
     pub const TRANSPARENCY: &str = "transparency";
     pub const BLUR: &str = "blur";
     pub const OPACITY: &str = "opacity";
+    pub const COLOR: &str = "panelColor";
+    pub const MAX_COLOR: f32 = 1.5;
+    /// Where it starts on a theme with a scene or a picture.
+    pub const SCENE_COLOR: f32 = 0.4;
 
     /// Out of the box: AA holds at any Opacity (the floor sees to it), so
     /// the default only adds a margin over the bare minimum; the theme's
@@ -1014,7 +1026,25 @@ impl Glass {
         transparency: DEFAULT_TRANSPARENCY,
         blur: 0.,
         opacity: 0.25,
+        color: None,
     };
+
+    /// The Panel color on `theme`: the chosen one, or less where a scene or a
+    /// picture would be lost behind the panels.
+    pub fn color_on(&self, theme: &Theme) -> f32 {
+        let pictured =
+            (theme.background.as_ref()).is_some_and(|b| b.scene.is_some() || b.image.is_some());
+        (self.color).unwrap_or(if pictured { Self::SCENE_COLOR } else { 1. })
+    }
+
+    fn in_range(self) -> Self {
+        Self {
+            transparency: self.transparency.clamp(0., 1.),
+            blur: self.blur.clamp(0., 1.),
+            opacity: self.opacity.clamp(0., 1.),
+            color: self.color.map(|color| color.clamp(0., Self::MAX_COLOR)),
+        }
+    }
 }
 
 /// The resolved active theme; [`DEFAULT_THEME`] until [`init`] runs.
@@ -1029,15 +1059,34 @@ fn initial_theme() -> Resolved {
     Resolved::new(&default, Glass::DEFAULT)
 }
 
-/// Read the active UI palette.
-pub fn palette<R>(read: impl FnOnce(&ui::Palette) -> R) -> R {
-    let active = ACTIVE.read().unwrap_or_else(|e| e.into_inner());
-    read(&active.palette)
+#[cfg(test)]
+thread_local! {
+    static TEST_PALETTE: std::cell::RefCell<Option<ui::Palette>> =
+        const { std::cell::RefCell::new(None) };
 }
 
-/// Whether the active theme is [`DEFAULT_THEME`].
-pub fn is_default() -> bool {
-    ACTIVE.read().unwrap_or_else(|e| e.into_inner()).is_default
+/// Draw in `theme`'s colors without changing the theme of other tests.
+#[cfg(test)]
+pub(crate) fn with_test_theme<R>(theme: &Theme, test: impl FnOnce() -> R) -> R {
+    struct Reset(Option<ui::Palette>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TEST_PALETTE.set(self.0.take());
+        }
+    }
+    let palette = ui::Palette::new(theme, Glass::DEFAULT);
+    let _reset = Reset(TEST_PALETTE.replace(Some(palette)));
+    test()
+}
+
+/// Read the active UI palette.
+pub fn palette<R>(read: impl FnOnce(&ui::Palette) -> R) -> R {
+    #[cfg(test)]
+    if let Some(palette) = TEST_PALETTE.with_borrow(Clone::clone) {
+        return read(&palette);
+    }
+    let active = ACTIVE.read().unwrap_or_else(|e| e.into_inner());
+    read(&active.palette)
 }
 
 /// Read the active terminal colors.
@@ -1176,6 +1225,7 @@ pub fn init(cx: &mut App) {
         fonts: chosen,
     });
     ui::apply_theme(cx);
+    super::sql_colors::init(cx);
     backdrop::init(cx);
 
     cx.spawn(async move |cx| {
@@ -1447,16 +1497,17 @@ pub fn select(index: usize, cx: &mut App) {
 /// re-blurring the theme's picture); `persist` writes them to the settings
 /// file (the sliders persist on release, not on every drag).
 pub fn set_glass(glass: Glass, persist: bool, cx: &mut App) {
-    let glass = Glass {
-        transparency: glass.transparency.clamp(0., 1.),
-        blur: glass.blur.clamp(0., 1.),
-        opacity: glass.opacity.clamp(0., 1.),
-    };
+    let glass = glass.in_range();
     let themes = cx.global_mut::<Themes>();
     let before = themes.glass;
     themes.glass = glass;
     // Blur only changes the backdrop, not the palette.
-    if (before.transparency, before.opacity) != (glass.transparency, glass.opacity) {
+    if before
+        != (Glass {
+            blur: before.blur,
+            ..glass
+        })
+    {
         let theme = themes.active_theme().clone();
         install(&theme, glass);
         ui::apply_theme(cx);
@@ -1894,34 +1945,6 @@ mod tests {
     }
 
     #[test]
-    fn only_the_default_theme_resolves_as_default() {
-        let themes: Vec<_> = example_themes()
-            .into_iter()
-            .chain(builtin_themes())
-            .collect();
-        let default = themes.iter().find(|t| t.name == DEFAULT_THEME).unwrap();
-        let other = themes.iter().find(|t| t.name != DEFAULT_THEME).unwrap();
-        assert!(Resolved::new(default, Glass::DEFAULT).is_default);
-        assert!(!Resolved::new(other, Glass::DEFAULT).is_default);
-    }
-
-    #[test]
-    fn an_import_named_like_the_bundled_default_still_tints_the_banner() {
-        let path = Path::new("imported.gentletheme");
-        let imported = parse_pi_theme(
-            r##"{"name":"Mapache Neon Tokyo","colors":{"accent":"#d9436a"}}"##,
-            Source::App,
-            Some(path),
-        )
-        .unwrap();
-        let catalog = load_catalog(Vec::new(), vec![imported]);
-        let active = &catalog[pick_default(&catalog, None)];
-
-        assert_eq!(active.file.as_deref(), Some(path));
-        assert!(!Resolved::new(active, Glass::DEFAULT).is_default);
-    }
-
-    #[test]
     fn the_theme_before_init_is_the_default() {
         // Mapache Neon Tokyo's background, untouched by contrast (the terminal keeps it).
         // Exercise the initializer without reading the global that other tests change.
@@ -1990,23 +2013,34 @@ mod tests {
             transparency: 0.456_7,
             blur: 0.3,
             opacity: 0.8,
+            color: Some(1.256),
         };
         write_glass(&path, glass).unwrap();
         write_persisted(&path, "Nord").unwrap();
         assert_eq!(read_persisted(&path).as_deref(), Some("Nord"));
         let read = read_glass(&path);
         assert_eq!(
-            (read.transparency, read.blur, read.opacity),
-            (0.46, 0.3, 0.8)
+            (read.transparency, read.blur, read.opacity, read.color),
+            (0.46, 0.3, 0.8, Some(1.26))
         );
-        // Out-of-range values clamp; a file from before Blur and Opacity
-        // existed keeps its transparency and takes their defaults.
+        // Out-of-range values clamp; a file from before Blur, Opacity and
+        // Panel color existed keeps its transparency and takes their defaults.
+        std::fs::write(&path, r#"{"panelColor": 7}"#).unwrap();
+        assert_eq!(read_glass(&path).color, Some(Glass::MAX_COLOR));
+        // Moving another slider doesn't choose this one.
+        let unchosen = Glass {
+            blur: 0.5,
+            ..Glass::DEFAULT
+        };
+        std::fs::write(&path, "{}").unwrap();
+        write_glass(&path, unchosen).unwrap();
+        assert_eq!(read_glass(&path), unchosen);
         std::fs::write(&path, r#"{"transparency": 7}"#).unwrap();
         let read = read_glass(&path);
         assert_eq!(read.transparency, 1.);
         assert_eq!(
-            (read.blur, read.opacity),
-            (Glass::DEFAULT.blur, Glass::DEFAULT.opacity)
+            (read.blur, read.opacity, read.color),
+            (Glass::DEFAULT.blur, Glass::DEFAULT.opacity, None)
         );
         assert_eq!(read_glass(&dir.join("missing.json")), Glass::DEFAULT);
         // The interface size shares it too, stored as a factor.
@@ -2035,6 +2069,7 @@ mod tests {
             transparency: 0.5,
             blur: 0.5,
             opacity: 0.5,
+            color: Some(0.5),
         };
         assert!(write_glass(&path, glass).is_err());
         assert!(write_fonts(&path, &Fonts::default()).is_err());

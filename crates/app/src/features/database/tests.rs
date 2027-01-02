@@ -13,8 +13,8 @@ use gentle_core::sql::results::ResultSet;
 // Not a glob: GPUI exports a `test` attribute that would shadow `#[test]`.
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::{
-    App, AppContext as _, Entity, Focusable as _, Modifiers, MouseButton, Task, TestAppContext,
-    VisualTestContext, Window,
+    App, AppContext as _, Entity, Focusable as _, Modifiers, MouseButton, ScrollDelta, ScrollEvent,
+    Task, TestAppContext, VisualTestContext, Window, point, px, size,
 };
 
 use super::driver::{Driver, Event, Finished, Message, Problem, ProblemKind, Sent, Session};
@@ -26,6 +26,8 @@ use super::script::{Encoding, decode, encode};
 use super::store;
 use super::view::{DatabaseView, Link, RunScript, SaveScript, Trouble};
 use crate::features::workspaces::{SavedDatabase, SavedQuery, SavedServer};
+use crate::shared::banner::{BannerConfig, intro::Intro};
+use crate::shared::sql_colors;
 
 /// A temporary folder, removed when dropped.
 pub(super) struct Temp(PathBuf);
@@ -59,6 +61,9 @@ pub(super) fn connection(production: bool) -> Connection {
         encryption: Encryption::Mandatory,
         trust_certificate: false,
         production,
+        environment: None,
+        color: None,
+        memory_project: None,
     }
 }
 
@@ -184,6 +189,21 @@ pub(super) fn set(rows: &[&str]) -> ResultSet {
     set
 }
 
+/// The color of `word`, in `text`, when the editor was last drawn.
+pub(super) fn painted(cx: &mut VisualTestContext, text: &str, word: &str) -> Option<u32> {
+    sql_colors::take_painted();
+    cx.update(|window, cx| {
+        window.refresh();
+        window.draw(cx).clear(cx);
+    });
+    let at = text.find(word).unwrap();
+    let runs = sql_colors::take_painted();
+    let (_, style) = runs.into_iter().find(|(range, _)| range.contains(&at))?;
+    let color = style.color?.to_rgb();
+    let byte = |channel: f32| (channel * 255.).round() as u32;
+    Some(byte(color.r) << 16 | byte(color.g) << 8 | byte(color.b))
+}
+
 /// A screen for the workspace's tests, its connections in `dir`. Connecting
 /// reaches a server that never answers.
 pub(crate) fn screen(
@@ -213,6 +233,7 @@ pub(crate) fn put_to_work(
             sent: Some(library::Sent::default()),
             first: 0,
             stopping: false,
+            plans: None,
         });
         view.picking = false;
         let query = view.query_mut();
@@ -220,7 +241,7 @@ pub(crate) fn put_to_work(
             driver: Driver::recorded().0,
             connected: true,
             session: Default::default(),
-            server_id: None,
+            on: None,
             _work: Task::ready(()),
         });
         (query.run, query.open_transaction) = (run, transaction);
@@ -311,10 +332,11 @@ pub(crate) fn scripts(screen: &Entity<DatabaseScreen>, cx: &App) -> Vec<String> 
 
 pub(super) fn session() -> Session {
     Session {
-        version: "16.0".into(),
+        version: "16.0.4115.5 Developer Edition (64-bit)".into(),
         database: "master".into(),
         id: 51,
         login: "sa".into(),
+        encrypted: true,
     }
 }
 
@@ -789,6 +811,172 @@ fn saving_keeps_what_another_window_saved_and_never_a_damaged_file(cx: &mut Test
     assert!(view.read_with(cx, |view, _| view.connections.broken.is_some()));
 }
 
+/// The opening over the connections, by its name.
+fn intro(cx: &mut VisualTestContext) -> Option<&'static str> {
+    let drawn = |name: &&'static str| cx.debug_bounds(name).is_some();
+    let mut names = [
+        "database-intro-query",
+        "database-intro-cylinder",
+        "database-intro-join",
+    ]
+    .into_iter();
+    names.find(drawn)
+}
+
+/// The whole opening, whatever the user's `banner.json` says.
+fn with_banner(view: &Entity<DatabaseView>, cx: &mut VisualTestContext) {
+    view.update(cx, |view, cx| {
+        view.banner = BannerConfig::default();
+        cx.notify();
+    });
+    cx.run_until_parked();
+}
+
+#[gpui_kit::test]
+fn the_openings_take_turns_each_time_the_list_opens(cx: &mut TestAppContext) {
+    let temp = Temp::new();
+    store::update(&temp.connections(), |list| list.push(connection(false))).unwrap();
+    store::keep_intro(&temp.connections(), "query").unwrap();
+    let (view, cx) = open(cx, &temp);
+    with_banner(&view, cx);
+    assert_eq!(intro(cx), Some("database-intro-cylinder"));
+
+    // Drawing again, another size and the form are the same showing.
+    cx.simulate_resize(size(px(500.), px(900.)));
+    cx.run_until_parked();
+    assert_eq!(intro(cx), Some("database-intro-cylinder"));
+    view.update_in(cx, |view, window, cx| {
+        view.edit_connection(Some(&connection(false)), window, cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(intro(cx), None, "the form takes the room");
+    view.update(cx, |view, cx| {
+        view.connections.form = None;
+        cx.notify();
+    });
+    cx.run_until_parked();
+    assert_eq!(intro(cx), Some("database-intro-cylinder"));
+
+    for next in ["database-intro-join", "database-intro-query"] {
+        let _server = Server::connect(&view, cx, false);
+        assert_eq!(intro(cx), None);
+        view.update_in(cx, |view, window, cx| view.disconnect(window, cx));
+        cx.run_until_parked();
+        assert_eq!(intro(cx), Some(next));
+    }
+    let list = store::load(&temp.connections()).unwrap();
+    assert_eq!(list, [connection(false)]);
+    assert_eq!(
+        store::last_intro(&temp.connections()).as_deref(),
+        Some("query")
+    );
+}
+
+#[gpui_kit::test]
+fn the_opening_goes_on_in_the_view_of_the_connection_edited(cx: &mut TestAppContext) {
+    let temp = Temp::new();
+    let other = Connection {
+        id: "2".into(),
+        ..connection(false)
+    };
+    store::update(&temp.connections(), |list| {
+        list.extend([connection(false), other.clone()]);
+    })
+    .unwrap();
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.set_reduce_motion(true);
+    });
+    let mut made = None;
+    let saved = SavedDatabase {
+        servers: vec![SavedServer {
+            connection: "1".into(),
+            ..SavedServer::default()
+        }],
+        ..SavedDatabase::default()
+    };
+    let (_, cx) = cx.add_window_view(|window, cx| {
+        let screen = screen(&temp.0, &saved, window, cx);
+        made = Some(screen.clone());
+        gpui_kit::base::Root::new(screen, window, cx)
+    });
+    let screen = made.unwrap();
+    let shown = |cx: &mut VisualTestContext| screen.read_with(cx, |screen, _| screen.view());
+    let first = shown(cx);
+    with_banner(&first, cx);
+    assert_eq!(intro(cx), Some("database-intro-query"));
+    screen.update_in(cx, |screen, window, cx| {
+        screen.edit(Some(other), window, cx);
+    });
+    let second = shown(cx);
+    assert!(first != second);
+    second.update(cx, |view, _| view.connections.form = None);
+    with_banner(&second, cx);
+    assert_eq!(intro(cx), Some("database-intro-query"));
+}
+
+#[gpui_kit::test]
+fn the_opening_leaves_the_list_in_reach_and_goes_with_the_banner(cx: &mut TestAppContext) {
+    let temp = Temp::new();
+    let (view, cx) = open(cx, &temp);
+    with_banner(&view, cx);
+    let bounds = cx.debug_bounds("database-intro-query").unwrap();
+    let width = view.read_with(cx, |view, _| view.width);
+    assert!((f32::from(bounds.size.width) - width).abs() <= 1.);
+    let height = Intro::Query.size(BannerConfig::default(), width).1 + 96.;
+    assert!((f32::from(bounds.size.height) - height).abs() <= 1.);
+    let new = |cx: &mut VisualTestContext| cx.debug_bounds("database-new").unwrap().top();
+    assert!(new(cx) > bounds.bottom());
+
+    let before = std::fs::read_to_string(temp.connections()).unwrap();
+    view.update(cx, |view, cx| {
+        view.banner = BannerConfig {
+            show_rose: false,
+            show_text_logo: false,
+        };
+        cx.notify();
+    });
+    cx.run_until_parked();
+    assert_eq!(intro(cx), None);
+    assert!(new(cx) < px(40.), "the list is at the top, as without it");
+    let after = std::fs::read_to_string(temp.connections()).unwrap();
+    assert_eq!(after, before);
+}
+
+#[gpui_kit::test]
+fn the_opening_asks_for_frames_only_while_it_moves_in_sight(cx: &mut TestAppContext) {
+    let temp = Temp::new();
+    let (view, cx) = open(cx, &temp);
+    with_banner(&view, cx);
+    let frames = |cx: &mut VisualTestContext| {
+        view.update(cx, |_, cx| cx.notify());
+        cx.run_until_parked();
+        cx.update(|window, cx| window.simulate_next_frame(cx))
+    };
+    assert_eq!(frames(cx), 0, "reduced motion");
+    cx.update(|_, cx| cx.set_reduce_motion(false));
+    assert!(frames(cx) > 0);
+    view.update_in(cx, |view, window, cx| {
+        view.edit_connection(None, window, cx);
+    });
+    frames(cx);
+    assert_eq!(frames(cx), 0, "the form is in its place");
+    view.update(cx, |view, _| view.connections.form = None);
+    assert!(frames(cx) > 0);
+
+    // The wheel over it scrolls the list, and it with the list.
+    cx.simulate_resize(size(px(800.), px(150.)));
+    cx.run_until_parked();
+    cx.simulate_event(ScrollEvent {
+        position: point(px(400.), px(75.)),
+        delta: ScrollDelta::Pixels(point(px(0.), px(-1000.))),
+        ..Default::default()
+    });
+    frames(cx);
+    assert!(cx.debug_bounds("database-new").unwrap().top() < px(150.));
+    assert_eq!(frames(cx), 0, "out of sight");
+}
+
 #[gpui_kit::test]
 fn what_is_saved_of_a_server_comes_back_without_text_or_connection(cx: &mut TestAppContext) {
     let temp = Temp::new();
@@ -935,4 +1123,77 @@ fn a_cell_draws_one_short_line_of_any_value() {
     let long = preview(&"ñ".repeat(100_000));
     assert_eq!(long.chars().count(), 301);
     assert!(long.ends_with('…'));
+}
+
+#[gpui::test]
+fn the_chosen_colors_reach_a_script_already_open(cx: &mut TestAppContext) {
+    use gentle_core::sql::colors::{Set, SqlColors};
+    use gentle_core::sql::highlight::Part;
+    use gpui_kit::component::ActiveTheme as _;
+
+    let temp = Temp::new();
+    let (view, cx) = open(cx, &temp);
+    let _server = Server::connect(&view, cx, false);
+    cx.update(|_, cx| sql_colors::read_from(None, cx));
+    let text = "DECLARE @a int = ISNULL([b], 1)";
+    view.update_in(cx, |view, window, cx| {
+        let editor = view.query().script.editor.clone();
+        editor.update(cx, |editor, cx| editor.replace_all(text, window, cx));
+    });
+    let light = crate::shared::themes::palette(|p| p.light);
+    let kit = cx.update(|_, cx| cx.theme().highlight_theme.clone());
+    // The kit's own for a keyword, on a word its grammar missed.
+    let before = painted(cx, text, "DECLARE").unwrap();
+    assert!([0x0433ff, 0x87b1f6].contains(&before), "{before:06x}");
+
+    let colors = SqlColors::default().choose(Set::HighContrast);
+    cx.update(|_, cx| sql_colors::choose(colors, cx));
+    for (word, part) in [
+        ("DECLARE", Part::Keyword),
+        ("@a", Part::Name),
+        ("ISNULL", Part::Function),
+        ("[b]", Part::Name),
+        ("1", Part::Number),
+    ] {
+        assert_eq!(painted(cx, text, word), colors.color(part, light), "{word}");
+    }
+
+    let colors = colors.pick(Part::Keyword, light, 0x123456);
+    cx.update(|_, cx| sql_colors::choose(colors, cx));
+    assert_eq!(painted(cx, text, "DECLARE"), Some(0x123456));
+
+    // And typing goes on with them.
+    view.update_in(cx, |view, window, cx| {
+        let editor = view.query().script.editor.clone();
+        editor.update(cx, |editor, cx| editor.replace_all("EXEC p", window, cx));
+    });
+    assert_eq!(painted(cx, "EXEC p", "EXEC"), Some(0x123456));
+
+    // Everything else paints with the kit's, which didn't change.
+    cx.update(|_, cx| assert!(std::sync::Arc::ptr_eq(&kit, &cx.theme().highlight_theme)));
+}
+
+/// An editor of another screen: the files', say.
+#[gpui::test]
+fn the_sql_of_other_screens_does_not_follow_the_chosen_colors(cx: &mut TestAppContext) {
+    use gpui_kit::component::input::{Editor, EditorState};
+    use gpui_kit::{Context, IntoElement, ParentElement as _, Render, Styled as _, div};
+
+    struct Other(Entity<EditorState>);
+    impl Render for Other {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().size_full().child(Editor::new(&self.0).size_full())
+        }
+    }
+    cx.update(gpui_kit::init);
+    let (_, cx) = cx.add_window_view(|window, cx| {
+        let editor = cx.new(|cx| {
+            EditorState::new(window, cx)
+                .language("sql")
+                .default_value("SELECT 1")
+        });
+        let other = cx.new(|_| Other(editor));
+        gpui_kit::base::Root::new(other, window, cx)
+    });
+    assert_eq!(painted(cx, "SELECT 1", "SELECT"), None);
 }

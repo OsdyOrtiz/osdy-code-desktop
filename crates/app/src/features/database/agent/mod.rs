@@ -1,24 +1,39 @@
 //! The Database screen's assistant: a conversation in a card over the screen,
-//! in a session that has only three tools (`gentle-database.ts`): reading the
-//! screen, reading the schema and writing in the editor. It runs nothing, and
-//! sees rows and messages only once the person shares them.
+//! in a session that has only five tools (`gentle-database.ts`): reading the
+//! screen, reading the schema, writing in the editor, and reading and saving its
+//! notes. It runs nothing, and sees rows, messages and plans only once the person
+//! shares them.
 //!
 //! `DatabaseAgent` is what the screen holds: `mailbox` carries the tools' calls,
-//! `desk` answers them on the view shown and `shares` keeps what was shared.
+//! `desk` answers them on the view shown, `memory` keeps its notes in Engram and
+//! `shares` what was shared.
 
 mod desk;
 mod mailbox;
+mod memory;
 mod shares;
+/// What the assistant would be told of `view`, with nothing shared.
+#[cfg(test)]
+pub(super) fn read_for_test(
+    view: &Entity<super::view::DatabaseView>,
+    request: Request,
+    window: &mut Window,
+    cx: &mut App,
+) -> Result<String, String> {
+    desk::answer(view, request, &Shares::default(), &mut None, window, cx)
+}
+
 #[cfg(test)]
 mod tests;
 
 use std::path::{Path, PathBuf};
-use std::sync::Once;
+use std::sync::{Arc, Once};
 use std::time::Duration;
 
+use gentle_core::engram::MemoryTarget;
 use gentle_core::notifications::Alert;
 use gentle_core::quit::Running;
-use gentle_core::sql::agent::{PROMPT, TOOLS};
+use gentle_core::sql::agent::{PROMPT, Request, TOOLS};
 use gentle_core::transcript::NoticeLevel;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{Sizable as _, h_flex};
@@ -27,6 +42,7 @@ use gpui_kit::*;
 
 use self::desk::Seen;
 use self::mailbox::Mailbox;
+use self::memory::Memory;
 use self::shares::{Share, Shares};
 use super::query::Query;
 use super::results::rows_label;
@@ -45,6 +61,7 @@ const POLL: Duration = Duration::from_millis(200);
 
 const SUBTITLE: &str = "helps with your queries; you run them";
 const HINT: &str = "It sees the structure and your script. Rows only if you share them.";
+const EXPLAIN: &str = "Explain this plan and tell me what I can improve.";
 const GREETING: &str = "Ask about this database, or for a query. It writes in the editor and never runs anything: you do. What it reads is sent to your model's provider.";
 const EXAMPLES: &[&str] = &[
     "Which tables are related to the one in my script?",
@@ -59,6 +76,8 @@ pub enum AgentEvent {
     /// Its conversation's file, or whether it works, may have changed.
     Changed,
     OpenProviders,
+    /// The Memory screen, on its notes.
+    OpenMemory(MemoryTarget),
     Notice {
         level: NoticeLevel,
         message: String,
@@ -87,6 +106,7 @@ pub struct DatabaseAgent {
     /// The conversation to go on with when it opens.
     resume: Option<PathBuf>,
     shares: Shares,
+    memory: Memory,
 }
 
 struct Chat {
@@ -171,6 +191,7 @@ impl DatabaseAgent {
     ) -> Self {
         Self {
             screen,
+            memory: Memory::new(data.as_deref()),
             window: window.window_handle(),
             data,
             focus: cx.focus_handle(),
@@ -261,15 +282,26 @@ impl DatabaseAgent {
                 chat.floating.shown = true;
                 chat.floating.focus(window, cx);
             }
-            None => match self.data.clone() {
-                Some(data) => self.start(&data, window, cx),
-                None => warn(t("no data folder").into(), window, cx),
-            },
+            None => self.open_chat(None, window, cx),
         }
         cx.notify();
     }
 
-    fn start(&mut self, data: &Path, window: &mut Window, cx: &mut Context<Self>) {
+    fn open_chat(&mut self, ask: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
+        match self.data.clone() {
+            Some(data) => self.start(&data, ask, window, cx),
+            None => warn(t("no data folder").into(), window, cx),
+        }
+    }
+
+    /// `ask` is sent as soon as it can hear it.
+    fn start(
+        &mut self,
+        data: &Path,
+        ask: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let (home, isolated, mailbox) = match install(data) {
             Ok(installed) => installed,
             Err(error) => {
@@ -279,7 +311,7 @@ impl DatabaseAgent {
         };
         let resume = self.resume.take().and_then(|file| own(&file, &home));
         let session = cx.new(|cx| {
-            let mut session = SessionView::new(home, None, window, cx, false);
+            let mut session = SessionView::new(home, ask, window, cx, false);
             session.set_isolated(isolated);
             if let Some(file) = resume {
                 session.resume_when_ready(file, cx);
@@ -291,6 +323,8 @@ impl DatabaseAgent {
         });
         let floating = FloatingAgent::new(session.clone(), true);
         floating.focus(window, cx);
+        self.memory.clear();
+        self.check_memory(cx);
         self.chat = Some(Chat {
             floating,
             conversation: session.read(cx).conversation(),
@@ -321,34 +355,44 @@ impl DatabaseAgent {
                     let answer = cx.update_window(window, |_, window, cx| {
                         this.update(cx, |this, cx| this.answer(request, window, cx))
                     });
-                    let gone = || Err("The Database screen's window was closed.".into());
+                    let gone =
+                        || Task::ready(Err("The Database screen's window was closed.".into()));
                     answers.push((id, answer.ok().and_then(Result::ok).unwrap_or_else(gone)));
                 }
-                let to = dir.clone();
-                cx.background_spawn(async move {
-                    for (id, answer) in answers {
-                        mailbox::answer(&to, &id, answer);
-                    }
-                })
-                .await;
+                // They are all being looked for by now.
+                for (id, answer) in answers {
+                    let (to, answer) = (dir.clone(), answer.await);
+                    cx.background_spawn(async move { mailbox::answer(&to, &id, answer) })
+                        .await;
+                }
             }
         })
     }
 
     fn answer(
         &mut self,
-        request: Result<gentle_core::sql::agent::Request, String>,
+        request: Result<Request, String>,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> Result<String, String> {
-        let request = request?;
+    ) -> Task<Result<String, String>> {
+        let request = match request {
+            Ok(Request::Start) => return self.start_memory(cx),
+            Ok(Request::Recall(recall)) => return self.recall(recall, cx),
+            Ok(Request::Remember(note)) => return self.remember(note, cx),
+            Ok(request) => request,
+            Err(why) => return Task::ready(Err(why)),
+        };
         let (Some(screen), Some(chat)) = (self.screen.upgrade(), &mut self.chat) else {
-            return Err("The Database screen was closed.".into());
+            return Task::ready(Err("The Database screen was closed.".into()));
         };
         let view = screen.read(cx).view();
+        let reads = request == Request::Screen;
         let answer = desk::answer(&view, request, &self.shares, &mut chat.seen, window, cx);
+        if let (true, Ok(told)) = (reads, &answer) {
+            self.memory.shared.read(told);
+        }
         cx.notify();
-        answer
+        Task::ready(answer)
     }
 
     fn on_event(
@@ -395,6 +439,7 @@ impl DatabaseAgent {
         if let Some(chat) = self.chat.take() {
             chat.floating.close_window(cx);
             chat.floating.session.read(cx).shutdown_backend();
+            self.memory.clear();
         }
         cx.emit(AgentEvent::Changed);
         cx.notify();
@@ -493,6 +538,49 @@ impl DatabaseAgent {
         });
     }
 
+    /// Let it read the plan shown, which goes in `text`, until another plan or
+    /// statement shows, and ask it to explain it.
+    pub(super) fn explain_plan(
+        &mut self,
+        text: Arc<str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.share(cx, |shares, place, query, watch, _| {
+            shares.share_plan(place, query, text, watch);
+        });
+        match &mut self.chat {
+            Some(chat) => {
+                let session = chat.floating.session.clone();
+                let heard = session.update(cx, |session, cx| {
+                    let ready = session.remote_ready();
+                    if ready {
+                        session.run_prompt(t(EXPLAIN).into(), cx);
+                    }
+                    ready
+                });
+                if !heard {
+                    // It is still starting, or couldn't: to be sent by hand.
+                    let composer = session.read(cx).composer();
+                    composer.update(cx, |composer, cx| {
+                        composer.set_value(t(EXPLAIN), window, cx);
+                    });
+                }
+                if chat.floating.popped() {
+                    chat.floating.raise_window(cx);
+                } else {
+                    chat.floating.shown = true;
+                }
+            }
+            None => self.open_chat(Some(t(EXPLAIN).into()), window, cx),
+        }
+        if self.chat.is_none() {
+            // Nobody to read it, nor a card to take it back from.
+            self.stop_sharing(cx);
+        }
+        cx.notify();
+    }
+
     /// What it already read stays in the conversation.
     pub fn stop_sharing(&mut self, cx: &mut Context<Self>) {
         self.share(cx, |shares, place, _, _, _| shares.stop(place));
@@ -527,8 +615,14 @@ impl DatabaseAgent {
             (None, Some(_)) => t("It can read the messages."),
             (None, None) => t("It doesn't see rows or messages."),
         };
-        text.replace("{rows}", &rows_label(rows.map_or(0, Share::count)))
-            .replace("{number}", &(query.results.shown + 1).to_string())
+        let mut text = text
+            .replace("{rows}", &rows_label(rows.map_or(0, Share::count)))
+            .replace("{number}", &(query.results.shown + 1).to_string());
+        if self.shares.read_plan(place, query).is_some() {
+            text.push(' ');
+            text += t("It can read this plan.");
+        }
+        text
     }
 
     /// What of the shown query is shared, and what could be.
@@ -539,6 +633,7 @@ impl DatabaseAgent {
         let [result, messages] = place.map_or([None, None], |place| self.can_read(place, query));
         let rows_shared = result == Some(true);
         let said_shared = messages == Some(true);
+        let plan_shared = place.is_some_and(|place| self.shares.read_plan(place, query).is_some());
         let told = place.map(|place| self.told(place, query));
         let told = told.unwrap_or_else(|| t("It doesn't see rows or messages.").into());
 
@@ -563,7 +658,7 @@ impl DatabaseAgent {
                 let id = "database-agent-share-messages";
                 line.child(button(id, t("Share messages"), Self::share_messages))
             })
-            .when(rows_shared || said_shared, |line| {
+            .when(rows_shared || said_shared || plan_shared, |line| {
                 let id = "database-agent-stop-sharing";
                 line.child(button(id, t("Stop sharing"), Self::stop_sharing))
             });
@@ -578,7 +673,8 @@ impl DatabaseAgent {
                     let text = "Your usual model isn't available in this chat, which loads no extensions. Choose another one above.";
                     strip.child(div().pb_1().text_color(ui::warning()).child(t(text)))
                 })
-                .child(line),
+                .child(line)
+                .child(self.render_memory(cx)),
         )
     }
 }
@@ -589,7 +685,22 @@ impl Render for DatabaseAgent {
             .map(|chat| &chat.floating)
             .filter(|floating| floating.shown)
         else {
-            return div().absolute().into_any_element();
+            // Hidden or in its own window, its notes are still to be seen.
+            let notes = self.render_notes(cx).map(|notes| {
+                notes
+                    .absolute()
+                    .right_3()
+                    .bottom_3()
+                    .w(px(AGENT_W))
+                    .pt_2()
+                    .rounded_xl()
+                    .bg(ui::popover_bg())
+                    .occlude()
+            });
+            return match notes {
+                Some(notes) => notes.into_any_element(),
+                None => div().absolute().into_any_element(),
+            };
         };
         let lacks_model = floating.session.read(cx).lacks_model();
         floating
@@ -611,6 +722,7 @@ impl Render for DatabaseAgent {
             )
             .debug_selector(|| "database-agent-card".into())
             .track_focus(&self.focus)
+            .children(self.render_notes(cx))
             .children(self.render_sharing(lacks_model, cx))
             .absolute()
             .top_3()

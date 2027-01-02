@@ -215,6 +215,16 @@ impl DatabaseScreen {
         self.agent.clone()
     }
 
+    pub(super) fn views(&self) -> impl Iterator<Item = &Entity<DatabaseView>> {
+        self.servers.iter().map(|(view, _)| view)
+    }
+
+    /// With `view` instead of the one shown.
+    #[cfg(test)]
+    pub(super) fn put_view(&mut self, view: Entity<DatabaseView>) {
+        self.servers[self.active].0 = view;
+    }
+
     pub(super) fn count(&self) -> usize {
         self.servers.len()
     }
@@ -301,6 +311,12 @@ impl DatabaseScreen {
                         // It reads the screen, which is being updated.
                         cx.defer(move |cx| {
                             agent.update(cx, |agent, cx| agent.turn_share(what, cx))
+                        });
+                    }
+                    ViewEvent::Explain(text) => {
+                        let (agent, text) = (this.agent.clone(), text.clone());
+                        window.defer(cx, move |window, cx| {
+                            agent.update(cx, |agent, cx| agent.explain_plan(text, window, cx));
                         });
                     }
                     ViewEvent::OwnWindow => cx.emit(DatabaseEvent::OwnWindow),

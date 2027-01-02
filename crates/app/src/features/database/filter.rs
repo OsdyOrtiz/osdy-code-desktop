@@ -45,7 +45,8 @@ pub(super) struct Left {
 pub(super) struct Filter {
     pub(super) field: Entity<InputState>,
     hint_language: Language,
-    /// Counts the times its text, or the rows it leaves, changed.
+    /// Counts the times its text, or the rows that are seen and their order,
+    /// changed.
     pub(super) changes: usize,
     /// Dropping it ignores the answer.
     looking: Option<Task<()>>,
@@ -74,16 +75,31 @@ impl Filter {
         }
     }
 
+    /// What it looks for.
+    pub(super) fn text(&self, cx: &App) -> String {
+        self.field.read(cx).value().trim().to_owned()
+    }
+
+    /// Ignore what it is finding.
+    pub(super) fn stop_looking(&mut self) {
+        self.looking = None;
+    }
+
     pub(super) fn sync_language(&mut self, window: &mut Window, cx: &mut App) {
         let seen = &mut self.hint_language;
         sync_placeholder(&self.field, HINT, seen, window, cx);
     }
 }
 
-/// Show only what is left in the grid, from its start.
-fn leave(grid: &Entity<TableState<Grid>>, left: Option<Left>, cx: &mut App) {
+/// Show other rows in the grid, or in another order, from its start. Nothing
+/// stays selected: its place is another's.
+pub(super) fn rearrange(
+    grid: &Entity<TableState<Grid>>,
+    cx: &mut App,
+    with: impl FnOnce(&mut Grid),
+) {
     grid.update(cx, |grid, cx| {
-        grid.delegate_mut().leave(left);
+        with(grid.delegate_mut());
         grid.clear_selection(cx);
         grid.scroll_to_row(0, cx);
         cx.notify();
@@ -96,12 +112,12 @@ impl DatabaseView {
             return;
         };
         let (grid, filter) = (drawn.grid.clone(), &mut drawn.filter);
-        let text = filter.field.read(cx).value().trim().to_owned();
+        let text = filter.text(cx);
         filter.changes += 1;
         cx.notify();
         if text.is_empty() {
-            filter.looking = None;
-            return leave(&grid, None, cx);
+            filter.stop_looking();
+            return rearrange(&grid, cx, |grid| grid.leave(None));
         }
         let set = grid.read(cx).delegate().part().set;
         // The one before, still looking, is dropped with its answer.
@@ -117,7 +133,7 @@ impl DatabaseView {
                 if let Some(drawn) = query.and_then(|query| query.results.drawn(at)) {
                     drawn.filter.changes += 1;
                 }
-                leave(&grid, Some(left), cx);
+                rearrange(&grid, cx, |grid| grid.leave(Some(left)));
                 cx.notify();
             });
         }));

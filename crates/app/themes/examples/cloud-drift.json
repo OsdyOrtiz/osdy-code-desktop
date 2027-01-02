@@ -3,6 +3,7 @@
   "bg": "#d8ecfa",
   "text": "#1d3447",
   "accent": "#2f78bd",
+  "clearTopBar": true,
   "background": {
     "scene": "cloud-drift",
     "sky": [

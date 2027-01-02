@@ -303,8 +303,25 @@ pub fn set_motion(motion: Motion, cx: &mut App) {
 }
 
 /// The backdrop layer for the window, or `None` when the active theme has none.
-pub fn layer(window: &mut Window, cx: &mut App) -> Option<AnyElement> {
-    render_layer(None, window, cx)
+/// `top_bar` is the height of the window's top bar, in px at 100 %: a theme
+/// that leaves it clear has the bare scene there, without the panels' ground.
+pub fn layer(top_bar: f32, window: &mut Window, cx: &mut App) -> Option<AnyElement> {
+    let layer = render_layer(None, window, cx)?;
+    let top = match cx.global::<Themes>().active_theme().clear_top_bar {
+        true => top_bar,
+        false => 0.,
+    };
+    let ground = crate::shared::themes::palette(|p| p.scene_ground);
+    Some(
+        div()
+            .absolute()
+            .inset_0()
+            .child(layer)
+            .when(ground.a > 0., |d| {
+                d.child(div().absolute().inset_0().top(rems(top / 16.)).bg(ground))
+            })
+            .into_any_element(),
+    )
 }
 
 /// On Welcome, the shipped raccoon scene holds its rose until the entrance.

@@ -68,18 +68,24 @@ All are argument-less functions in `crate::shared::ui` that return `Hsla`.
 | --- | --- | --- |
 | `fg()` | `fg` | Main text, titles, values. |
 | `muted()` | `muted` | Secondary text, subtitles, header icons, card bodies, loading states. |
-| `faint()` | `faint` | Metadata, hints, icons inside fields, `section_label`, "N more" counters. |
+| `faint()` | `faint` | Metadata, hints, icons inside fields, "N more" counters, a database that isn't online (its icon and name; its state beside it in `muted`; `warning()` wins on a copy with real data). `section_label` uses the accent. |
 | `accent()` | `accent` | Interactive things: links, focus, selection, the current session, running jobs. |
 | `petal()` | `accent` (the same color) | The brand: live dot, pixel paw, focused panel, glows, effects. |
 | `petal_active()` | `accent_active` | Stronger variant of `petal`. |
 | `champagne()` | `heading` | Tool card titles, Settings section icons, highlighted code. |
 | `info()` | `info` | Models, tool chips, "running" state. |
 | `success()` / `danger()` / `warning()` | same names | States; also on card borders with `.opacity(0.35)`. |
-| `panel()` | background tinted 4.5 % | Panels, sidebar. |
-| `surface()` | background tinted 9 % | Cards (`card`), keys (`kbd`), secondary buttons. |
-| `surface_hover()` | background tinted 15 % (22 % on dark themes, `raised` lifted 8 % toward `fg` on OLED) | Hover on rows and collapsible headers; active row in menus. |
-| `raised()` | `raised` | User messages, selected row, active option of `segmented`. |
-| `well()` | barely tinted background | Sunken: code, outputs, text fields, `segmented` frame. |
+| `panel()` | background tinted 7.5 % or more, until the ground stands off it (light: 60 % white) | The panes in the middle, and any panel without a side. |
+| `leading()` | background leaned 16 % toward `accent` (light: 10 %) | The panel at the window's leading side: the sidebar, Database's explorer. |
+| `trailing()` | background leaned 13 % toward the theme's second color (light: 11 %) | The panel at the trailing side: the files. |
+| `top_bar()` | background leaned 20 % toward `accent` (light: 24 %) | The title bar, over the ground. |
+| `header()` | background leaned 13 % toward `accent`, alpha 0.75 | A panel's head or tab strip, over the panel (round its top corners: GPUI clips to rectangles). |
+| `selected()` | background leaned up to 36 % toward `accent` (light: 24 %) | The row or tab chosen in a list. |
+| `status_bar()` | background leaned 24 % toward `accent` (light: 20 %) | The bar at a panel's foot. Database's takes its connection's color when it has one. |
+| `surface()` | background tinted 13 % (light: 9 %) | Cards (`card`), keys (`kbd`), secondary buttons. |
+| `surface_hover()` | background leaned 24 % toward `accent` (light: 17 %) | Hover on rows and collapsible headers; active row in menus. |
+| `raised()` | `raised` | User messages, the current workspace, active option of `segmented`. |
+| `well()` | background 25 % darker (light: leaned 5 % toward `fg`) | Sunken: code, outputs, text fields, `segmented` frame. |
 | `border()` | background tinted 20 %, alpha 0.69 (dark) / 0.8 (light) | Card borders and thin lines in screens. |
 | `border_strong()` | `border`, opaque | Keys, frame of screens and islands, vertical separators. |
 | `input()` | `border`, nudged to 3:1 | Text fields (`ui::field`, the Kit's `Input` border). |
@@ -87,13 +93,25 @@ All are argument-less functions in `crate::shared::ui` that return `Hsla`.
 | `popover_bg()` | background tinted 6.5 %, opaque | Islands, menus, floating cards. |
 | `backdrop()` | black, alpha 0.44 (dark) / 0.25 (light) | Veil behind screens (`scrim`) and shadow color of `island`. |
 
-"Tinted" is `mix(bg, mix(fg, accent, 0.6), amount)`: the background leaned toward the text with a touch of the accent. `Palette` also has fields without a public function (`window_bg`, `accent_deep`, `on_accent`, `danger_hover`, `danger_active`, `selection`, `scrollbar_hover`) that only `apply_theme` uses.
+"Tinted" is `mix(bg, mix(fg, accent, 0.6), amount)`: the background leaned toward the text with a touch of the accent; "leaned toward" a color is `mix(bg, color, amount)`. The amounts are those at 100 % [Panel color](#panel-color). `Palette` also has fields without a public function (`window_bg`, `scene_ground`, `section`, `accent_deep`, `on_accent`, `danger_hover`, `danger_active`, `selection`, `scrollbar_hover`) that only `apply_theme` uses.
+
+### Panel color
+
+Each zone of a window has its own color, so panels are told apart without lines: the top bar and the leading side take the accent, the trailing side the theme's second color (`ui::second_color`: its `info` or, in the many themes whose `info` is the accent, the terminal's cyan), the middle stays neutral, and the ground between them is dark (light themes: leaned toward the accent). In every built-in theme the ground stands off each pane by at least 1.2:1 (`ui::tests::the_ground_stands_off_every_pane`): where the theme's background is too near black for that, the panes lean further. Over a scene or a picture the ground is a layer of its own (`scene_ground`, drawn by `backdrop::layer`), as solid as `window_bg`, and there what is behind also counts.
+
+**Panel color** (`Glass::color`, key `panelColor`, up to `Glass::MAX_COLOR` = 1.5; until a person moves its slider it isn't written and is the theme's, `Glass::color_on`: 0.4 over a scene or a picture, which more would hide, and 1 elsewhere) is how far each zone goes from the one neutral tint all had (0 %: panels tinted 4.5 %, cards 9 %, no top bar, head or scene ground; `ui/plain.tsv` holds those bytes for every theme) to its own color (100 %), or past it.
+
+A theme file with `"clearTopBar": true` (`Theme::clear_top_bar`, in all the bundled themes with a scene) leaves the top bar without its color, and the scene there without the panels' ground (`backdrop::layer`), so it shows bare behind it.
+
+While the zones have a color, the panels stand off the top bar by the gap between panels (`ROW_GAP`, 6 px; `workspace::render::bar_gap`); at 0 % they start right below it.
+
+Choose the token by where the panel is drawn, not by what it holds; a panel that can be at either side asks for the one it is at.
 
 ### Transparency, Blur and Opacity
 
-Configuration › Appearance › Theme has three sliders, 0–100 % each, saved as `transparency`, `blur` and `opacity` (0–1) in the app's `settings.json` (`themes::Glass`, `read_glass`/`write_glass`; a missing key takes its default, so an older file keeps its transparency). Dragging applies live; the file is written on release.
+Configuration › Appearance › Theme has these three sliders, 0–100 % each, beside Panel color, saved as `transparency`, `blur` and `opacity` (0–1) in the app's `settings.json` (`themes::Glass`, `read_glass`/`write_glass`; a missing key takes its default, so an older file keeps its transparency). Dragging applies live; the file is written on release.
 
-- **Transparency** (default `DEFAULT_TRANSPARENCY = 0.6`, or `0.15` on Linux, where the compositor usually doesn't blur behind the window and a sharp desktop would show through): how much the desktop or the theme's backdrop shows through. `Palette::new(theme, glass)` fades each glass role from a solid alpha toward a floor (`fade(solid, floor)`): `window_bg` 0.9 → 0.3, `panel` 0.93 → 0.16, `surface` 0.94 → 0.4, `surface_hover` 0.96 → 0.55 (0.65 on dark themes), `well` 0.92 → 0.45. The chrome (the window's ground: title bar, the gaps between panes) follows it fully. Above 80 %, the extreme stretch trades contrast for clearer glass: it ramps the window and text-area alphas down to 20 % of what they'd otherwise be, before Opacity. `popover_bg` and `screen_bg` do not change.
+- **Transparency** (default `DEFAULT_TRANSPARENCY = 0.6`, or `0.15` on Linux, where the compositor usually doesn't blur behind the window and a sharp desktop would show through): how much the desktop or the theme's backdrop shows through. `Palette::new(theme, glass)` fades each glass role from a solid alpha toward a floor (`fade(solid, floor)`): `window_bg` 0.9 → 0.3, `panel` 0.93 → 0.16, `surface` 0.94 → 0.4, `surface_hover` 0.96 → 0.55 (0.65 on dark themes), `selected` as `raised` 0.96 → 0.7, `status_bar` as `surface`, `well` 0.92 → 0.45. At 100 % Panel color a zone keeps more of its own: `window_bg` and `scene_ground` 0.95 → 0.45, `leading`, `trailing` and `top_bar` 0.97 → 0.6, so a scene shows mostly through the middle. The chrome (the window's ground: title bar, the gaps between panes) follows it fully. Above 80 %, the extreme stretch trades contrast for clearer glass: it ramps the window and text-area alphas down to 20 % of what they'd otherwise be, before Opacity. `popover_bg` and `screen_bg` do not change.
 - **Opacity** (default 0.2): how solid the **text areas** are — `panel` (panes, sidebars, the conversation, terminals), and on it `surface` (composer, cards), `surface_hover`, `raised` (selected rows, user messages) and `well` (code, diffs, the editor). Each starts from the transparency's fade, held at its **AA floor** (below) up to 80 % Transparency and relaxed beyond. Opacity takes the resulting `low` alpha toward opaque: `alpha = low + (1 − low) × opacity`.
 - **Blur** (default 0): softens the theme's own backdrop, not the desktop (the window keeps GPUI's `Blurred` background as it was; no private APIs). A picture is blurred for real (`backdrop::blurred_picture`): GPUI has no blur shader, so the decoded frames are shrunk and blurred once on a background thread (`gentle_core::glass::PictureBlur`: sigma up to 2 % of the picture's longer side, at least half size so a GIF's blurred copy adds at most a quarter of its frames' memory; in 5 % steps, `blur_percent`), drawn instead of the sharp picture once ready, and dropped from the atlas (`drop_image`) when the strength or the theme changes. Picture effects work on the same blurred picture. An animated scene is redrawn every frame, so it is faded toward the theme's background instead (`scene_fade`, up to 50 %): no per-frame CPU blur. Themes without a picture or scene have nothing to blur; the slider is disabled with a note.
 
@@ -111,12 +129,12 @@ Through 80 % Transparency (`ui::SAFE_TRANSPARENCY`), glass text areas target **W
 
 Two corrections in `Palette::new`, in this order:
 
-1. **Ink**: each color above is nudged toward white or black, whichever gets there with less, by the least amount, until it meets its target on every backing text sits on (`popover`, `screen`, and `panel`, `surface`, `surface_hover`, `raised`, `well` at `INK_COVERAGE = 0.92` over black and white). Colors that already read are untouched, so most themes keep their own `fg`; dim `muted`/`faint` picks are what usually move. 0.92 is a balance: lower keeps more glass but recolors more (at 0.85 Solarized's blue and Gruvbox's orange turned pale), 1 only fixes colors that fail on the theme's own background but leaves panes nearly opaque.
+1. **Ink**: each color above is nudged toward white or black, whichever gets there with less, by the least amount, until it meets its target on every backing text sits on (`popover`, `screen`, and `panel`, `leading`, `trailing`, `surface`, `surface_hover`, `raised`, `well` at `INK_COVERAGE = 0.92` over black and white; `top_bar`, `header`, `status_bar` and `selected`, which are small and can be solid, as they are). `selected` gives way before the ink does: it takes the most accent, from 36 % down to 28 % (light: 24 to 18), on which the text already reads. Colors that already read are untouched, so most themes keep their own `fg`; dim `muted`/`faint` picks are what usually move. 0.92 is a balance: lower keeps more glass but recolors more (at 0.85 Solarized's blue and Gruvbox's orange turned pale), 1 only fixes colors that fail on the theme's own background but leaves panes nearly opaque.
 2. **Floor**: `min_alpha` finds the least alpha that keeps all of those colors at their targets. With a sky and no picture, it checks the theme's sky stops plus its background color, so scenes can show through clearer panes. Pictures and backdrops without a sky fall back to black and white, as does the desktop under `window_bg`. Cards and wells account for the `panel` beneath them.
 
-The chrome (title bar, gaps) follows Transparency without a contrast floor. `ui::tests::every_builtin_theme_meets_aa_over_its_backings_in_the_safe_range` checks every built-in theme at the defaults, at 0 %, and at the 80 % safe limit.
+The gaps follow Transparency without a contrast floor; the title bar has one from 40 % Panel color on (`Glass::SCENE_COLOR`). `ui::tests::every_builtin_theme_meets_aa_over_its_backings_in_the_safe_range` checks every built-in theme, on each zone, at the defaults, at 0 %, and at the 80 % safe limit, with Panel color at 0, 100 and 150 %.
 
-**OLED themes** (`Theme::oled`, today only *OLED Black*) ignore transparency and opacity: `window_bg`, `panel`, `well` and `screen` are opaque `#000000` so an OLED panel turns those pixels off, and cards, menus and user messages are opaque layers just above black. Don't add tints or glows that would light large areas in that theme.
+**OLED themes** (`Theme::oled`, today only *OLED Black*) ignore transparency and opacity: `window_bg`, `panel`, `well` and `screen` are opaque `#000000` so an OLED panel turns those pixels off, and cards, menus and user messages are opaque layers just above black. Don't add tints or glows that would light large areas in that theme. In every theme on true black (`bg` `#000000`: *OLED Tokyo Night* and *Neural Horizon* too) the panes, wells and ground are black, and Panel color shows only in the top bar, heads, chosen rows and status bar; the scene, if any, keeps the gaps.
 
 **Solid themes** (`Theme::solid`, set with `"solid": true` in the theme file — today *Studio*, *Studio Light*, *Clay* and *Clay Light*) ignore Transparency and Opacity the same way, but in the theme's own colors: every glass role (`window_bg`, `panel`, `well`, `screen`, cards, user messages, borders) renders opaque, so the whole palette is the same whatever the sliders say. The floating layers (`popover_bg`, `screen_bg`) are unchanged; text colors still get the AA nudge, against the opaque backings.
 
@@ -129,12 +147,27 @@ The chrome (title bar, gaps) follows Transparency without a contrast floor. `ui:
 | `primary`, `button_primary`, `ring`, `link`, `progress_bar`, `slider_bar` | `accent` (hover: `accent_active`; text: `on_accent`) |
 | `button`, `secondary`, `muted` | `surface` (hover `surface_hover`, active `raised`) |
 | `danger`, `button_danger` | `danger` |
-| `list_hover` / `list_active` / `tab_active` | `surface_hover` / `raised` / `raised` |
+| `list_hover` / `list_active` / `tab_active` | `surface_hover` / `selected` / `selected` |
 | `popover` | `popover_bg` |
 | `input`, `window_border`, `scrollbar_thumb` | `border_strong` |
 | `title_bar`, `title_bar_border`, `tab_bar`, `tab`, `list`, `scrollbar` | transparent |
 | `radius` / `radius_lg` | 8 px / 12 px at 100 %, times the interface size |
 | `font_size` / `mono_font_size` | 16 px / 13 px at 100 %, times the interface size (see [Interface size](#interface-size)) |
+
+### SQL colors
+
+The SQL of the Database screen (the scripts, and the preview of what a form or an import will run) has colors of its own, chosen in Configuration › Appearance › SQL colors. Chats, the file viewer and diffs keep the kit's highlighter and its `highlight_theme`.
+
+- **The parts** (`gentle_core::sql::highlight::Part`): keywords (with the types), texts (`N'…'` whole), numbers, comments, functions, names and operators. A name is anything that isn't the language's: bare, dotted, `[between brackets]`, `@variable`, `#temp`, and also `NULL`. Operators are the symbols, commas and parentheses, and `AND OR NOT IN IS LIKE BETWEEN EXISTS HAVING AS`. A function is one only before its parenthesis, so `LEFT JOIN` is a keyword and the `Log` of `INSERT INTO Log (a)` a name.
+- **The highlighter** (`shared/sql_colors.rs`): `sql_colors::follow` gives it to an editor; use it in every new SQL editor of that screen. It reads with the lexer of `sql::tokens`, shared with the batches and the completion, and a change reads again only the pieces it touches. It looks the colors up each time it draws, so a choice reaches the open editors at once.
+- **The sets** (`gentle_core::sql::colors`): each has a table for dark themes and another for light ones. *Like the theme* uses the kit's two tables, the colors these editors always had; since the lexer knows more words than the kit's grammar (`ON`, `DECLARE`, `GETDATE`, `[dbo]`, decimals…), more of them have their part's color. *Management Studio* has its hues, moved just enough to reach 4.5:1 on every built-in theme's editor, and *High contrast* reaches 7:1 (`every_ready_set_reads_on_every_themes_editors`).
+- **Custom**: a color chosen by hand starts from the set that was on and is kept only for the kind of theme in use, dark or light. Choosing another set keeps it in its card until a new one is started. A color under 4.5:1 on the editor's ground (`popover_bg()`) is told with its ratio, and never refused.
+
+### SQL functions panel
+
+`features/database/functions/panel.rs`: an `island` over the editor, in window coordinates, 880 × 540 px at most. It goes under the cursor's line, or over it where there is more room, and never covers it (`panel::place`, tested). Three columns, told apart by space: the groups with their counts (`selected()` marks the chosen one, and the only line is the one before the database's own), the list (name in `ui::mono()`, what it does in `muted`; the pointed row has an `accent` border over `surface_hover()`) and the card on `surface()`, whose code uses the [SQL colors](#sql-colors). Under 840 px the groups become a button with a menu. Pointing at a row shows its card after 90 ms, so crossing others on the way doesn't change it. The keyboard stays in the search: ↑ ↓ choose, Tab and Shift+Tab change the group, Page Up and Page Down scroll the card, Enter writes, Esc closes.
+
+While the parameters of a function just written are filled (`functions/filling.rs`), each has a 1 px `accent` frame at 0.55, and the current one a ground of it at 0.18 (the editor's range decorations). A 344 px island under the line says what it is and, when it takes a word from a list, offers them. It hides while the editor's own suggestions are open.
 
 ### Light and dark
 
@@ -226,11 +259,13 @@ Surface order, back to front: window (`window_bg`) → `panel` → `card` (`surf
 | `card()` | `rounded_xl` column, `surface`, `border` border | Tool cards, Settings sections, usage cards. |
 | `well_box()` | `rounded_lg` column, `well`, `ui::mono()`, `text_xs` | Code, command outputs, diffs, stderr. |
 | `chip(text, color)` | 10.5 px pill: `color` text, `color.opacity(0.12)` background, `color.opacity(0.22)` border | Model, state, counts, "current", "N unsaved". |
+| `wash(color)` + `ink_on(color, surface)` | A solid surface with 15 % of a tone, and text on it nudged to 4.5:1 | What is marked with a color and has text on it: a database connection's environment (chip, status bar). The word always goes with the color. |
 | `kbd(text)` | 20 px key in `ui::mono()` | Shortcut hints that are not an action on their own: `↑↓`, `←→`. |
 | `key_button(id, text)` | `kbd` with a pointer; hover lifts the text to `fg` and the border to `petal().opacity(0.6)` | A hint that stands for one action in a footer legend or dialog (`↵` run/submit, `esc` cancel); add `.on_click` doing what the key does. Screen headers don't show `esc`: they have the close X, and Esc still closes. |
 | `section_label(text)` | 10 px `SEMIBOLD` in `faint`, uppercase | Heading of a group. |
 | `field()` | 34 px row, `well`, `border_strong` border | Frame for `Input::new(..).appearance(false)`, with an optional icon on the left. |
 | `segmented(id, labels, selected, on_select)` | Text options inside a `well` | Two- or three-option toggles ("This project / All projects"). |
+| `icon_segmented(id, options, selected, compact, on_select)` | The same with an icon before each label; `compact` leaves only the icons, with their labels as tooltips | A choice of views or kinds that has to fit a narrow pane (Grid / Chart). |
 | `island(cx)` | Opaque floating card, radius 18, `border_strong().opacity(0.8)` border, shadow with `backdrop()` | Composer menus, chip cards, task island, onboarding groups. |
 | `screen(width)` + `screen_header()` | Veil + centered panel; header row | Every overlay screen (see Patterns). |
 
@@ -292,15 +327,32 @@ In [Osdy Office](../crates/app/src/features/office/scene.rs), scale pixel art by
 
 ## Brand
 
-`crates/app/src/shared/banner.rs` shows the Osdy Code brand on the welcome screen and, through its `intro` openings, in the empty session and new terminal panes, painted in the active theme's colors; in the default theme (Mapache Neon Tokyo, `themes::is_default()`) it keeps the artwork's own colors. The raccoon badge sits left of the wordmark ("Osdy" in `ui::info()`, "Code" in `ui::purple()`) and its underscore cursor (`ui::warning()`). The amber-tuft raccoon comes from [`assets/mascot/osdy-code-mapache-ambar.svg`](../assets/mascot/osdy-code-mapache-ambar.svg), cropped into a circle and split into one-color layers in `crates/app/assets/brand/badge/` (disc, fur, ears, tuft, cheeks, muzzle, nose, eyes, plus the blink and wink masks). `BADGE_LAYERS` stacks them bottom to top with `svg().text_color(...)`, so each layer takes a palette color; the wordmark stacks one-color glyph layers from `crates/app/assets/brand/glyphs/`. `AppAssets` embeds every layer.
+`crates/app/src/shared/banner.rs` shows the Osdy Code brand on the welcome screen and, through its `intro` openings, in the empty session, new terminal panes and over the Database screen's connections. Its colors are its own and never follow the theme ([Brand inks](#brand-inks)). The raccoon badge sits left of the wordmark ("Osdy" in blue, "Code" in violet) and its amber underscore cursor. The amber-tuft raccoon comes from [`assets/mascot/osdy-code-mapache-ambar.svg`](../assets/mascot/osdy-code-mapache-ambar.svg), cropped into a circle and split into one-color layers in `crates/app/assets/brand/badge/` (disc, fur, ears, tuft, cheeks, muzzle, nose, eyes, plus the blink and wink masks). `BADGE_LAYERS` stacks them bottom to top with `svg().text_color(...)`, each in the artwork's own color. `head.svg` there is the night under the loose raccoon, the one without a disc: the head and every layer, 6 units wider, so that on any ground it has a contour; rebuild it if a layer's outline changes. The wordmark stacks one-color glyph layers from `crates/app/assets/brand/glyphs/`. The `sql-*` and `management-*` glyphs there are outlines of [Red Hat Display](https://github.com/RedHatOfficial/RedHatFont) Italic (Copyright 2021 The Red Hat Project Authors, SIL Open Font License 1.1). The query typed in `intro/query.rs` is drawn from outlines of [DejaVu Sans Mono](https://dejavu-fonts.github.io/License.html) (Bitstream Vera's license), because GPUI can't tilt or flatten text. `AppAssets` embeds every layer.
 
 | API | What it does |
 | --- | --- |
 | `banner(config, scale, reveal)` | The two layers together are 175 px wide per scale unit. Drive `reveal` from 0 to 1 linearly over `banner::WRITE` (1300 ms). The wordmark types itself in from per-glyph layers, revealing one whole glyph per visible key (`KEYSTROKES`): "Osdy ", a short pause (the underscore blinks on a one-second cycle, though the pause ends before it goes dark), then "Code", with its last key at 1. Each key, including the space, sends one pixel paw or note (the welcome finale's sprites, `kisses::paint_particle`) up from the center of the cursor underscore. The landing requires the wordmark and starts the first time it is drawn complete: the underscore holds for 1.5 s before it starts breathing (a soft 1.4 s fade that never switches off). If the badge is also shown, it hops, winks and its comet flashes; six more paws and notes burst from the mouth at its lifted position when each particle is born. The badge bobs gently every five seconds, with a 150 ms blink halfway through its ten-second eye cycle and a 700 ms left-eye wink at the end. A cyan comet laps the disc every 2.5 seconds, disappearing behind it. With reduced motion, the complete banner is static. |
 | `intro::Intro` (`Orbit`, `Terminal`) | The opening of a pane. An empty agent session opens with `Orbit`, which assembles the raccoon inside its orbit. A new terminal pane opens with `Terminal`, where it hops over the letters of a terminal window: it plays once, centered over the live grid, fades out after 4.2 s and is gone at 4.7 s, or at once when the terminal gets a key, a click or a scroll. It is skipped with reduced motion and in a pane too small for it. Both settle with the badge left of the wordmark, orbiting comets, a recurring wink and a pulsing cursor. `size(config, width)` gives the box to reserve for a pane `width` px wide, and `render(config, width, elapsed)` draws it `elapsed` seconds in; it may paint outside the box, so the session's live slot spans the pane and the space above it. The session asks for a frame per display refresh for the first four seconds and about 30 fps afterwards; redrawing the empty session never starts it over. With reduced motion, the session's final composition is static and asks for no frames. |
+| `intro::Intro` (`Query`, `Cylinder`, `Join`) | The openings over the Database screen's saved connections (`features/database/intro.rs`), with and without any saved. They take turns, one each time the list comes on screen, going on where the last run of the app left off; drawing it again, resizing it or editing a connection keeps the one shown. All end as "Osdy SQL" over "Management" with the raccoon on their left and the cursor after them: `name::Lockup` in `intro/name.rs` has the layout, and `name::letter` and `name::head` draw its pieces wherever a scene takes them. Each scene has a file with its duration, size and paint. It scrolls with the list, spans the panel's width with 56 px above and 40 px below (32 and 24 under 736 px), which it may paint over, and takes no click or key: the list works from the first frame. The connection form takes its place while it is open. Frames, reduced motion and `BannerConfig` are as in the session's; with both parts hidden nothing is mounted and no turn is taken. |
 | `BannerConfig { show_rose, show_text_logo }` | Toggles the badge and wordmark independently; both are on by default. |
 | `read_config(config_home)` | Reads `<config>/banner.json` (`showRose`, `showTextLogo`; `color` is the terminal's and is ignored); anything missing or invalid falls back to the default. |
-| `badge(side, still)` | The full-color badge alone. Onboarding shows it at 56 px, or 88 px with a `success()` glow when all checks pass. Pass reduced motion as `still` to show the same art without bobbing, masks, or comet. |
+| `badge(side, still)` | The full-color badge alone, over a screen: its comet takes the dark-ground ink before the disc and the screen's outside it. Onboarding shows it at 56 px, or 88 px with a `success()` glow when all checks pass. Pass reduced motion as `still` to show the same art without bobbing, masks, or comet. |
+
+### Brand inks
+
+The raccoon is the same in every theme: `BADGE_LAYERS` on the brand's night, `#15162a` (`banner::NIGHT`). The letters, and what flies around them, have two inks with the same hues (`banner/ink.rs`):
+
+| What | On a dark ground | On a light ground |
+| --- | --- | --- |
+| "Osdy" | `#7aa2f7` | `#1e58d4` |
+| "Code", "SQL", the orbit's rail | `#bb9af7` | `#7336e2` |
+| "Management", the JOIN's relation, dust, stars | `#b4c3f8` | `#4a5f9e` |
+| Cursor | `#e0af68` | `#83591b` |
+| Comets, cables, sparks | `#7dcfff` | `#08659b` |
+| Flash | `#ffffff` | `#15162a` |
+| Opacity of the relation and its crow's feet | 0.55, 0.75 | 0.80, 0.90 |
+
+`Ink::on(ground)` picks one by the WCAG luminance of the color under the piece, never by the theme's name or kind: from 0.22 on, the light-ground one. The openings take the panel's color as if opaque. Whatever sits on the brand's own night keeps the dark-ground ink in any theme: the welcome, the terminal's window, the query's line, the tables and the cylinder. What leaves that night changes ink as it goes (`crossing` in `intro/query.rs` and `intro/join.rs`). Glows are always the dark-ground ink's. Don't use `ui::*` colors in the brand.
 
 Pixel effects paint flat squares with `paint_quad`, slightly smaller than their cell so the grid shows (`dot * 0.6` in the surge, `dot * 0.9` in sprites). The paw, eighth note, beamed notes, and stamp heart are defined as text in `shared/kisses.rs` (`#` body, `o` outline). Both particle flights alternate purple paws (`#bb9af7`) and cyan notes (`#7dcfff`). The surge's shaded raccoon grid still comes from its original `badge-still.png` (not embedded for the banner); regenerate it with `python3 crates/app/src/shared/brand/generate_raccoon_dots.py`.
 
@@ -402,7 +454,7 @@ backdrop.occlude().child(ui::pop_in(
 `features/welcome/` takes up the whole window (below the 36 px title bar on Windows and Linux; on macOS it leaves a drag area below the traffic lights).
 
 - `screen_bg()` background with a gradient from the top: `petal().opacity(0.10)` while installing, `success().opacity(0.10)` when everything required is ready and `petal().opacity(0.18)` during the entrance.
-- Banner at scale 2.6, revealing the wordmark over `banner::WRITE` (1300 ms). Readiness changes the background glow, not the badge or wordmark colors. The heading (34 px `BOLD`) and footer enter with `appear_after` at `AFTER_INTRO` (1100 ms). If the screen is shown again, `intro_done` skips the reveal; the badge and cursor idle animations continue unless reduced motion is on.
+- Banner at scale 2.6, revealing the wordmark over `banner::WRITE` (1300 ms). The banner keeps its dark-ground ink in every theme, as the screen is always night. Readiness changes the background glow, not the badge or wordmark colors. The heading (34 px `BOLD`) and footer enter with `appear_after` at `AFTER_INTRO` (1100 ms). If the screen is shown again, `intro_done` skips the reveal; the badge and cursor idle animations continue unless reduced motion is on.
 - The shipped Mapache Neon Tokyo backdrop holds the raccoon with the rose in its paw. Continue (or Skip for now) starts the entrance and resumes the scene if backdrop motion is enabled. Other themes, including imported copies, behave as usual.
 - Content centered with `max_w(px(680.))`; 88 px footer with `px_10`; ↵ runs the primary button.
 - **Also good to have** lists the browser for manuals as a compact extra. It names the browser the app would use or suggests installing Google Chrome, Microsoft Edge, Brave or Chromium. It has no install button and never holds up Continue.

@@ -3,6 +3,7 @@
   "bg": "#0b1424",
   "text": "#efe6d2",
   "accent": "#f2a541",
+  "clearTopBar": true,
   "background": {
     "scene": "lantern-night",
     "sky": [

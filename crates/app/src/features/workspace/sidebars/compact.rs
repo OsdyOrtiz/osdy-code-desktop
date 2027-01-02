@@ -145,7 +145,7 @@ impl Workspace {
                                 .justify_center()
                                 .rounded(TAB_TILE_RADIUS)
                                 .cursor_pointer()
-                                .when(selected, |d| d.bg(ui::raised()))
+                                .when(selected, |d| d.bg(ui::selected()))
                                 .hover(|d| d.bg(ui::surface_hover()))
                                 .when(!self.popups_open(), |d| {
                                     d.tooltip(move |window, cx| {
@@ -202,7 +202,7 @@ impl Workspace {
                     .gap_px()
                     .justify_center()
                     .rounded(TAB_TILE_RADIUS)
-                    .when(tab.shown, |d| d.bg(ui::raised()))
+                    .when(tab.shown, |d| d.bg(ui::selected()))
                     .hover(|d| d.bg(ui::surface_hover()))
                     .when(!self.popups_open(), |d| {
                         d.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
